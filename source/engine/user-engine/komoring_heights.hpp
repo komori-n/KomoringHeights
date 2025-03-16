@@ -56,18 +56,16 @@ class KomoringHeights {
   /**
    * @brief Search() の準備を行う。探索開始直前に main_thread から呼び出すこと。
    * @param n 現局面
-   * @param is_root_or_node `n` が OR node かどうか
    * @pre メインスレッドから呼び出すこと
    */
-  void NewSearch(const Position& n, bool is_root_or_node);
+  void NewSearch(const Node& n);
 
   /**
    * @brief 詰め探索を行う。（探索本体）
    * @param n 現局面
-   * @param is_root_or_node `n` が OR node かどうか
    * @return 探索結果
    */
-  NodeState Search(const Position& n, bool is_root_or_node);
+  NodeState Search(const Node& n);
 
  private:
   /**

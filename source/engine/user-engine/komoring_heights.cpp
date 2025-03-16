@@ -133,29 +133,24 @@ void KomoringHeights::Stop() {
   monitor_.Stop();
 }
 
-void KomoringHeights::NewSearch(const Position& n, bool is_root_or_node) {
-  auto& nn = const_cast<Position&>(n);
-  const Node node{nn, is_root_or_node};
-
+void KomoringHeights::NewSearch(const Node& n) {
   tt_.NewSearch();
   monitor_.NewSearch(tt_.Capacity(), option_.pv_interval, option_.nodes_limit);
   best_moves_.clear();
   score_ = Score{};
-  pv_list_.NewSearch(node);
+  pv_list_.NewSearch(n);
 
   if (tt_.Hashfull() >= kExecuteGcHashfullThreshold) {
     tt_.Clear();
   }
 }
 
-NodeState KomoringHeights::Search(const Position& n, bool is_root_or_node) {
-  auto& nn = const_cast<Position&>(n);
-  Node node{nn, is_root_or_node};
-
-  auto [state, len] = SearchMainLoop(node);
+NodeState KomoringHeights::Search(const Node& n) {
+  Node& nn = const_cast<Node&>(n);
+  auto [state, len] = SearchMainLoop(nn);
 
   if (tl_thread_id == 0 && state == NodeState::kProven) {
-    if (best_moves_.size() % 2 != static_cast<int>(is_root_or_node)) {
+    if (best_moves_.size() % 2 != static_cast<int>(n.IsRootOrNode())) {
       sync_cout << "info string Failed to detect PV" << sync_endl;
     }
   }

@@ -11,6 +11,7 @@ komori::EngineOption g_option;
 std::atomic_bool g_path_key_init_flag;
 
 komori::NodeState g_search_result = komori::NodeState::kUnknown;
+bool g_is_root_or_node = false;
 
 /// 局面が OR node っぽいかどうかを調べる。困ったら OR node として処理する。
 bool IsPosOrNode(const Position& root_pos) {
@@ -85,9 +86,10 @@ void Search::clear() {
 void MainThread::search() {
   // `go mate` で探索開始したときは true、`go` で探索開始したときは false
   const bool is_mate_search = Search::Limits.mate != 0;
-  const bool is_root_or_node = IsPosOrNode(rootPos);
+  g_is_root_or_node = IsPosOrNode(rootPos);
 
-  g_searcher.NewSearch(rootPos, is_root_or_node);
+  const komori::Node node{rootPos, g_is_root_or_node};
+  g_searcher.NewSearch(node);
   Threads.start_searching();
   Thread::search();
   Threads.wait_for_search_finished();
@@ -124,8 +126,9 @@ void MainThread::search() {
 
 // 探索本体。並列化している場合、ここがslaveのエントリーポイント。
 void Thread::search() {
+  const komori::Node node{rootPos, g_is_root_or_node};
   komori::InitializeThread(id(), Threads.size());
-  const auto result = g_searcher.Search(rootPos, IsPosOrNode(rootPos));
+  const auto result = g_searcher.Search(node);
   g_searcher.Stop();
   if (id() == 0) {
     g_search_result = result;
