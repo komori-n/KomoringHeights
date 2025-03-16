@@ -16,7 +16,7 @@ TEST(EntryTest, DefaultConstructedInstanceIsNull) {
   EXPECT_TRUE(entry.IsNull());
 }
 
-TEST(EntryTest, Init_PossibleRepetition) {
+TEST(EntryTest, InitializedInstanceIsNotPossibleRepetition) {
   Entry entry;
   entry.Init(0x334334, HAND_ZERO);
 

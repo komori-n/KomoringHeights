@@ -20,8 +20,6 @@ constexpr inline SearchAmount kFinalAmountBonus{100};
 /**
  * @brief 局面の探索結果を保続するための基本クラス。
  *
- * 1局面の探索結果を置換表に保存する際の単位となるクラス。
- *
  * 実行速度を高めるために可読性や保守性を犠牲にして1クラスに機能を詰め込んでいる。置換表の Look Up は詰将棋探索において
  * 最もよく使う機能であるため、泥臭く高速化することで全体の性能向上につながる。
  *
@@ -29,7 +27,7 @@ constexpr inline SearchAmount kFinalAmountBonus{100};
  *
  * 他のクラスよりも可読性を犠牲にしているため、普段よりも仕様を詳細に記す。
  *
- * `Entry` は以下のように 40 bytes で構成されている。
+ * `Entry` は以下のように 32 bytes で構成されている。
  *
  * ```
  *                       1      2      3      4      5      6      7      8
@@ -44,33 +42,24 @@ constexpr inline SearchAmount kFinalAmountBonus{100};
  *                    +------+------+------+------+------+------+------+------+
  * ```
  *
- * ### 初期化
- *
- * 配列により一気にメモリ確保したいので、デフォルトコンストラクト可能にする。
- *
- * エントリを初めて使う際は、`Init()` により初期化を行う。これにより、必要なメンバ変数に初期値設定が行われ、
- * エントリが使える状態になる。エントリがもう必要なくなった場合、`SetNull()` により無効値をセットできる。
- * 無効値がセットされたエントリは `Init()` によりまた上書きして使用することができる。
- *
  * ### 排他処理
  *
- * エントリは複数スレッドから同時に読み書きされる可能性があるので、mutex を用いて排他処理を行う必要がある。
  * TTEntry では、共有排他ミューテックス（Shared-Exclusive mutex）を使用して排他処理を実現している。そのため、
  * TTEntry を読む場合は lock_shared()/unlock_shared() を、TTEntry へ書く場合は lock()/unlock() をそれぞれ用いること。
- * なお、ロックには `std::lock_guard` や `std::shared_lock` を用いると便利。
+ * なお、ロックには `std::lock_guard` や `std::shared_lock` を用いることを推奨する。
  *
- * なお、高速化のために `IsNull()` は排他処理を行わずに呼ぶことができる。これにより、ロックのタイミングを少しだけ
- * 遅らせることができる。なお、その場合でもロック後に改めて `IsNull()` の確認が必要になるので注意すること。
+ * 以下の関数は共有ロックを取得しなくても呼ぶことができる。
  *
- * ### 無効値判定
+ * - IsNull()
  *
- * 無効値の判定は `hand_` の値が `kNullHand` かどうかを調べることにより行う。無効値の判定は TT のガベージコレクションや
- * 空きエントリの探索など、探索中にとても頻繁に行いたいので、先頭アドレスに無効値判定のための情報を置いている。
+ * ### 無効エントリ・有効エントリの判定
  *
- * 以前は `board_key_ == kNullKey` で判定していたが、1/2^64 の確率で誤検知してしまう欠点があった。
- * 合法局面では `hand_` が `kNullHand` と一致することはないので、`hand_` に無効値を格納する方が優れている。
+ * 配列により一気にメモリ確保したいので、デフォルトコンストラクト可能になっている。デフォルトコンストラクト時は
+ * エントリに無効値を格納する。ここで、エントリが無効とは、`hand_` が `kNullHand` であることを指す。
+ * `board_key_ == kNullKey` を用いると、1/2^64 の確率で誤検知してしまう欠点があるため、`hand_` に無効値を格納する方が
+ * 優れている。
  *
- * デフォルトコンストラクト直後は無効値がセットされる。エントリが無効状態のとき、以下の関数のみコールすることができる。
+ * エントリが無効のとき、以下の関数のみコールすることができる。
  *
  * - Init()
  * - SetNull()
@@ -78,32 +67,19 @@ constexpr inline SearchAmount kFinalAmountBonus{100};
  * - IsFor(key, hand)
  * - LookUp()
  *
- * 上記以外の関数をコールしたときの挙動は未定義なので注意すること。
+ * ### 千日手の保存方法
  *
- * なお、無効かどうかの判定はロックフリーで行うことができる。
- *
- * ### 千日手判定
- *
- * 千日手は局面自体ではなく経路（path）に依存する概念なので、Entry 内で直接千日手状態を保存することはない。代わりに、
- * 「千日手の可能性があるか」のフラグを保持する。このフラグの有無により千日手判定の別処理を行うかどうかを決める。
- *
- * `Init()` 直後は「千日手可能性フラグ」は立っていない。明示的に `SetPossibleRepetition()` をコールすることでのみ
- * 千日手フラグを立てることができる。千日手フラグは `IsPossibleRepetition()` により取得できる。
+ * エントリには、以前に探索したときに千日手を見つけたかどうかを保存する。明示的に `SetPossibleRepetition()` を
+ * コールすることで、このフラグを立てることができる。また、`IsPossibleRepetition()` により千日手フラグを取得できる。
  *
  * ### 詰み／不詰の保存方法
  *
- * 余詰探索で「n手詰以下 m手詰み以上」という状態を扱いたいので、詰み、不詰、探索中情報を同時に持てるようにする。
- * すなわち、単純に pn/dn を持つのに加え、詰みの上界 `proven_len_` と不詰の下界 `disproven_len_` を保持する。これは、
- * 例えばn手以下の詰みだと分かっている局面において、さらに探索を延長して n-1 手以下で詰まないことを示す際に用いる。
+ * 各エントリはその局面の詰み手数の上界 `proven_len_` および不詰手数の上界 `disproven_len_` を保持する。つまり、
+ * 現局面は `disprove_len_ + 1` 手以上 `proven_len_` 手以下のいずれかの手数で詰むことを表している。
+ * `proven_len_ < kDepthMax` のときはその局面は詰み、`disproven_len_ == kDepthMax` のときは不詰である。
  *
- * 整理すると、以下のようになる。
- *
- * - `proven_len_` 手以上：詰み
- * - `disproven_len_` 手より大きく `proven_len_` 手未満：不明（探索中）
- * - `disproven_len_` 手以下：不詰
- *
- * `Init()` 直後は、-1手不詰、+∞手詰みで初期化する。こうすることで、任意の非負有限手に対し不明（探索中）の状態に
- * 設定できる。
+ * `proven_len_` は単調減少、`disproven_len_` は単調増加するように更新する。無限に探索を続けた場合、
+ * `disproven_len_` と `proven_len_` の差が縮まっていき、真の詰み手数に収束する。
  *
  * ### Look Up
  *
@@ -118,18 +94,6 @@ constexpr inline SearchAmount kFinalAmountBonus{100};
  * このように、`hand_` が現局面と一致しない局面の情報から詰み／不詰を導いたり、証明数や反証数の更新をすることができる。
  *
  * なお、1, 2 に関しては活用方法しだいで無限ループに陥る可能性があるので注意。
- *
- * ### 探索量
- *
- * Entry には探索量（amount）が格納されている。これは、置換表領域が不足したときに消すエントリを選ぶ際の基準にする。
- * つまり、複数の削除候補のエントリがある場合、最も探索量の小さいエントリを消すことで削除による情報の損失を抑える。
- *
- * 古い詰将棋エンジンの Small Tree GC に似ているが、「探索量」は厳密に木のサイズをカウントすることはしない。これは、
- * 木のサイズのカウントを行うと、二重カウント問題が発生したときに探索量がオーバーフローしてしまい正しく不要なエントリを
- * 消せなくなってしまうためである。そのため、「探索量」は実際の木のサイズよりも値が小さくなるよう注意する必要がある。
- *
- * また、詰み／不詰局面は他の局面よりも大事なのでなるべく消されづらくしたい。そのため、探索量に
- * 定数（kFinalAmountBonus）を足して実際の探索量よりも大きくなるようにしている。
  */
 class alignas(32) Entry {
  public:
@@ -203,7 +167,7 @@ class alignas(32) Entry {
    * @pre `lock_shared()` によりロックされている
    */
   void unlock_shared() const { lock_.unlock_shared(); }
-  /// エントリに無効値を設定する。この関数に限っては共有ロックを取得せずに使用することができる。
+  /// エントリに無効値を設定する
   void SetNull() noexcept { hand_.store(kNullHand, std::memory_order_relaxed); }
   /// エントリが未使用状態かを判定する。この関数に限っては共有ロックを取得せずに使用することができる。
   bool IsNull() const noexcept { return hand_.load(std::memory_order_relaxed) == kNullHand; }
@@ -243,8 +207,7 @@ class alignas(32) Entry {
   void CutAmount() noexcept { amount_ = std::max<SearchAmount>(amount_ / 2, 1); }
 
   /**
-   * @brief 千日手の可能性ありフラグの設定および pn/dn の再初期化を行う。
-   * @pre `!IsNull()`
+   * @brief 千日手の可能性ありフラグを設定する
    */
   void SetPossibleRepetition() noexcept {
     repetition_state_ = RepetitionState::kPossibleRepetition;
@@ -253,8 +216,7 @@ class alignas(32) Entry {
   }
 
   /**
-   * @brief 千日手可能性フラグが立っているかどうか判定する。
-   * @pre `!IsNull()`
+   * @brief 千日手可能性フラグが立っているかどうか判定する
    */
   bool IsPossibleRepetition() const noexcept { return repetition_state_ == RepetitionState::kPossibleRepetition; }
 
@@ -326,8 +288,8 @@ class alignas(32) Entry {
    *
    * 細かいことを言うと、
    *     現局面とエントリが一致 <=> 現局面が優等局面 ∧ 現局面が劣等局面
-   * が成り立つので LookUpExact() はそれほど必要ではないが、実際には優等局面・劣等局面よりも一致局面のほうが
-   * 頻繁に現れ、かつ容易に一致局面かどうかの判定ができるため、別処理にしたほうが高速化できる。
+   * が成り立つので LookUpExact() は必要ではないが、実際には優等局面・劣等局面よりも一致局面のほうが
+   * 頻繁に現れるため、別処理にしたほうが高速化できる。
    */
   bool LookUp(Hand hand, Depth depth, MateLen len, PnDn& pn, PnDn& dn, bool& use_old_child) const noexcept {
     const auto depth16 = static_cast<std::int16_t>(depth);
