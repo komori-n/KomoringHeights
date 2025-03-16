@@ -15,7 +15,8 @@ namespace komori {
  * @tparam T 格納する値の型
  * @tparam kSize 循環配列の長さ（`kSize` > 0）
  *
- * 添字が mod `kSize` で循環する配列。例えば、 `i`, `i+kSize`, `i+2*kSize`, ... へのアクセスはすべて等価。
+ * 添字が mod `kSize` で循環する配列。例えば、 `i`, `i+kSize`, `i+2*kSize`, ... へのアクセスはすべて等価。なお、
+ * 添字の型は `std::size_t` なので、負の値を使えないことに注意。
  */
 template <typename T, std::size_t kSize>
 class CircularArray {

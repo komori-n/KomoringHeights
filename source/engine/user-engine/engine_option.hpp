@@ -9,6 +9,7 @@
 #include <string>
 
 #include "../../usi.h"
+#include "type_traits.hpp"
 
 namespace komori {
 /**
@@ -109,33 +110,34 @@ inline const DefaultOrderedMap<std::string, PostSearchLevel> post_search_level{
 };
 
 /**
- * @brief オプション `o` から `name` の値を読み込む
- * @tparam OutType 出力値の型。`s64` や `std::string` など。デフォルト値は `s64`。
- * @param o    エンジンオプション
- * @param name 読み込みキー
- * @return `name` に対応する値
- *
- * もし `o[name]` が存在しないなら `OutType{}` を返す。
+ * @brief エンジンオプション `name` を読み込む
+ * @param o エンジンオプション
+ * @param name オプション名
+ * @param default_value デフォルト値
+ * @return 読み込んだ値。存在しない場合は `default_value`
  */
-template <typename OutType = s64>
-inline OutType ReadOption(const USI::OptionsMap& o, const std::string& name) {
+template <typename OutType = s64, Constraints<std::enable_if_t<std::is_integral_v<OutType>>> = nullptr>
+inline OutType ReadInteger(const USI::OptionsMap& o, const char* name, OutType default_value) {
+  if (auto itr = o.find(name); itr != o.end()) {
+    // やねうら王側で範囲チェックをしてくれているので、ここで `OutType` に変換できるかのチェックは省略できる
+    return static_cast<OutType>(itr->second);
+  }
+
+  return default_value;
+}
+
+/**
+ * @brief エンジンオプション `name` を読み込む
+ * @param o エンジンオプション
+ * @param name オプション名
+ * @return 読み込んだ値。存在しない場合は空文字列
+ */
+inline std::string ReadString(const USI::OptionsMap& o, const std::string& name) {
   if (auto itr = o.find(name); itr != o.end()) {
     return itr->second;
   }
 
-  return OutType{};
-}
-
-/**
- * @brief `val` が0以下なら 2^64-1 を返す。
- * @param val 値
- * @return `val` が正ならその値、それ以外なら 2^64-1 を返す。
- */
-inline constexpr std::uint64_t MakeInfIfNotPositive(std::int64_t val) {
-  if (val > 0) {
-    return static_cast<std::uint64_t>(val);
-  }
-  return std::numeric_limits<std::uint64_t>::max();
+  return {};
 }
 }  // namespace detail
 
@@ -190,20 +192,29 @@ struct EngineOption {
    * @param[in] o エンジンオプション
    */
   void Reload(const USI::OptionsMap& o) {
-    hash_mb = detail::ReadOption(o, "USI_Hash");
-    threads = static_cast<int>(detail::ReadOption(o, "Threads"));
-    multi_pv = static_cast<std::uint32_t>(detail::MakeInfIfNotPositive(detail::ReadOption(o, "MultiPV")));
+    using detail::ReadInteger;
+    using detail::ReadString;
 
-    nodes_limit = detail::MakeInfIfNotPositive(detail::ReadOption(o, "NodesLimit"));
-    pv_interval = detail::MakeInfIfNotPositive(detail::ReadOption(o, "PvInterval"));
-    root_is_and_node_if_checked = (detail::ReadOption(o, "RootIsAndNodeIfChecked") != 0);
+    hash_mb = std::max(ReadInteger(o, "USI_Hash", 1), 1);
+    threads = std::max(ReadInteger<int>(o, "Threads", 1), 1);
+    multi_pv = std::max<std::uint32_t>(ReadInteger<std::uint32_t>(o, "MultiPV", 1), 1);
 
-    score_method = detail::score_caluclation_option.Get(detail::ReadOption<std::string>(o, "ScoreCalculation"));
-    post_search_level = detail::post_search_level.Get(detail::ReadOption<std::string>(o, "PostSearchLevel"));
+    nodes_limit = ReadInteger<std::uint64_t>(o, "NodesLimit", std::numeric_limits<std::uint64_t>::max());
+    if (nodes_limit == 0) {
+      nodes_limit = std::numeric_limits<std::uint64_t>::max();
+    }
+    pv_interval = ReadInteger<std::uint64_t>(o, "PvInterval", std::numeric_limits<std::uint64_t>::max());
+    if (pv_interval == 0) {
+      pv_interval = std::numeric_limits<std::uint64_t>::max();
+    }
+    root_is_and_node_if_checked = ReadInteger<bool>(o, "RootIsAndNodeIfChecked", true);
+
+    score_method = detail::score_caluclation_option.Get(ReadString(o, "ScoreCalculation"));
+    post_search_level = detail::post_search_level.Get(ReadString(o, "PostSearchLevel"));
 
 #if defined(USE_TT_SAVE_AND_LOAD)
-    tt_read_path = detail::ReadOption<std::string>(o, "TTReadPath");
-    tt_write_path = detail::ReadOption<std::string>(o, "TTWritePath");
+    tt_read_path = ReadString(o, "TTReadPath");
+    tt_write_path = ReadString(o, "TTWritePath");
 #endif  // defined(USE_TT_SAVE_AND_LOAD)
   }
 };

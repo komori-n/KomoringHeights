@@ -1,3 +1,7 @@
+/**
+ * @file ダミー用のエンジン。unit testのコンパイルを通すために必要。
+ */
+
 #include "../../extra/all.h"
 
 void user_test(Position&, std::istringstream&) {}
