@@ -160,9 +160,6 @@ struct EngineOption {
   ScoreCalculationMethod score_method;  ///< スコアの計算法
   PostSearchLevel post_search_level;    ///< 余詰探索の度合い
 
-  std::string tt_read_path;   ///< TTを読み込むファイル名
-  std::string tt_write_path;  ///< TTを書き込むファイル名
-
   /// 探索結果を info string で出さない。ベンチマーク用のため `USI::OptionsMap` には登録しない
   bool silent{false};
   // NOLINTEND(misc-non-private-member-variables-in-classes)
@@ -180,11 +177,6 @@ struct EngineOption {
     o["ScoreCalculation"] << USI::Option(detail::score_caluclation_option.Keys(),
                                          detail::score_caluclation_option.DefaultKey());
     o["PostSearchLevel"] << USI::Option(detail::post_search_level.Keys(), detail::post_search_level.DefaultKey());
-
-#if defined(USE_TT_SAVE_AND_LOAD)
-    o["TTReadPath"] << USI::Option("");
-    o["TTWritePath"] << USI::Option("");
-#endif  // defined(USE_TT_SAVE_AND_LOAD)
   }
 
   /**
@@ -211,11 +203,6 @@ struct EngineOption {
 
     score_method = detail::score_caluclation_option.Get(ReadString(o, "ScoreCalculation"));
     post_search_level = detail::post_search_level.Get(ReadString(o, "PostSearchLevel"));
-
-#if defined(USE_TT_SAVE_AND_LOAD)
-    tt_read_path = ReadString(o, "TTReadPath");
-    tt_write_path = ReadString(o, "TTWritePath");
-#endif  // defined(USE_TT_SAVE_AND_LOAD)
   }
 };
 }  // namespace komori

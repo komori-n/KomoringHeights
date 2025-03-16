@@ -123,17 +123,6 @@ void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads
   tt_.Resize(option_.hash_mb);
   expansion_list_.resize(num_threads);
   expansion_list_.shrink_to_fit();
-
-#if defined(USE_TT_SAVE_AND_LOAD)
-  const auto& tt_read_path = option_.tt_read_path;
-  if (!tt_read_path.empty()) {
-    std::ifstream ifs(tt_read_path, std::ios::binary);
-    if (ifs) {
-      sync_cout << "info string load_path: " << tt_read_path << sync_endl;
-      tt_.Load(ifs);
-    }
-  }
-#endif  // defined(USE_TT_SAVE_AND_LOAD)
 }
 
 void KomoringHeights::Clear() {
@@ -164,17 +153,6 @@ NodeState KomoringHeights::Search(const Position& n, bool is_root_or_node) {
   Node node{nn, is_root_or_node};
 
   auto [state, len] = SearchMainLoop(node);
-
-#if defined(USE_TT_SAVE_AND_LOAD)
-  const auto tt_write_path = option_.tt_write_path;
-  if (!tt_write_path.empty()) {
-    std::ofstream ofs(tt_write_path, std::ios::binary);
-    if (ofs) {
-      sync_cout << "info string save_path: " << tt_write_path << sync_endl;
-      tt_.Save(ofs);
-    }
-  }
-#endif  // defined(USE_TT_SAVE_AND_LOAD)
 
   if (tl_thread_id == 0 && state == NodeState::kProven) {
     if (best_moves_.size() % 2 != static_cast<int>(is_root_or_node)) {
