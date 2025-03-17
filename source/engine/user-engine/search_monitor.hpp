@@ -20,8 +20,6 @@ namespace komori {
 constexpr double kExecuteGcHashRate = 0.5;
 static_assert(kExecuteGcHashRate > 0 && kExecuteGcHashRate < 1.0,
               "kExecuteGcHashRate must be greater than 0 and less than 1");
-/// GC をする Hashfull のしきい値
-constexpr int kExecuteGcHashfullThreshold = std::max(static_cast<int>(1000 * kExecuteGcHashRate), 1);
 
 namespace detail {
 /// HashfullCheck をスキップする回数の割合

@@ -2,6 +2,7 @@
 
 #include "../../usi.h"
 #include "mate_len.hpp"
+#include "search_monitor.hpp"
 #include "search_result.hpp"
 #include "search_state.hpp"
 #include "typedefs.hpp"
@@ -143,7 +144,7 @@ void KomoringHeights::NewSearch(const Node& n) {
   score_ = Score{};
   pv_list_.NewSearch(n);
 
-  if (tt_.Hashfull() >= kExecuteGcHashfullThreshold) {
+  if (tt_.Hashfull() >= kExecuteGcHashRate) {
     tt_.Clear();
   }
 }
@@ -362,7 +363,7 @@ SearchResult KomoringHeights::SearchImpl(Node& n, PnDn thpn, PnDn thdn, MateLen 
   }
 
   if (tl_gc_thread && monitor_.ShouldCheckHashfull()) {
-    if (tt_.Hashfull() >= kExecuteGcHashfullThreshold) {
+    if (tt_.Hashfull() >= kExecuteGcHashRate) {
       tt_.CollectGarbage(kGcRemovalRatio);
     }
     monitor_.ResetNextHashfullCheck();
