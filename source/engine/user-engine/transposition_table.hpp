@@ -131,8 +131,8 @@ class TranspositionTableImpl {
   }
 
   /**
-   * @brief 置換表使用率（千分率）を計算する
-   * @return 置換表使用率（千分率）
+   * @brief 置換表使用率を計算する
+   * @return 置換表使用率
    *
    * 置換表全体のメモリ使用率を計算する。置換表は通常テーブルと千日手テーブルに分かれているため、それぞれの
    * メモリ使用率を重み付けして足し合わせることで全体のメモリ使用量を見積もる。
@@ -140,12 +140,11 @@ class TranspositionTableImpl {
    * 通常テーブルのメモリ使用率を計算する際、置換表のサンプリングを行う。そのため、結果の計算にはそこそこの
    * 計算コストがかかる。1秒に1回程度なら問題ないが、それ以上の頻度で呼び出すと性能劣化につながるので注意すること。
    */
-  std::int32_t Hashfull() const {
+  double Hashfull() const {
     const auto regular_hash_rate = regular_table_.CalculateHashRate();
     const auto rep_hash_rate = repetition_table_.HashRate();
     // 通常テーブル : 千日手テーブル = kRegularRepetitionRatio : 1 - kRegularRepetitionRatio
-    const auto hash_rate = kRegularRepetitionRatio * regular_hash_rate + (1 - kRegularRepetitionRatio) * rep_hash_rate;
-    return static_cast<std::int32_t>(1000 * hash_rate);
+    return kRegularRepetitionRatio * regular_hash_rate + (1 - kRegularRepetitionRatio) * rep_hash_rate;
   }
 
   /**

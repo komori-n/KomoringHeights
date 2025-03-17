@@ -118,7 +118,7 @@ TEST_F(TranspositionTableTest, Hashfull) {
   EXPECT_CALL(tt_.GetRegularTable(), CalculateHashRate).WillOnce(Return(r1));
   EXPECT_CALL(tt_.GetRepetitionTable(), HashRate).WillOnce(Return(r2));
 
-  EXPECT_NEAR(tt_.Hashfull(), 1000 * (r1 * kRegularRepetitionRatio + r2 * (1 - kRegularRepetitionRatio)), 2);
+  EXPECT_NEAR(tt_.Hashfull(), (r1 * kRegularRepetitionRatio + r2 * (1 - kRegularRepetitionRatio)), 1e-6);
 }
 
 TEST_F(TranspositionTableTest, CollectGarbage) {

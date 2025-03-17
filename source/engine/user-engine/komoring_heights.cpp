@@ -552,7 +552,7 @@ SearchState KomoringHeights::CurrentState() const {
   state.nodes = monitor_.MoveCount();
   state.nps = monitor_.Nps();
   state.elapsed_time = monitor_.ElapsedTime();
-  state.hashfull = tt_.Hashfull() / 1000.0;
+  state.hashfull = tt_.Hashfull();
   state.score = score_;
 
   if (!expansion_list_[0].empty() && !pv_search_) {
