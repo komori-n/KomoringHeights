@@ -185,7 +185,7 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
 
         MessageStream(output_, CurrentState()) << "# " << OrdinalNumber(i + 1) << " result: mate in "
                                                << best_moves_.size() << "(upper_bound:" << result.Len().Len() << ")";
-        Print(n);
+        OutputSearchInfo(n);
 
         if (option_.post_search_level == PostSearchLevel::kNone ||
             (option_.post_search_level == PostSearchLevel::kUpperBound && best_moves_.size() == result.Len().Len())) {
@@ -280,7 +280,7 @@ SearchResult KomoringHeights::SearchImplForRoot(Node& n, PnDn thpn, PnDn thdn, M
   auto& local_expansion = expansion_list_[tl_thread_id].back();
 
   if (tl_thread_id == 0 && monitor_.ShouldPrint()) {
-    Print(n);
+    OutputSearchInfo(n);
   }
 
   auto curr_result = local_expansion.CurrentResult(n);
@@ -342,7 +342,7 @@ SearchResult KomoringHeights::SearchImpl(Node& n, PnDn thpn, PnDn thdn, MateLen 
   auto& local_expansion = expansion_list_[tl_thread_id].back();
   monitor_.Visit(n.GetDepth());
   if (tl_thread_id == 0 && monitor_.ShouldPrint()) {
-    Print(n);
+    OutputSearchInfo(n);
   }
 
   if (n.GetDepth() >= kDepthMax) {
@@ -564,7 +564,7 @@ SearchState KomoringHeights::CurrentState() const {
   return state;
 }
 
-void KomoringHeights::Print(const Node& n) {
+void KomoringHeights::OutputSearchInfo(const Node& n) {
   if (output_ == nullptr) {
     return;
   }

@@ -161,7 +161,7 @@ class KomoringHeights {
    * @param n 現局面
    * @pre メインスレッドから呼び出すこと
    */
-  void Print(const Node& n);
+  void OutputSearchInfo(const Node& n);
 
   EngineOutputInterface* output_{};  ///< 出力インターフェース
 
