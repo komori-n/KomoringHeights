@@ -183,12 +183,8 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
       if (tl_thread_id == 0) {
         best_moves_ = pv_list_.BestMoves();
 
-        if (output_ != nullptr) {
-          const std::string message = "# " + OrdinalNumber(i + 1) + " result: mate in " +
-                                      std::to_string(best_moves_.size()) +
-                                      "(upper_bound:" + std::to_string(result.Len().Len()) + ")";
-          (*output_)(CurrentState(), message);
-        }
+        MessageStream(output_, CurrentState()) << "# " << OrdinalNumber(i + 1) << " result: mate in "
+                                               << best_moves_.size() << "(upper_bound:" << result.Len().Len() << ")";
         Print(n);
 
         if (option_.post_search_level == PostSearchLevel::kNone ||
@@ -204,8 +200,8 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
       // 余詰探索に突入する
       len = result.Len() - 2;
     } else {
-      if (tl_thread_id == 0 && output_ != nullptr && result.Dn() == 0 && result.Len() < len) {
-        (*output_)(CurrentState(), "Failed to detect PV");
+      if (tl_thread_id == 0 && result.Dn() == 0 && result.Len() < len) {
+        MessageStream(output_, CurrentState()) << "Failed to detect PV";
       }
 
       if (len != kDepthMaxMateLen) {
@@ -220,9 +216,8 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
         node_state = result.GetNodeState();
       }
 
-      if (tl_thread_id == 0 && output_ != nullptr) {
-        const std::string message = "# " + OrdinalNumber(i + 1) + " result: " + ToString(result);
-        (*output_)(CurrentState(), message);
+      if (tl_thread_id == 0) {
+        MessageStream(output_, CurrentState()) << "# " << OrdinalNumber(i + 1) << " result: " << result;
       }
       break;
     }
@@ -258,10 +253,9 @@ SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
       break;
     }
 
-    if (tl_thread_id == 0 && output_ != nullptr && (result.Pn() >= kInfinitePnDn || result.Dn() >= kInfinitePnDn)) {
-      using std::string_literals::operator""s;
-      const std::string message = "error: "s + (result.Pn() >= kInfinitePnDn ? "pn" : "dn") + " overflow detected";
-      (*output_)(CurrentState(), message);
+    if (tl_thread_id == 0 && (result.Pn() >= kInfinitePnDn || result.Dn() >= kInfinitePnDn)) {
+      MessageStream(output_, CurrentState())
+          << "error: " << (result.Pn() >= kInfinitePnDn ? "pn" : "dn") << " overflow detected";
       break;
     }
 
