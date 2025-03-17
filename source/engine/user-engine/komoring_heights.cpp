@@ -244,12 +244,8 @@ SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
     }
   }
   while (!monitor_.ShouldStop() && thpn <= kInfinitePnDn && thdn <= kInfinitePnDn) {
-    if (n.GetDepth() == 0) {
-      result = SearchImplForRoot(n, thpn, thdn, len);
-    } else {
-      std::uint32_t inc_flag = 0;
-      result = SearchImpl(n, thpn, thdn, len, inc_flag);
-    }
+    std::uint32_t inc_flag = 0;
+    result = SearchImpl(n, thpn, thdn, len, inc_flag);
     if (result.IsFinal() || monitor_.ShouldStop()) {
       break;
     }
@@ -270,69 +266,6 @@ SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
   expansion_list_[tl_thread_id].Pop();
 
   return result;
-}
-
-SearchResult KomoringHeights::SearchImplForRoot(Node& n, PnDn thpn, PnDn thdn, MateLen len) {
-  // 実装内容は SearchImpl() とほぼ同様なので詳しいロジックについてはそちらも参照。
-
-  const auto orig_thpn = thpn;
-  const auto orig_thdn = thdn;
-  std::uint32_t inc_flag = 0;
-  auto& local_expansion = expansion_list_[tl_thread_id].back();
-
-  if (tl_thread_id == 0 && monitor_.ShouldPrint()) {
-    OutputSearchInfo(n);
-  }
-
-  auto curr_result = local_expansion.CurrentResult(n);
-  if (local_expansion.DoesHaveOldChild()) {
-    inc_flag++;
-    ExtendSearchThreshold(curr_result, thpn, thdn);
-  }
-
-  while (!monitor_.ShouldStop() && (curr_result.Pn() < thpn && curr_result.Dn() < thdn)) {
-    const auto best_move = local_expansion.BestMove();
-    const bool is_first_search = local_expansion.FrontIsFirstVisit();
-    const auto [child_thpn, child_thdn] = local_expansion.FrontPnDnThresholds(thpn, thdn);
-
-    n.DoMove(best_move);
-    expansion_list_[tl_thread_id].Emplace(tt_, n, len - 1, is_first_search);
-    auto& child_expansion = expansion_list_[tl_thread_id].back();
-
-    SearchResult child_result;
-    if (is_first_search) {
-      child_result = child_expansion.CurrentResult(n);
-      if (inc_flag > 0) {
-        inc_flag--;
-      }
-
-      if (child_result.Pn() >= child_thpn || child_result.Dn() >= child_thdn) {
-        goto CHILD_SEARCH_END;
-      }
-    }
-    child_result = SearchImpl(n, child_thpn, child_thdn, len - 1, inc_flag);
-
-  CHILD_SEARCH_END:
-    expansion_list_[tl_thread_id].Pop();
-    n.UndoMove();
-
-    local_expansion.UpdateBestChild(child_result);
-    curr_result = local_expansion.CurrentResult(n);
-
-    if (tl_thread_id == 0 && n.GetDepth() == 0 && child_result.IsFinal()) {
-      // Final な手を見つけたとき、pv_list_ へその手順を記録しておく
-      UpdateFinalPv(n, best_move, child_result);
-    }
-
-    thpn = orig_thpn;
-    thdn = orig_thdn;
-
-    if (inc_flag > 0) {
-      ExtendSearchThreshold(curr_result, thpn, thdn);
-    }
-  }
-
-  return curr_result;
 }
 
 SearchResult KomoringHeights::SearchImpl(Node& n, PnDn thpn, PnDn thdn, MateLen len, std::uint32_t& inc_flag) {
@@ -582,7 +515,7 @@ void KomoringHeights::OutputSearchInfo(const Node& n) {
     for (const auto& [move, result] : root.GetAllResults()) {
       if (move == root.BestMove() || result.IsFinal()) {
         // best_move -> 上で更新済み
-        // final -> SearchImplForRoot で更新済み
+        // final -> SearchImpl で更新済み
         continue;
       }
 

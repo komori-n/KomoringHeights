@@ -92,16 +92,6 @@ class KomoringHeights {
   SearchResult SearchEntry(Node& n, MateLen len);
 
   /**
-   * @brief 詰め探索の本体。root node専用の `SearchImpl()`。
-   * @param n 現局面（root node）
-   * @param thpn pn のしきい値
-   * @param thdn dn のしきい値
-   * @param len  残り手数
-   * @return 探索結果
-   */
-  SearchResult SearchImplForRoot(Node& n, PnDn thpn, PnDn thdn, MateLen len);
-
-  /**
    * @brief 詰め探索の本体。（再帰関数）
    * @param n 現局面
    * @param thpn pn のしきい値
@@ -109,6 +99,7 @@ class KomoringHeights {
    * @param len  残り手数
    * @param inc_flag TCA の探索延長フラグ
    * @return 探索結果
+   * @pre `expansion_list_[tl_thread_id].back()` に `n` を `len` で展開したものが格納されていること
    */
   SearchResult SearchImpl(Node& n, PnDn thpn, PnDn thdn, MateLen len, std::uint32_t& inc_flag);
 
