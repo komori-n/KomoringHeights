@@ -264,25 +264,14 @@ inline std::string ToString(PnDn val) {
 }
 
 /**
- * @brief `Move` の Range オブジェクトをスペース区切りの `std::string` へ変換する
- *
- * @param range `Move` のリスト
- * @return `range` をスペース区切りで文字列化したもの
+ * @brief `val` を `operator<<` に従って文字列に変換する
+ * @param val 変換対象（`oss << val` が定義されている）
  */
-template <typename Range,
-          Constraints<decltype(std::declval<Range>().begin()), decltype(std::declval<Range>().end())> = nullptr>
-inline std::string ToString(Range&& range) {
-  std::string ret;
-  for (auto&& move : std::forward<Range>(range)) {
-    ret += USI::move(move);
-    ret += ' ';
-  }
-
-  if (!ret.empty()) {
-    ret.pop_back();
-  }
-
-  return ret;
+template <typename T, Constraints<decltype(std::declval<std::ostream&>() << std::declval<T>())> = nullptr>
+inline std::string ToString(const T& val) {
+  std::ostringstream oss;
+  oss << val;
+  return oss.str();
 }
 
 /**

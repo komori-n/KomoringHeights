@@ -3,6 +3,7 @@
 #include "../../usi.h"
 #include "mate_len.hpp"
 #include "search_result.hpp"
+#include "search_state.hpp"
 #include "typedefs.hpp"
 
 namespace komori {
@@ -118,11 +119,13 @@ std::pair<Move, MateLen> LookUpMaxDisprovenAndNode(tt::TranspositionTable& tt, N
 }
 }  // namespace
 
-void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads) {
+void KomoringHeights::Init(const EngineOption& option, EngineOutputInterface* output) {
   option_ = option;
   tt_.Resize(option_.hash_mb);
-  expansion_list_.resize(num_threads);
+  expansion_list_.resize(option.threads);
   expansion_list_.shrink_to_fit();
+
+  output_ = output;
 }
 
 void KomoringHeights::Clear() {
@@ -171,7 +174,6 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
     if (tl_thread_id == 0) {
       score_ = score;
     }
-    auto info = CurrentInfo();
 
     if (result.Pn() == 0) {
       node_state = NodeState::kProven;
@@ -180,11 +182,14 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
       KOMORI_PRECONDITION(result.Len().Len() <= len.Len());
       if (tl_thread_id == 0) {
         best_moves_ = pv_list_.BestMoves();
-        if (!option_.silent) {
-          sync_cout << CurrentInfo() << "# " << OrdinalNumber(i + 1) << " result: mate in " << best_moves_.size()
-                    << "(upper_bound:" << result.Len() << ")" << sync_endl;
-          Print(n);
+
+        if (output_ != nullptr) {
+          const std::string message = "# " + OrdinalNumber(i + 1) + " result: mate in " +
+                                      std::to_string(best_moves_.size()) +
+                                      "(upper_bound:" + std::to_string(result.Len().Len()) + ")";
+          (*output_)(CurrentState(), message);
         }
+        Print(n);
 
         if (option_.post_search_level == PostSearchLevel::kNone ||
             (option_.post_search_level == PostSearchLevel::kUpperBound && best_moves_.size() == result.Len().Len())) {
@@ -199,8 +204,8 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
       // 余詰探索に突入する
       len = result.Len() - 2;
     } else {
-      if (tl_thread_id == 0 && result.Dn() == 0 && result.Len() < len) {
-        sync_cout << info << "Failed to detect PV" << sync_endl;
+      if (tl_thread_id == 0 && output_ != nullptr && result.Dn() == 0 && result.Len() < len) {
+        (*output_)(CurrentState(), "Failed to detect PV");
       }
 
       if (len != kDepthMaxMateLen) {
@@ -215,9 +220,9 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
         node_state = result.GetNodeState();
       }
 
-      if (tl_thread_id == 0 && !option_.silent) {
-        sync_cout << info << "# " << OrdinalNumber(i + 1) << " result: " << result << sync_endl;
-        Print(n);
+      if (tl_thread_id == 0 && output_ != nullptr) {
+        const std::string message = "# " + OrdinalNumber(i + 1) + " result: " + ToString(result);
+        (*output_)(CurrentState(), message);
       }
       break;
     }
@@ -253,10 +258,10 @@ SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
       break;
     }
 
-    if (tl_thread_id == 0 && (result.Pn() >= kInfinitePnDn || result.Dn() >= kInfinitePnDn)) {
-      auto info = CurrentInfo();
-      sync_cout << info << "error: " << (result.Pn() >= kInfinitePnDn ? "pn" : "dn") << " overflow detected"
-                << sync_endl;
+    if (tl_thread_id == 0 && output_ != nullptr && (result.Pn() >= kInfinitePnDn || result.Dn() >= kInfinitePnDn)) {
+      using std::string_literals::operator""s;
+      const std::string message = "error: "s + (result.Pn() >= kInfinitePnDn ? "pn" : "dn") + " overflow detected";
+      (*output_)(CurrentState(), message);
       break;
     }
 
@@ -546,20 +551,30 @@ void KomoringHeights::UpdateFinalPv(Node& n, Move move, const SearchResult& resu
   }
 }
 
-UsiInfo KomoringHeights::CurrentInfo() const {
-  UsiInfo usi_output = monitor_.GetInfo();
-  usi_output.Set(UsiInfoKey::kHashfull, tt_.Hashfull());
-  usi_output.Set(UsiInfoKey::kScore, score_.ToString());
+SearchState KomoringHeights::CurrentState() const {
+  SearchState state;
 
-  return usi_output;
+  state.sel_depth = monitor_.SelDepth();
+  state.nodes = monitor_.MoveCount();
+  state.nps = monitor_.Nps();
+  state.elapsed_time = monitor_.ElapsedTime();
+  state.hashfull = tt_.Hashfull() / 1000.0;
+  state.score = score_;
+
+  if (!expansion_list_[0].empty() && !pv_search_) {
+    state.best_move = expansion_list_[0].front().BestMove();
+  } else if (!pv_list_.BestMoves().empty()) {
+    state.best_move = pv_list_.BestMoves()[0];
+  }
+
+  return state;
 }
 
 void KomoringHeights::Print(const Node& n) {
-  if (option_.silent) {
+  if (output_ == nullptr) {
     return;
   }
 
-  auto usi_output = CurrentInfo();
   if (!expansion_list_[0].empty() && !pv_search_) {
     // 探索中なら現在の探索情報で pv_list_ を更新する
     const auto& root = expansion_list_[0].front();
@@ -568,7 +583,6 @@ void KomoringHeights::Print(const Node& n) {
     std::vector<Move> best_moves(moves_from_start.begin(), moves_from_start.end());
     pv_list_.Update(root.BestMove(), result, n.GetDepth(), std::move(best_moves));
 
-    usi_output.Set(UsiInfoKey::kCurrMove, USI::move(root.BestMove()));
     // pv_list_ を昇順に並び替えるために、multi_pv_ の値に関係なくすべての子の探索結果を更新しなければならない
     for (const auto& [move, result] : root.GetAllResults()) {
       if (move == root.BestMove() || result.IsFinal()) {
@@ -579,16 +593,20 @@ void KomoringHeights::Print(const Node& n) {
 
       pv_list_.Update(move, result);
     }
-  } else if (!pv_list_.BestMoves().empty()) {
-    usi_output.Set(UsiInfoKey::kCurrMove, USI::move(pv_list_.BestMoves()[0]));
   }
 
+  MultiPVInfo multi_pv_info;
   for (const auto& pv_info : Take(pv_list_.GetPvList(), option_.multi_pv)) {
-    auto score = Score::Make(option_.score_method, pv_info.result, n.IsRootOrNode());
-    score.AddOneIfFinal();
-    usi_output.PushPVBack(pv_info.depth, score.ToString(), ToString(pv_info.pv));
+    PVInfo info{};
+
+    info.score = Score::Make(option_.score_method, pv_info.result, n.IsRootOrNode());
+    info.depth = pv_info.depth;
+    info.score->AddOneIfFinal();
+    info.pv = pv_info.pv;
+
+    multi_pv_info.push_back(std::move(info));
   }
 
-  sync_cout << usi_output << sync_endl;
+  (*output_)(CurrentState(), multi_pv_info);
 }
 }  // namespace komori

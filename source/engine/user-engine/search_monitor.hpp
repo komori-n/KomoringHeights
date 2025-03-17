@@ -11,6 +11,7 @@
 #include "../../thread.h"
 #include "circular_array.hpp"
 #include "periodic_alarm.hpp"
+#include "search_state.hpp"
 #include "typedefs.hpp"
 #include "usi_info.hpp"
 
@@ -69,24 +70,17 @@ class SearchMonitor {
 
   void Stop() { stop_.store(true, std::memory_order_release); }
 
-  /**
-   * @brief 深さ `depth` の局面に訪れたことを報告する
-   * @param depth 深さ
-   */
-  void Visit(Depth depth) {
-    const auto curr_max_depth = max_depth_.load(std::memory_order_relaxed);
-    if (depth > curr_max_depth) {
-      max_depth_.store(depth, std::memory_order_relaxed);
-    }
+  Depth SelDepth() const { return max_depth_.load(std::memory_order_relaxed); }
+  TimePoint ElapsedTime() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time_)
+        .count();
   }
+  /// 現在の探索局面数
+  std::uint64_t MoveCount() const { return Threads.nodes_searched(); }
 
-  /**
-   * @brief 現在の探索情報を `UsiInfo` に詰めて返す。
-   * @return 現在の探索情報
-   */
-  UsiInfo GetInfo() const {
+  std::uint64_t Nps() const {
     const auto curr_time = std::chrono::steady_clock::now();
-    const auto time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(curr_time - start_time_).count();
+    const auto time_ms = ElapsedTime();
 
     const auto move_count = MoveCount();
     std::uint64_t nps = 0;
@@ -101,17 +95,20 @@ class SearchMonitor {
       }
     }
 
-    UsiInfo output;
-    output.Set(UsiInfoKey::kSelDepth, max_depth_.load(std::memory_order_relaxed));
-    output.Set(UsiInfoKey::kTime, time_ms);
-    output.Set(UsiInfoKey::kNodes, move_count);
-    output.Set(UsiInfoKey::kNps, nps);
-
-    return output;
+    return nps;
   }
 
-  /// 現在の探索局面数
-  std::uint64_t MoveCount() const { return Threads.nodes_searched(); }
+  /**
+   * @brief 深さ `depth` の局面に訪れたことを報告する
+   * @param depth 深さ
+   */
+  void Visit(Depth depth) {
+    const auto curr_max_depth = max_depth_.load(std::memory_order_relaxed);
+    if (depth > curr_max_depth) {
+      max_depth_.store(depth, std::memory_order_relaxed);
+    }
+  }
+
   /// 今すぐ置換表使用率をチェックすべきなら true
   bool ShouldCheckHashfull() {
     hashfull_check_skip_--;

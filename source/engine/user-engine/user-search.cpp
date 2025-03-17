@@ -2,15 +2,18 @@
 #include "path_keys.hpp"
 #include "thread_initialization.hpp"
 #include "typedefs.hpp"
+#include "usi_support.hpp"
 
 #if defined(USER_ENGINE)
 
 namespace {
 komori::KomoringHeights g_searcher;
+std::optional<komori::UsiSerializer> g_usi_serializer;
 komori::EngineOption g_option;
 std::atomic_bool g_path_key_init_flag;
 
 komori::NodeState g_search_result = komori::NodeState::kUnknown;
+bool g_root_is_and_node_if_checked = false;
 bool g_is_root_or_node = false;
 
 /// 局面が OR node っぽいかどうかを調べる。困ったら OR node として処理する。
@@ -24,7 +27,7 @@ bool IsPosOrNode(const Position& root_pos) {
     return false;
   }
 
-  if (root_pos.in_check() && g_option.root_is_and_node_if_checked) {
+  if (root_pos.in_check() && g_root_is_and_node_if_checked) {
     return false;
   }
   return true;
@@ -60,7 +63,9 @@ void user_test(Position& pos, std::istringstream& is) {}
 // USIに追加オプションを設定したいときは、この関数を定義すること。
 // USI::init()のなかからコールバックされる。
 void USI::extra_option(USI::OptionsMap& o) {
-  komori::EngineOption::Init(o);
+  komori::InitializeMap(o);
+
+  o["RootIsAndNodeIfChecked"] << Option(true);
 }
 
 // 起動時に呼び出される。時間のかからない探索関係の初期化処理はここに書くこと。
@@ -75,9 +80,17 @@ void Search::clear() {
     g_path_key_init_flag = true;
     komori::PathKeyInit();
   }
-  g_option.Reload(Options);
+  if (const auto maybe_engine_option = komori::ParseEngineOption(Options)) {
+    g_option = *maybe_engine_option;
+  } else {
+    sync_cout << "usi info Error! : Invalid engine option" << sync_endl;
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    std::terminate();
+  }
+  g_root_is_and_node_if_checked = komori::ReadInteger<bool>(Options, "RootIsAndNodeIfChecked");
 
-  g_searcher.Init(g_option, Threads.size());
+  g_usi_serializer.emplace([](const std::string& s) { sync_cout << s << sync_endl; });
+  g_searcher.Init(g_option, &*g_usi_serializer);
 }
 
 // 探索開始時に呼び出される。
@@ -97,7 +110,7 @@ void MainThread::search() {
   Move best_move = MOVE_NONE;
   if (g_search_result == komori::NodeState::kProven) {
     auto best_moves = g_searcher.BestMoves();
-    PrintResult(is_mate_search, LoseKind::kMate, komori::ToString(best_moves));
+    PrintResult(is_mate_search, LoseKind::kMate, USI::move(best_moves));
 
     if (!best_moves.empty()) {
       best_move = best_moves[0];

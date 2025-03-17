@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "engine_option.hpp"
+#include "engine_output_interface.hpp"
 #include "local_expansion.hpp"
 #include "pv_list.hpp"
 #include "score.hpp"
@@ -37,9 +38,9 @@ class KomoringHeights {
   /**
    * @brief エンジンを初期化する
    * @param option 探索オプション
-   * @param num_threads スレッド数
+   * @param output 出力インターフェース
    */
-  void Init(const EngineOption& option, std::uint32_t num_threads);
+  void Init(const EngineOption& option, EngineOutputInterface* output);
   /// 置換表の内容をすべて削除する。ベンチマーク用。
   void Clear();
 
@@ -153,8 +154,7 @@ class KomoringHeights {
   void UpdateFinalPv(Node& n, Move move, const SearchResult& result);
 
   /// 現在の探索情報を取得する
-  /// @pre メインスレッドから呼び出すこと
-  UsiInfo CurrentInfo() const;
+  SearchState CurrentState() const;
 
   /**
    * @brief 探索情報を出力する
@@ -162,6 +162,8 @@ class KomoringHeights {
    * @pre メインスレッドから呼び出すこと
    */
   void Print(const Node& n);
+
+  EngineOutputInterface* output_{};  ///< 出力インターフェース
 
   tt::TranspositionTable tt_;  ///< 置換表
   EngineOption option_;        ///< エンジンオプション
@@ -173,7 +175,7 @@ class KomoringHeights {
   std::vector<InlineStack<LocalExpansion, kDepthMax>> expansion_list_{};  ///< スレッドごとの局面展開のための一時領域
   Score score_{};  ///< 現在の探索評価値。余詰探索中に CurrentInfo() で取得できるようにここにおいておく
 
-  PvList pv_list_;  ///< 各手に対する PV の一覧
+  mutable PvList pv_list_;  ///< 各手に対する PV の一覧。Get するときに sort する必要があるので mutable。
 };
 }  // namespace komori
 

@@ -15,10 +15,17 @@ namespace komori {
  * @brief 現在の探索状況に基づく評価値。
  */
 class Score : DefineNotEqualByEqual<Score> {
+ public:
   /// 内部で用いる整数型
   using ScoreValue = std::int64_t;
 
- public:
+  /// 評価値の種別（勝ちとか負けとか）
+  enum class Kind {
+    kUnknown,  ///< 詰み／不詰未確定
+    kWin,      ///< （開始局面の手番から見て）勝ち
+    kLose,     ///< （開始局面の手番から見て）負け
+  };
+
   /// デフォルトコンストラクタ
   constexpr Score() noexcept = default;
 
@@ -74,18 +81,8 @@ class Score : DefineNotEqualByEqual<Score> {
     return is_root_or_node ? score : -score;
   }
 
-  /// 現在の評価値を USI 文字列で返す
-  std::string ToString() const {
-    const auto depth_max_to_print_max = [](ScoreValue value) { return value >= kDepthMax ? kMatePrintMax : value; };
-    switch (kind_) {
-      case Kind::kWin:
-        return std::string{"mate "} + std::to_string(depth_max_to_print_max(value_));
-      case Kind::kLose:
-        return std::string{"mate -"} + std::to_string(depth_max_to_print_max(value_));
-      default:
-        return std::string{"cp "} + std::to_string(value_);
-    }
-  }
+  Kind GetKind() const { return kind_; }
+  ScoreValue GetValue() const { return value_; }
 
   /// 評価値が詰み／不詰かどうか。
   bool IsFinal() const { return kind_ != Kind::kUnknown; }
@@ -121,12 +118,6 @@ class Score : DefineNotEqualByEqual<Score> {
  private:
   /// 詰まなかったときに表示する詰み手数
   static constexpr ScoreValue kMatePrintMax = 9999;
-  /// 評価値の種別（勝ちとか負けとか）
-  enum class Kind {
-    kUnknown,  ///< 詰み／不詰未確定
-    kWin,      ///< （開始局面の手番から見て）勝ち
-    kLose,     ///< （開始局面の手番から見て）負け
-  };
 
   /// コンストラクタ。`Make()` 以外では構築できないように private に隠しておく
   Score(Kind kind, ScoreValue value) : kind_{kind}, value_{value} {}
