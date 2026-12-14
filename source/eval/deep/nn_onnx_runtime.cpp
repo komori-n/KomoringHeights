@@ -1,4 +1,4 @@
-﻿#include "nn_onnx_runtime.h"
+#include "nn_onnx_runtime.h"
 
 #if defined(YANEURAOU_ENGINE_DEEP) && defined(ONNXRUNTIME)
 

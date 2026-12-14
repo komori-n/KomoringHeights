@@ -1,4 +1,4 @@
-﻿#include "../../config.h"
+#include "../../config.h"
 #if defined(YANEURAOU_ENGINE_DEEP)
 
 #include "PrintInfo.h"

@@ -1,4 +1,4 @@
-﻿#include "nn_tensorrt.h"
+#include "nn_tensorrt.h"
 
 #if defined(YANEURAOU_ENGINE_DEEP) && defined (TENSOR_RT)
 

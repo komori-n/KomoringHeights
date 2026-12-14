@@ -66,19 +66,22 @@ ForEachMacros:
   - foreach
   - Q_FOREACH
   - BOOST_FOREACH
-IncludeBlocks:   Preserve
+IncludeBlocks:   Regroup
 IncludeCategories:
-  - Regex:           '^<ext/.*\.h>'
-    Priority:        2
-    SortPriority:    0
   - Regex:           '^<.*\.h>'
-    Priority:        1
+    Priority:        3
+    SortPriority:    0
+  - Regex:           '^<komori/.*>'
+    Priority:        3
     SortPriority:    0
   - Regex:           '^<.*'
     Priority:        2
     SortPriority:    0
+  - Regex:           '^"\.\./.*'
+    Priority:        4
+    SortPriority:    0
   - Regex:           '.*'
-    Priority:        3
+    Priority:        5
     SortPriority:    0
 IncludeIsMainRegex: '([-_](test|unittest))?$'
 IncludeIsMainSourceRegex: ''
@@ -87,6 +90,7 @@ IndentGotoLabels: true
 IndentPPDirectives: None
 IndentWidth:     2
 IndentWrappedFunctionNames: false
+InsertBraces:    true
 JavaScriptQuotes: Leave
 JavaScriptWrapImports: true
 KeepEmptyLinesAtTheStartOfBlocks: false

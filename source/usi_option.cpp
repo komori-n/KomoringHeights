@@ -1,4 +1,4 @@
-﻿#include "thread.h"
+#include "thread.h"
 #include "tt.h"
 #include "usi.h"
 #include "misc.h"
@@ -137,15 +137,17 @@ namespace USI {
 		// cin/coutの入出力をファイルにリダイレクトする
 		o["WriteDebugLog"] << Option("", [](const Option& o) { start_logger(o); });
 
+#if !defined(USER_ENGINE)
 		// 読みの各局面ですべての合法手を生成する
 		// (普通、歩の2段目での不成などは指し手自体を生成しないが、
 		// これのせいで不成が必要な詰みが絡む問題が解けないことがあるので、このオプションを用意した。)
-#if defined(TANUKI_MATE_ENGINE) || defined(YANEURAOU_MATE_ENGINE) || defined(USER_ENGINE)
+#if defined(TANUKI_MATE_ENGINE) || defined(YANEURAOU_MATE_ENGINE)
 		// 詰将棋エンジンではデフォルトでオン。
 		o["GenerateAllLegalMoves"] << Option(true);
 #else
 		// 通常探索エンジンではデフォルトでオフ。
 		o["GenerateAllLegalMoves"] << Option(false);
+#endif
 #endif
 
 #if defined (USE_ENTERING_KING_WIN)

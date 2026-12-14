@@ -1,4 +1,4 @@
-﻿// NNUE evaluation function layer InputSlice definition
+// NNUE evaluation function layer InputSlice definition
 // NNUE評価関数の層InputSliceの定義
 
 #ifndef NNUE_LAYERS_INPUT_SLICE_H_INCLUDED

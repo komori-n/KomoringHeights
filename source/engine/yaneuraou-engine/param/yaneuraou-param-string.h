@@ -1,4 +1,4 @@
-﻿// yaneuraou-param.h : 元ファイル
+// yaneuraou-param.h : 元ファイル
 // param_conv.pyというPythonのスクリプトにより、以下のファイルは自動生成されます。
 // 1) yaneuraou - param - extern.h
 // 2) yaneuraou - param - array.h

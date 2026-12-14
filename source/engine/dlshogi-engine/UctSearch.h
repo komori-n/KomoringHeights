@@ -1,4 +1,4 @@
-﻿#ifndef __UCTSEARCH_H_INCLUDED__
+#ifndef __UCTSEARCH_H_INCLUDED__
 #define __UCTSEARCH_H_INCLUDED__
 
 #include "../../config.h"

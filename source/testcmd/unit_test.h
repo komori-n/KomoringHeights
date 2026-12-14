@@ -1,4 +1,4 @@
-﻿#ifndef UNIT_TEST_H_INCLUDED
+#ifndef UNIT_TEST_H_INCLUDED
 #define UNIT_TEST_H_INCLUDED
 
 #include <string>

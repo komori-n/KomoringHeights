@@ -16,7 +16,7 @@ LOCAL_PATH := $(call my-dir)
 
 include $(CLEAR_VARS)
 
-CPPFLAGS := -DTARGET_ARCH="$(TARGET_ARCH_ABI)" -DUSE_PTHREADS
+CPPFLAGS := -DTARGET_ARCH="$(TARGET_ARCH_ABI)" -DUSE_PTHREADS -I third-party/saturation_arithmetic
 
 # example: (default build target)
 # $ ndk-build
@@ -140,8 +140,7 @@ ifeq ($(YANEURAOU_EDITION),USER_ENGINE)
 endif
 
 ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
-  CPPFLAGS += -DIS_64BIT -DUSE_NEON -mfpu=neon
-  LOCAL_ARM_NEON := true
+  CPPFLAGS += -DIS_64BIT -DUSE_NEON
 endif
 
 ifeq ($(TARGET_ARCH_ABI),x86_64)
@@ -244,8 +243,37 @@ endif
 
 ifeq ($(YANEURAOU_EDITION),USER_ENGINE)
 LOCAL_SRC_FILES += \
-		../source/engine/user-engine/komoring_heights.cpp \
-		../source/engine/user-engine/user-search.cpp
+                ../source/engine/user-engine/srcs/komori/search/engine/komoring_heights.cpp \
+                ../source/engine/user-engine/srcs/komori/diagnostic/pv_build_provenance.cpp \
+                ../source/engine/user-engine/srcs/komori/search/engine/komoring_heights_fixture.cpp \
+                ../source/engine/user-engine/srcs/komori/search/core/search_core.cpp \
+                ../source/engine/user-engine/srcs/komori/search/core/search_core_diagnostics.cpp \
+                ../source/engine/user-engine/srcs/komori/search/core/search_core_interposition.cpp \
+                ../source/engine/user-engine/srcs/komori/search/core/search_core_certified_probe.cpp \
+                ../source/engine/user-engine/srcs/komori/search/core/search_core_certified_repair.cpp \
+                ../source/engine/user-engine/srcs/komori/search/core/search_core_shorten.cpp \
+                ../source/engine/user-engine/srcs/komori/search/core/search_core_resolve_mate.cpp \
+                ../source/engine/user-engine/srcs/komori/search/core/search_core_pv_witness.cpp \
+                ../source/engine/user-engine/srcs/komori/search/pv/resolve/resolve_mate_lookup.cpp \
+                ../source/engine/user-engine/srcs/komori/search/pv/resolve/resolve_mate_candidates.cpp \
+                ../source/engine/user-engine/srcs/komori/search/pv/certificate/canonical_pool.cpp \
+                ../source/engine/user-engine/srcs/komori/search/pv/certificate/completed_owner.cpp \
+                ../source/engine/user-engine/srcs/komori/search/pv/repair/certified_repair_state.cpp \
+                ../source/engine/user-engine/srcs/komori/search/pv/repair/defense_audit.cpp \
+                ../source/engine/user-engine/srcs/komori/search/pv/certificate/interposition_certificate.cpp \
+                ../source/engine/user-engine/srcs/komori/search/pv/certificate/proof_certificate_reader.cpp \
+                ../source/engine/user-engine/srcs/komori/search/pv/certificate/selection_compare.cpp \
+                ../source/engine/user-engine/srcs/komori/search/report/search_info_reporter.cpp \
+                ../source/engine/user-engine/srcs/komori/search/engine/search_coordinator.cpp \
+                ../source/engine/user-engine/srcs/komori/search/params/evaluation_parameters.cpp \
+                ../source/engine/user-engine/srcs/komori/search/params/evaluation_parameters_loader.cpp \
+                ../source/engine/user-engine/srcs/komori/search/params/search_parameter_json.cpp \
+                ../source/engine/user-engine/srcs/komori/search/params/search_settings_loader.cpp \
+                ../source/engine/user-engine/srcs/komori/ui/usi/usi_engine.cpp \
+                ../source/engine/user-engine/srcs/komori/ui/usi/usi_options.cpp \
+                ../source/engine/user-engine/srcs/komori/ui/usi/usi_serializer.cpp
+LOCAL_C_INCLUDES += ../source/engine/user-engine/srcs
+CPPFLAGS += -isystem source -I source/engine/user-engine/srcs
 endif
 
 ifneq ($(ENGINE_NAME),)
@@ -264,11 +292,11 @@ endif
 
 
 LOCAL_MODULE    := $(ENGINE_NAME)_$(TARGET_ARCH_ABI)
-LOCAL_CXXFLAGS  := -std=c++17 -fno-exceptions -fno-rtti -Wextra -Ofast -MMD -MP -fpermissive -D__STDINT_MACROS -D__STDC_LIMIT_MACROS $(CPPFLAGS)
+LOCAL_CXXFLAGS  := -std=c++17 -fno-exceptions -fno-rtti -Wextra -O3 -ffast-math -MMD -MP -fpermissive -D__STDINT_MACROS -D__STDC_LIMIT_MACROS $(CPPFLAGS)
 LOCAL_CXXFLAGS += -DNDEBUG -fPIE -Wno-unused-parameter -flto
 LOCAL_LDFLAGS += -fPIE -pie -flto
 LOCAL_LDLIBS =
-LOCAL_C_INCLUDES :=
+LOCAL_C_INCLUDES += $(LOCAL_PATH) ../source
 #LOCAL_CPP_FEATURES += exceptions rtti
 #LOCAL_STATIC_LIBRARIES    := -lpthread
 

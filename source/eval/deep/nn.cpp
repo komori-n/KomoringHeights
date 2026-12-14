@@ -1,4 +1,4 @@
-﻿#include "nn.h"
+#include "nn.h"
 
 #if defined(YANEURAOU_ENGINE_DEEP)
 

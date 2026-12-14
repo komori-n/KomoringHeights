@@ -1,4 +1,4 @@
-﻿#include "mate.h"
+#include "mate.h"
 
 #if defined(USE_MATE_1PLY) && !defined(LONG_EFFECT_LIBRARY)
 
@@ -523,6 +523,37 @@ namespace {
 	}
 
 
+	// komori-n: 受け方(Them)の玉の8近傍に、攻め方(~Them)の駒が利かせうる升の上界を返す。
+	// 非遠方駒は実際の利き、遠方駒は盤上の駒による遮断を無視した筋全体を数える。
+	// 1手の移動・駒打ちで利きが増えるのは動かした駒の利きと空き王手の筋だけなので、実際の利きは常にこの集合に含まれる。
+	template <Color Them>
+	Bitboard CoverUpperBound(const Position& pos)
+	{
+		constexpr Color Us = ~Them;
+		const Square sq_king = pos.king_square<Them>();
+		Bitboard sum = AttacksAroundKingNonSlider<Them>(pos);
+		Square from;
+		Bitboard bb = pos.pieces<Us,LANCE>() & check_around_bb<Us>(LANCE, sq_king);
+		while (bb)
+		{
+			from = bb.pop();
+			sum |= lanceStepEffect<Us>(from);
+		}
+		bb = pos.pieces<Us,BISHOP_HORSE>() & check_around_bb<Us>(BISHOP, sq_king);
+		while (bb)
+		{
+			from = bb.pop();
+			sum |= bishopStepEffect(from);
+		}
+		bb = pos.pieces<Us,ROOK_DRAGON>() & check_around_bb<Us>(ROOK, sq_king);
+		while (bb)
+		{
+			from = bb.pop();
+			sum |= rookStepEffect(from);
+		}
+		return sum;
+	}
+
 	// avoidの駒の利きだけは無視して玉周辺の敵の利きを考えるバージョン。
 	// この関数ではわからないため、toの地点から発生する利きはこの関数では感知しない。
 	// 王手がかかっている局面において逃げ場所を見るときに裏側からのpinnerによる攻撃を考慮して、玉はいないものとして
@@ -701,6 +732,116 @@ namespace {
 
 }
 
+namespace {
+	// komori-n: pinned_pieces<Them>(from) は can_piece_capture() で初めて必要になる。大半の候補は手前の判定で
+	// 落ちるので、最初に必要になったときだけ求める。
+	template <Color Them>
+	class LazyPinned
+	{
+	public:
+		LazyPinned(const Position& pos, Square from) : pos_(pos), from_(from) {}
+		const Bitboard& Get()
+		{
+			if (!ready_) { value_ = pos_.pinned_pieces<Them>(from_); ready_ = true; }
+			return value_;
+		}
+	private:
+		const Position& pos_;
+		Square from_;
+		Bitboard value_;
+		bool ready_ = false;
+	};
+}
+
+namespace {
+	// komori-n: 受け方の玉の8近傍を pext で8bitに詰め、「逃げ場の集合を王手駒の利きの上界が塞ぎきれる升」を引く表。
+	// 王手駒の利きの上界は、盤上に飛か龍があれば queenStepEffect、なければ kingEffect と玉を挟んだ反対側の升。
+	struct MateUpperBoundTable
+	{
+		u64 around0, around1;
+		int shift1;
+		u8 blocker[2][256]; // [攻め方の飛・龍が盤上にあるか][逃げ場の集合]
+	};
+	MateUpperBoundTable MateUpperBound[SQ_NB];
+
+	void init_mate_upper_bound()
+	{
+		for (auto sq_king : SQ)
+		{
+			MateUpperBoundTable& table = MateUpperBound[sq_king];
+			const Bitboard around = kingEffect(sq_king);
+			table.around0 = around.extract64<0>();
+			table.around1 = around.extract64<1>();
+			table.shift1 = (int)POPCNT64(table.around0);
+
+			// pext で詰めた順(下位ワードから)は pop() の順と一致する。
+			Square squares[8];
+			int n = 0;
+			Bitboard bb = around;
+			while (bb)
+				squares[n++] = bb.pop();
+
+			for (int has_rook = 0; has_rook < 2; ++has_rook)
+				for (int i = 0; i < n; ++i)
+				{
+					const Square to = squares[i];
+					Bitboard cover = has_rook ? queenStepEffect(to) : kingEffect(to);
+					const Square opposite = nextSquare(to, sq_king);
+					if (!has_rook && opposite != SQ_NB)
+						cover |= opposite;
+
+					int coverable = 0;
+					for (int j = 0; j < n; ++j)
+						if (cover & squares[j])
+							coverable |= 1 << j;
+
+					for (int escapes = 0; escapes < 256; ++escapes)
+						if (!(escapes & ~coverable))
+							table.blocker[has_rook][escapes] |= (u8)(1 << i);
+				}
+		}
+	}
+
+	inline unsigned extract_around(const Bitboard& bb, const MateUpperBoundTable& table)
+	{
+		return (unsigned)(PEXT64(bb.extract64<0>(), table.around0)
+			| (PEXT64(bb.extract64<1>(), table.around1) << table.shift1));
+	}
+
+	template <Color Us>
+	bool can_knight_check(const Position& pos)
+	{
+		const Bitboard check_sq = pos.check_squares(KNIGHT);
+		if (hand_count(pos.hand_of<Us>(), KNIGHT) && (check_sq & ~pos.pieces()))
+			return true;
+
+		Bitboard bb = pos.pieces<Us, KNIGHT>() & check_cand_bb<Us>(PIECE_TYPE_CHECK_KNIGHT, pos.king_square<~Us>());
+		while (bb)
+			if (knightEffect<Us>(bb.pop()) & check_sq & ~pos.pieces<Us>())
+				return true;
+		return false;
+	}
+
+	// komori-n: true なら mate_1ply_imp は手を返さない。cover_ub は CoverUpperBound<~Us>(pos)。
+	// 返す手は味方の支えがある近接王手か桂の王手だけで、王手駒以外が塞げる玉の逃げ場は cover_ub の中に限られる。
+	// よって cover_ub の外の逃げ場を王手駒だけで塞げる升がなければ詰まない。桂は玉の8近傍に利かない。
+	template <Color Us>
+	bool cannot_mate_in_one(const Position& pos, const Bitboard& cover_ub)
+	{
+		constexpr Color Them = ~Us;
+		const Square sq_king = pos.king_square<Them>();
+		const Bitboard around = kingEffect(sq_king);
+		const Bitboard check_to = around & cover_ub & ~pos.pieces<Us>();
+		const Bitboard escapes = around & ~cover_ub & ~pos.pieces<Them>();
+		if (!escapes)
+			return !check_to && !can_knight_check<Us>(pos);
+
+		const MateUpperBoundTable& table = MateUpperBound[sq_king];
+		const int has_rook = (bool)pos.pieces<Us, ROOK_DRAGON>();
+		return !(extract_around(check_to, table) & table.blocker[has_rook][extract_around(escapes, table)]);
+	}
+}
+
 namespace Mate {
 
 	// Mate1Ply関係のテーブル初期化
@@ -708,6 +849,7 @@ namespace Mate {
 	{
 		// CHECK_CAND_BB、CHECK_AROUND_BBの初期化
 		init_check_bb();
+		init_mate_upper_bound();
 	}
 
 	// 1手で詰むならばその指し手を返す。なければMOVE_NONEを返す
@@ -717,6 +859,12 @@ namespace Mate {
 		ASSERT_LV3(!pos.checkers());
 
 		constexpr Color Them = ~Us;
+
+		// komori-n: 詰みがないと分かる局面はここで返す。cover_ub は駒打ちの前置判定でも使う。
+		const Bitboard cover_ub = CoverUpperBound<Them>(pos);
+		if (cannot_mate_in_one<Us>(pos, cover_ub))
+			return MOVE_NONE;
+
 		Square sq_king = pos.king_square(Them);
 
 		// 移動させると(相手側＝非手番側)の玉に対して空き王手となる候補の(手番側)駒のbitboard。
@@ -769,7 +917,7 @@ namespace Mate {
 			// 飛　龍　^金 　^王
 			// こういうケースがあるので龍自体を除去しないとおかしくなるな…。
 
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			LazyPinned<Them> new_pin{pos, from};
 			// ここで調べるのは近接王手だけなのでpinが解除されることはないから移動先toによるpinの解除/増加はなく、
 			// 考慮しなくてよい。
 
@@ -793,7 +941,7 @@ namespace Mate {
 				if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
 
 				// 龍によるtoが玉8近傍の場合の両王手はない。
-				if (can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				if (can_piece_capture<Them>(pos, to, new_pin.Get(), slide)) { continue; }
 				return make_move(from, to , Us , DRAGON);
 			}
 		}
@@ -815,7 +963,7 @@ namespace Mate {
 			// 角
 			//   この場合、飛車を移動させて金があらたにpinに入るのか..
 
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			LazyPinned<Them> new_pin{pos, from};
 
 			while (bb_check)
 			{
@@ -842,7 +990,7 @@ namespace Mate {
 				// 移動元で飛車の、近接王手になっている以上、pin方向と違う方向への移動であるからこれは両王手である。
 				if (dcCandidates & from)
 					;
-				else if (can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				else if (can_piece_capture<Them>(pos, to, new_pin.Get(), slide)) { continue; }
 
 				if (!canPromote(Us, from, to))
 					return make_move(from, to ,Us, ROOK);
@@ -876,7 +1024,7 @@ namespace Mate {
 			//      香
 			// こういう配置から斜めに馬が移動しての王手で金が新たにpinされる。
 
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			LazyPinned<Them> new_pin{pos, from};
 
 			while (bb_check)
 			{
@@ -891,7 +1039,7 @@ namespace Mate {
 				// 移動元で馬だとpin方向を確認しないといけない。違う方向への移動による攻撃なら、これは両王手である。
 				if ((dcCandidates & from) && !aligned(from, to, sq_king))
 					;
-				else if (can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				else if (can_piece_capture<Them>(pos, to, new_pin.Get(), slide)) { continue; }
 
 				return make_move(from, to , Us, HORSE);
 			}
@@ -904,7 +1052,7 @@ namespace Mate {
 			from = bb.pop();
 			Bitboard slide = pos.pieces() ^ from;
 			bb_check = bishopEffect(from, slide) & bb_move & kingEffect(sq_king);
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			LazyPinned<Them> new_pin{pos, from};
 
 			while (bb_check)
 			{
@@ -924,7 +1072,7 @@ namespace Mate {
 				// 移動元で角だとpin方向を変える王手なので、これは両王手である。
 				if (dcCandidates & from)
 					;
-				else if (can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				else if (can_piece_capture<Them>(pos, to, new_pin.Get(), slide)) { continue; }
 
 				if (!canPromote(Us, from, to))
 					return make_move(from, to , Us , BISHOP);
@@ -1303,7 +1451,7 @@ namespace Mate {
 			if (!bb_check) { continue; }
 
 			Bitboard slide   = pos.pieces()          ^ from;
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			LazyPinned<Them> new_pin{pos, from};
 
 			while (bb_check)
 			{
@@ -1314,7 +1462,7 @@ namespace Mate {
 				if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
 				if ((dcCandidates & from) && !aligned(from, to, sq_king))
 					;
-				else if (can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				else if (can_piece_capture<Them>(pos, to, new_pin.Get(), slide)) { continue; }
 				return make_move(from, to , pos.piece_on(from) /* 金相当の駒が何かは不明。 */);
 			}
 		}
@@ -1330,7 +1478,7 @@ namespace Mate {
 			if (!bb_check) { continue; }
 
 			Bitboard slide   = pos.pieces()          ^ from;
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			LazyPinned<Them> new_pin{pos, from};
 
 			while (bb_check)
 			{
@@ -1344,7 +1492,7 @@ namespace Mate {
 				if ((dcCandidates & from) && !aligned(from, to, sq_king))
 					;
 				else
-					if (can_piece_capture<Them>(pos, to, new_pin, slide)) { goto PRO_SILVER; }
+					if (can_piece_capture<Them>(pos, to, new_pin.Get(), slide)) { goto PRO_SILVER; }
 				// fromから移動したことにより、この背後にあった駒によって新たなpinが発生している可能性がある。
 				// fromとtoと玉が直線上にない場合はpinの更新が必要。
 				// これは面倒なのですべての場合で事前に新しいpinを求めることにする。
@@ -1365,7 +1513,7 @@ namespace Mate {
 				if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
 				if ((dcCandidates & from) && !aligned(from, to, sq_king))
 					;
-				else if (can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				else if (can_piece_capture<Them>(pos, to, new_pin.Get(), slide)) { continue; }
 				return make_move_promote(from, to , Us , SILVER);
 			}
 		}
@@ -1379,7 +1527,7 @@ namespace Mate {
 			if (!bb_check) { continue; }
 
 			Bitboard slide   = pos.pieces()          ^ from;
-			Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			LazyPinned<Them> new_pin{pos, from};
 
 			while (bb_check)
 			{
@@ -1396,7 +1544,7 @@ namespace Mate {
 				// 桂馬はpinされているなら移動で必ず両王手になっているはずである。
 				if (dcCandidates & from)
 					;
-				else if (can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				else if (can_piece_capture<Them>(pos, to, new_pin.Get(), slide)) { continue; }
 				return make_move(from, to , Us , KNIGHT);
 
 			PRO_KNIGHT:;
@@ -1411,7 +1559,7 @@ namespace Mate {
 				// 桂馬はpinされているなら移動で必ず両王手になっているはずである。
 				if (dcCandidates & from)
 					;
-				else if (can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				else if (can_piece_capture<Them>(pos, to, new_pin.Get(), slide)) { continue; }
 				return make_move_promote(from, to , Us , KNIGHT);
 			}
 		}
@@ -1990,6 +2138,13 @@ namespace Mate {
 
 		// -- 駒打ちによる即詰み
 
+		// komori-n: 逃げ場の升が上界の外にあれば、攻め方がどの駒を打っても逃げられる。利きの計算が要る判定の前に弾く。
+		// 移動による詰みの判定に同じ前置判定を入れると、実際の探索の局面分布ではかえって遅くなったので入れていない。
+		auto certain_escape = [&](const Bitboard& bb_avoid, Square to_sq) -> bool
+		{
+			return (bool)cover_ub.andnot((bb_avoid | to_sq | pos.pieces<Them>()).andnot(kingEffect(sq_king)));
+		};
+
 		// 駒が打てる場所
 		Bitboard bb_drop = ~pos.pieces();
 
@@ -2005,11 +2160,11 @@ namespace Mate {
 			{
 				to = bb.pop();
 				// toに対して自駒が利いてないと意味ない
-				if (!pos.attackers_to<Us>(to))
-					continue;
-
 				// このtoに飛車を打つものとして…この十字方向には逃げられないわけだから…そこは駄目ですよ、と。
 				bb_attacks = rookStepEffect(to);
+				if (certain_escape(bb_attacks, to)) { continue; }
+				if (!pos.attackers_to<Us>(to))
+					continue;
 
 				if (can_king_escape  <Them>(pos, to, bb_attacks, pos.pieces())) { continue; }
 				if (can_piece_capture<Them>(pos, to, pinned    , pos.pieces())) { continue; }
@@ -2024,9 +2179,9 @@ namespace Mate {
 			if (bb)
 			{
 				to = bb.pop();
-				if (pos.attackers_to<Us>(to))
+				bb_attacks = lanceStepEffect<Us>(to);
+				if (!certain_escape(bb_attacks, to) && pos.attackers_to<Us>(to))
 				{
-					bb_attacks = lanceStepEffect<Us>(to);
 					if (can_king_escape  <Them>(pos, to, bb_attacks, pos.pieces())) { goto SKIP_LANCE; }
 					if (can_piece_capture<Them>(pos, to, pinned    , pos.pieces())) { goto SKIP_LANCE; }
 					return make_move_drop(LANCE, to, Us);
@@ -2046,11 +2201,11 @@ namespace Mate {
 			{
 				to = bb.pop();
 				// toに対して自駒が利いてないと意味ない
-				if (!pos.attackers_to<Us>(to))
-					continue;
-
 				// このtoに角を打つものとして…この斜め方向には逃げられないわけだから…そこは駄目ですよ、と。
 				bb_attacks = bishopStepEffect(to);
+				if (certain_escape(bb_attacks, to)) { continue; }
+				if (!pos.attackers_to<Us>(to))
+					continue;
 
 				if (can_king_escape  <Them>(pos, to, bb_attacks, pos.pieces())) { continue; }
 				if (can_piece_capture<Them>(pos, to, pinned    , pos.pieces())) { continue; }
@@ -2072,10 +2227,10 @@ namespace Mate {
 			{
 				to = bb.pop();
 				// toに対して自駒が利いてないと意味ない
+				bb_attacks = goldEffect<Us>(to);
+				if (certain_escape(bb_attacks, to)) { continue; }
 				if (!pos.attackers_to<Us>(to))
 					continue;
-
-				bb_attacks = goldEffect<Us>(to);
 
 				if (can_king_escape  <Them>(pos, to, bb_attacks, pos.pieces())) { continue; }
 				if (can_piece_capture<Them>(pos, to, pinned    , pos.pieces())) { continue; }
@@ -2102,10 +2257,10 @@ namespace Mate {
 			{
 				to = bb.pop();
 				// toに対して自駒が利いてないと意味ない
+				bb_attacks = silverEffect<Us>(to);
+				if (certain_escape(bb_attacks, to)) { continue; }
 				if (!pos.attackers_to<Us>(to))
 					continue;
-
-				bb_attacks = silverEffect<Us>(to);
 
 				if (can_king_escape  <Them>(pos, to, bb_attacks, pos.pieces())) { continue; }
 				if (can_piece_capture<Them>(pos, to, pinned    , pos.pieces())) { continue; }
@@ -2125,6 +2280,7 @@ namespace Mate {
 				//      bb_attacks =knightEffect(Us, to);
 				// 桂馬はto以外は王が1手で移動できない場所なので求めるまでもない。
 
+				if (certain_escape(Bitboard(ZERO), to)) { continue; }
 				if (can_king_escape  <Them>(pos, to, Bitboard(ZERO), pos.pieces())) { continue; }
 				if (can_piece_capture<Them>(pos, to, pinned        , pos.pieces())) { continue; }
 				return make_move_drop(KNIGHT, to , Us);
@@ -2137,6 +2293,424 @@ namespace Mate {
 		// ↑この関数は、勝ちならばMOVE_NONE以外が返る。勝ちならMOVE_WINもしくは、勝ちになる指し手が返る。
 
 		return MOVE_NONE;
+	}
+
+	// PV構築向けの順序で1手詰めを探す。既存のmate_1ply_imp()とは独立させておく。
+	template <Color Us>
+	Move mate_1ply_for_pv_imp(const Position& pos)
+	{
+		ASSERT_LV3(!pos.checkers());
+
+		constexpr Color Them = ~Us;
+		const Square sq_king = pos.king_square(Them);
+		const Bitboard dcCandidates = pos.blockers_for_king(Them) & pos.pieces<Us>();
+		const Bitboard pinned = pos.blockers_for_king<Them>() & pos.pieces<Them>();
+
+		Square from, to;
+		Bitboard bb;
+		Bitboard bb_attacks;
+
+		// 駒打ちは移動手より駒余りが少なくなるので、先に見つけた時点で返してよい。
+		const Bitboard bb_drop = ~pos.pieces();
+		const Hand our_hand = pos.hand_of<Us>();
+
+		// 金と飛車のどちらを先に返すかは重要ではない。金で省略された升は後続の飛車で拾う。
+		if (hand_count(our_hand, GOLD))
+		{
+			bb = goldEffect(Them, sq_king) & bb_drop;
+			if (hand_count(our_hand, ROOK))
+				bb = pawnEffect<Us>(sq_king).andnot(bb);
+			while (bb)
+			{
+				to = bb.pop();
+				if (!pos.attackers_to<Us>(to))
+					continue;
+				bb_attacks = goldEffect<Us>(to);
+				if (can_king_escape<Them>(pos, to, bb_attacks, pos.pieces())) { continue; }
+				if (can_piece_capture<Them>(pos, to, pinned, pos.pieces())) { continue; }
+				return make_move_drop(GOLD, to, Us);
+			}
+		}
+
+		if (hand_count(our_hand, ROOK))
+		{
+			bb = rookStepEffect(sq_king) & kingEffect(sq_king) & bb_drop;
+			while (bb)
+			{
+				to = bb.pop();
+				if (!pos.attackers_to<Us>(to))
+					continue;
+				bb_attacks = rookStepEffect(to);
+				if (can_king_escape<Them>(pos, to, bb_attacks, pos.pieces())) { continue; }
+				if (can_piece_capture<Them>(pos, to, pinned, pos.pieces())) { continue; }
+				return make_move_drop(ROOK, to, Us);
+			}
+		}
+
+		if (hand_count(our_hand, BISHOP))
+		{
+			bb = cross45StepEffect(sq_king) & bb_drop;
+			while (bb)
+			{
+				to = bb.pop();
+				if (!pos.attackers_to<Us>(to))
+					continue;
+				bb_attacks = bishopStepEffect(to);
+				if (can_king_escape<Them>(pos, to, bb_attacks, pos.pieces())) { continue; }
+				if (can_piece_capture<Them>(pos, to, pinned, pos.pieces())) { continue; }
+				return make_move_drop(BISHOP, to, Us);
+			}
+		}
+
+		if (hand_count(our_hand, SILVER))
+		{
+			if (hand_count(our_hand, GOLD))
+			{
+				if (hand_count(our_hand, BISHOP))
+					goto PV_SILVER_DROP_END;
+				bb = silverEffect<Them>(sq_king) & goldEffect<Them>(sq_king).andnot(bb_drop);
+			}
+			else
+			{
+				bb = silverEffect<Them>(sq_king) & bb_drop;
+			}
+			while (bb)
+			{
+				to = bb.pop();
+				if (!pos.attackers_to<Us>(to))
+					continue;
+				bb_attacks = silverEffect<Us>(to);
+				if (can_king_escape<Them>(pos, to, bb_attacks, pos.pieces())) { continue; }
+				if (can_piece_capture<Them>(pos, to, pinned, pos.pieces())) { continue; }
+				return make_move_drop(SILVER, to, Us);
+			}
+		}
+	PV_SILVER_DROP_END:;
+
+		if (hand_count(our_hand, KNIGHT))
+		{
+			bb = knightEffect<Them>(sq_king) & bb_drop;
+			while (bb)
+			{
+				to = bb.pop();
+				if (can_king_escape<Them>(pos, to, Bitboard(ZERO), pos.pieces())) { continue; }
+				if (can_piece_capture<Them>(pos, to, pinned, pos.pieces())) { continue; }
+				return make_move_drop(KNIGHT, to, Us);
+			}
+		}
+
+		if (hand_count(our_hand, LANCE))
+		{
+			bb = pawnEffect<Them>(sq_king) & bb_drop;
+			if (bb)
+			{
+				to = bb.pop();
+				if (pos.attackers_to<Us>(to))
+				{
+					bb_attacks = lanceStepEffect<Us>(to);
+					if (!can_king_escape<Them>(pos, to, bb_attacks, pos.pieces()) &&
+						!can_piece_capture<Them>(pos, to, pinned, pos.pieces()))
+						return make_move_drop(LANCE, to, Us);
+				}
+			}
+		}
+
+		Move best_move = MOVE_NONE;
+		auto consider = [&](Move move)
+		{
+			if (best_move == MOVE_NONE)
+			{
+				best_move = move;
+				return;
+			}
+
+			const bool capture = pos.capture(move);
+			const bool best_capture = pos.capture(best_move);
+			if (capture != best_capture)
+			{
+				if (!capture)
+					best_move = move;
+				return;
+			}
+			if (capture)
+			{
+				const PieceType captured = raw_type_of(pos.piece_on(to_sq(move)));
+				const PieceType best_captured = raw_type_of(pos.piece_on(to_sq(best_move)));
+				if (captured != best_captured)
+				{
+					if (captured > best_captured)
+						best_move = move;
+					return;
+				}
+			}
+			if (is_promote(move) != is_promote(best_move))
+			{
+				if (is_promote(move))
+					best_move = move;
+				return;
+			}
+			// このルーチンが扱う移動王手は近接、桂、両王手だけで、手順構築での距離はすべて1。
+			if (move < best_move)
+				best_move = move;
+		};
+
+		const Bitboard bb_move = ~pos.pieces<Us>();
+		Bitboard bb_check;
+		const Bitboard our_pinned = pos.blockers_for_king<Us>() & pos.pieces<Us>();
+		const Square our_king = pos.king_square<Us>();
+
+		bb = pos.pieces<Us, DRAGON>();
+		while (bb)
+		{
+			from = bb.pop();
+			const Bitboard slide = pos.pieces() ^ from;
+			bb_check = dragonEffect(from, slide) & bb_move & kingEffect(sq_king);
+			const Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			while (bb_check)
+			{
+				to = bb_check.pop();
+				if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
+				if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
+				bb_attacks = (cross45StepEffect(sq_king) & to) ? dragonEffect(to, slide)
+																	 : rookStepEffect(to) | kingEffect(to);
+				if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
+				if (can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				consider(make_move(from, to, Us, DRAGON));
+			}
+		}
+
+		bb = pos.pieces(Us, ROOK);
+		while (bb)
+		{
+			from = bb.pop();
+			const Bitboard slide = pos.pieces() ^ from;
+			bb_check = rookEffect(from, slide) & bb_move & kingEffect(sq_king);
+			const Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			while (bb_check)
+			{
+				to = bb_check.pop();
+				if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
+				const bool promote = canPromote(Us, from, to);
+				if (promote)
+					bb_attacks = (cross45StepEffect(sq_king) & to) ? dragonEffect(to, slide)
+																		 : rookStepEffect(to) | kingEffect(to);
+				else
+					bb_attacks = rookStepEffect(to);
+				if (!(bb_attacks & sq_king)) { continue; }
+				if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
+				if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
+				if (!(dcCandidates & from) && can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				consider(promote ? make_move_promote(from, to, Us, ROOK) : make_move(from, to, Us, ROOK));
+			}
+		}
+
+		bb = pos.pieces(Us, HORSE);
+		while (bb)
+		{
+			from = bb.pop();
+			const Bitboard slide = pos.pieces() ^ from;
+			bb_check = horseEffect(from, slide) & bb_move & kingEffect(sq_king);
+			const Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			while (bb_check)
+			{
+				to = bb_check.pop();
+				if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
+				if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
+				bb_attacks = bishopStepEffect(to) | kingEffect(to);
+				if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
+				if (!((dcCandidates & from) && !aligned(from, to, sq_king)) &&
+					can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				consider(make_move(from, to, Us, HORSE));
+			}
+		}
+
+		bb = pos.pieces(Us, BISHOP);
+		while (bb)
+		{
+			from = bb.pop();
+			const Bitboard slide = pos.pieces() ^ from;
+			bb_check = bishopEffect(from, slide) & bb_move & kingEffect(sq_king);
+			const Bitboard new_pin = pos.pinned_pieces<Them>(from);
+			while (bb_check)
+			{
+				to = bb_check.pop();
+				if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
+				const bool promote = canPromote(Us, from, to);
+				bb_attacks = promote ? bishopStepEffect(to) | kingEffect(to) : bishopStepEffect(to);
+				if (!(bb_attacks & sq_king)) { continue; }
+				if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
+				if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
+				if (!(dcCandidates & from) && can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+				consider(promote ? make_move_promote(from, to, Us, BISHOP) : make_move(from, to, Us, BISHOP));
+			}
+		}
+
+		bb = check_cand_bb<Us>(PIECE_TYPE_CHECK_LANCE, sq_king) & pos.pieces<Us, LANCE>();
+		while (bb)
+		{
+			from = bb.pop();
+			const Bitboard slide = pos.pieces() ^ from;
+			bb_check = lanceEffect<Us>(from, slide) & bb_move & goldEffect<Them>(sq_king);
+			while (bb_check)
+			{
+				to = bb_check.pop();
+				if (canPromote(Us, to))
+				{
+					bb_attacks = goldEffect<Us>(to);
+					if ((bb_attacks & sq_king) && (pos.attackers_to<Us>(to, slide) ^ from) &&
+						!pos.discovered(from, to, our_king, our_pinned) &&
+						!can_king_escape<Them>(pos, from, to, bb_attacks, slide) &&
+						((dcCandidates & from) || !can_piece_capture<Them>(pos, to, pinned, slide)))
+						consider(make_move_promote(from, to, Us, LANCE));
+				}
+				else
+				{
+					bb_attacks = lanceStepEffect<Us>(to);
+					if ((bb_attacks & sq_king) && (pos.attackers_to<Us>(to, slide) ^ from) &&
+						!pos.discovered(from, to, our_king, our_pinned) &&
+						!can_king_escape<Them>(pos, from, to, bb_attacks, slide) &&
+						((dcCandidates & from) || !can_piece_capture<Them>(pos, to, pinned, slide)))
+						consider(make_move(from, to, Us, LANCE));
+				}
+
+				if ((Us == BLACK ? RANK3_BB : RANK7_BB) & to)
+				{
+					bb_attacks = lanceStepEffect<Us>(to);
+					if ((bb_attacks & sq_king) && (pos.attackers_to<Us>(to, slide) ^ from) &&
+						!pos.discovered(from, to, our_king, our_pinned) &&
+						!can_king_escape<Them>(pos, from, to, bb_attacks, slide) &&
+						!can_piece_capture<Them>(pos, to, pinned, slide))
+						consider(make_move(from, to, Us, LANCE));
+				}
+			}
+		}
+
+		bb = check_cand_bb<Us>(PIECE_TYPE_CHECK_NON_SLIDER, sq_king) &
+			(pos.pieces(Us, GOLDS, SILVER, KNIGHT, PAWN));
+		if (bb)
+		{
+			bb = check_cand_bb<Us>(PIECE_TYPE_CHECK_GOLD, sq_king) & pos.pieces(Us, GOLDS);
+			while (bb)
+			{
+				from = bb.pop();
+				bb_check = goldEffect<Us>(from) & bb_move & goldEffect<Them>(sq_king);
+				if (!bb_check) { continue; }
+				const Bitboard slide = pos.pieces() ^ from;
+				const Bitboard new_pin = pos.pinned_pieces<Them>(from);
+				while (bb_check)
+				{
+					to = bb_check.pop();
+					if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
+					if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
+					bb_attacks = goldEffect<Us>(to);
+					if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
+					if (!((dcCandidates & from) && !aligned(from, to, sq_king)) &&
+						can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+					consider(make_move(from, to, pos.piece_on(from)));
+				}
+			}
+
+			bb = check_cand_bb(Us, PIECE_TYPE_CHECK_SILVER, sq_king) & pos.pieces(Us, SILVER);
+			while (bb)
+			{
+				from = bb.pop();
+				bb_check = silverEffect<Us>(from) & bb_move & kingEffect(sq_king);
+				if (!bb_check) { continue; }
+				const Bitboard slide = pos.pieces() ^ from;
+				const Bitboard new_pin = pos.pinned_pieces<Them>(from);
+				while (bb_check)
+				{
+					to = bb_check.pop();
+					bb_attacks = silverEffect<Us>(to);
+					if ((bb_attacks & sq_king) && (pos.attackers_to<Us>(to, slide) ^ from) &&
+						!pos.discovered(from, to, our_king, our_pinned) &&
+						!can_king_escape<Them>(pos, from, to, bb_attacks, slide) &&
+						(((dcCandidates & from) && !aligned(from, to, sq_king)) ||
+						 !can_piece_capture<Them>(pos, to, new_pin, slide)))
+						consider(make_move(from, to, Us, SILVER));
+
+					if (!canPromote(Us, from, to)) { continue; }
+					bb_attacks = goldEffect(Us, to);
+					if (!(bb_attacks & sq_king)) { continue; }
+					if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
+					if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
+					if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
+					if (!((dcCandidates & from) && !aligned(from, to, sq_king)) &&
+						can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+					consider(make_move_promote(from, to, Us, SILVER));
+				}
+			}
+
+			bb = check_cand_bb(Us, PIECE_TYPE_CHECK_KNIGHT, sq_king) & pos.pieces<Us, KNIGHT>();
+			while (bb)
+			{
+				from = bb.pop();
+				bb_check = knightEffect<Us>(from) & bb_move;
+				if (!bb_check) { continue; }
+				const Bitboard slide = pos.pieces() ^ from;
+				const Bitboard new_pin = pos.pinned_pieces<Them>(from);
+				while (bb_check)
+				{
+					to = bb_check.pop();
+					bb_attacks = knightEffect<Us>(to);
+					if (bb_attacks & sq_king)
+					{
+						if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
+						if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
+						if (!(dcCandidates & from) && can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+						consider(make_move(from, to, Us, KNIGHT));
+						continue;
+					}
+
+					if (!canPromote(Us, from, to)) { continue; }
+					bb_attacks = goldEffect<Us>(to);
+					if (!(bb_attacks & sq_king)) { continue; }
+					if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
+					if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
+					if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
+					if (!(dcCandidates & from) && can_piece_capture<Them>(pos, to, new_pin, slide)) { continue; }
+					consider(make_move_promote(from, to, Us, KNIGHT));
+				}
+			}
+
+			if (check_cand_bb<Us>(PIECE_TYPE_CHECK_PAWN_WITH_NO_PRO, sq_king) & pos.pieces<Us, PAWN>())
+			{
+				to = sq_king + (Us == BLACK ? SQ_D : SQ_U);
+				from = to + (Us == BLACK ? SQ_D : SQ_U);
+				if ((pos.piece_on(to) == NO_PIECE || color_of(pos.piece_on(to)) == Them) && !canPromote(Us, to))
+				{
+					const Bitboard slide = pos.pieces() ^ from;
+					if ((pos.attackers_to<Us>(to, slide) ^ from) &&
+						!pos.discovered(from, to, our_king, our_pinned) &&
+						!can_king_escape<Them>(pos, from, to, Bitboard(ZERO), slide) &&
+						!can_piece_capture<Them>(pos, to, pinned, slide))
+						consider(make_move(from, to, Us, PAWN));
+				}
+			}
+
+			bb = check_cand_bb<Us>(PIECE_TYPE_CHECK_PAWN_WITH_PRO, sq_king) & pos.pieces<Us, PAWN>();
+			while (bb)
+			{
+				from = bb.pop();
+				to = from + (Us == BLACK ? SQ_U : SQ_D);
+				if (pos.piece_on(to) != NO_PIECE && color_of(pos.piece_on(to)) != Them) { continue; }
+				bb_attacks = goldEffect<Us>(to);
+				if (!(bb_attacks & sq_king)) { continue; }
+				const Bitboard slide = pos.pieces() ^ from;
+				if (!(pos.attackers_to<Us>(to, slide) ^ from)) { continue; }
+				if (pos.discovered(from, to, our_king, our_pinned)) { continue; }
+				if (can_king_escape<Them>(pos, from, to, bb_attacks, slide)) { continue; }
+				if (can_piece_capture<Them>(pos, to, pinned, slide)) { continue; }
+				consider(make_move_promote(from, to, Us, PAWN));
+			}
+		}
+
+		return best_move;
+	}
+
+	Move mate_1ply_for_pv(const Position& pos)
+	{
+		return pos.side_to_move() == BLACK ? mate_1ply_for_pv_imp<BLACK>(pos) : mate_1ply_for_pv_imp<WHITE>(pos);
 	}
 
 	// 現局面で1手詰めであるかを判定する。1手詰めであればその指し手を返す。

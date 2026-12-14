@@ -1,0 +1,7 @@
+# clangd-tidy (script/check_clang_tidy.py) 用の設定。
+# コンパイラ警告は通常ビルドで確認するため、ここでは clang-tidy の診断だけを残す。
+CompileFlags:
+  Add: [-w]
+Diagnostics:
+  UnusedIncludes: None
+  MissingIncludes: None

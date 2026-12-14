@@ -66,8 +66,10 @@ ARCHCPUS=(
   SSSE3
   SSE2
   NO_SSE
+  ARM64
   GRAVITON2
   M1
+  M2
   OTHER
 )
 
@@ -199,8 +201,22 @@ for COMPILER in ${COMPILERSARR[@]}; do
                     set -f
                     echo "* archcpu: ${ARCHCPU}"
                     TGSTR=${FILESTR[$EDITION]}-${OS}-${CSTR}-${TARGET}-${ARCHCPU}
+                    if [[ $EDITION == USER_ENGINE ]]; then
+                      # 配布名は短くする。既定(clang++・normal)以外のビルドは、上書きしないように後ろへ付ける。
+                      TGSTR=KomoringHeights-${OS}-${ARCHCPU}
+                      if [[ $CSTR != clang++ ]]; then TGSTR+=-${CSTR}; fi
+                      if [[ $TARGET != normal ]]; then TGSTR+=-${TARGET}; fi
+                    fi
                     ${MAKE} -f ${MAKEFILE} clean YANEURAOU_EDITION=${EDITIONSTR[$EDITION]} ${EXTRA}
-                    nice ${MAKE} -f ${MAKEFILE} -j${JOBS} ${TARGET} TARGET_CPU=${ARCHCPU} YANEURAOU_EDITION=${EDITIONSTR[$EDITION]} COMPILER=${COMPILER} TARGET=${BUILDDIR}/${TGSTR} ${EXTRA} >& >(tee ${BUILDDIR}/${TGSTR}.log) || exit $?
+                    nice ${MAKE} -f ${MAKEFILE} -j${JOBS} ${TARGET} TARGET_CPU=${ARCHCPU} YANEURAOU_EDITION=${EDITIONSTR[$EDITION]} COMPILER=${COMPILER} ${EXTRA} >& >(tee ${BUILDDIR}/${TGSTR}.log) || exit $?
+                    # make normal は成果物検証のため既定のTARGET(kh-usi-engine)を要求するので、ビルド後にコピーする
+                    cp kh-usi-engine ${BUILDDIR}/${TGSTR}
+                    if [[ $EDITION == USER_ENGINE ]]; then
+                      cp engine/user-engine/docs/EngineOptions.txt ${BUILDDIR}/${TGSTR}.txt
+                      cp engine/user-engine/docs/EngineOptions.txt ${BUILDDIR}/EngineOptions.txt
+                      # 将棋所はエンジンと同じフォルダの <exe名>_ja.txt でオプション名を日本語化する
+                      cp engine/user-engine/docs/usi_options_ja.txt ${BUILDDIR}/${TGSTR}_ja.txt
+                    fi
                     ${MAKE} -f ${MAKEFILE} clean YANEURAOU_EDITION=${EDITIONSTR[$EDITION]} ${EXTRA}
                     break
                   fi

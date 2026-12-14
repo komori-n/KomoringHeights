@@ -17,7 +17,20 @@
 # msys2_build.sh -c clang++,g++ -e '*KPPT*,*NNUE*'
 
 OS=Windows_NT
+TOOLCHAIN=msys2
 MAKE=mingw32-make
+# mingw32-make is provided by the mingw-w64-*-make package.
+# Install it automatically if missing.
+if ! command -v "$MAKE" >/dev/null 2>&1; then
+  echo "$MAKE not found. Installing..." >&2
+  if command -v pacman >/dev/null 2>&1; then
+    if [ "$(uname -m)" = "x86_64" ]; then
+      pacman --needed --noconfirm -S mingw-w64-x86_64-make || true
+    else
+      pacman --needed --noconfirm -S mingw-w64-i686-make || true
+    fi
+  fi
+fi
 MAKEFILE=Makefile
 JOBS=`grep -c ^processor /proc/cpuinfo 2>/dev/null`
 
@@ -189,10 +202,22 @@ for COMPILER in ${COMPILERSARR[@]}; do
                   set +f
                   if [[ $ARCHCPU == $ARCHCPUSPTN ]]; then
                     echo "* cpu: ${CPU}"
-                    TGSTR=${FILESTR[$EDITION]}-msys2-${CSTR}-${TARGET}
+                    TGSTR=${FILESTR[$EDITION]}-${TOOLCHAIN}-${CSTR}-${TARGET}-${ARCHCPU}
+                    if [[ $EDITION == USER_ENGINE ]]; then
+                      # 配布名は短くする。既定(clang++・normal)以外のビルドは、上書きしないように後ろへ付ける。
+                      TGSTR=KomoringHeights-windows-${ARCHCPU}
+                      if [[ $CSTR != clang++ ]]; then TGSTR+=-${CSTR}; fi
+                      if [[ $TARGET != normal ]]; then TGSTR+=-${TARGET}; fi
+                    fi
                     ${MAKE} -f ${MAKEFILE} clean YANEURAOU_EDITION=${EDITIONSTR[$EDITION]} ${EXTRA}
                     nice ${MAKE} -f ${MAKEFILE} -j${JOBS} ${TARGET} YANEURAOU_EDITION=${EDITIONSTR[$EDITION]} COMPILER=${COMPILER} TARGET_CPU=${ARCHCPU} ${EXTRA} >& >(tee ${BUILDDIR}/${TGSTR}.log) || exit $?
-                    cp KomoringHeights-by-gcc.exe ${BUILDDIR}/${TGSTR}.exe
+                    cp kh-usi-engine.exe ${BUILDDIR}/${TGSTR}.exe
+                    if [[ $EDITION == USER_ENGINE ]]; then
+                      cp engine/user-engine/docs/EngineOptions.txt ${BUILDDIR}/${TGSTR}.txt
+                      cp engine/user-engine/docs/EngineOptions.txt ${BUILDDIR}/EngineOptions.txt
+                      # 将棋所はエンジンと同じフォルダの <exe名>_ja.txt でオプション名を日本語化する
+                      cp engine/user-engine/docs/usi_options_ja.txt ${BUILDDIR}/${TGSTR}_ja.txt
+                    fi
                     ${MAKE} -f ${MAKEFILE} clean YANEURAOU_EDITION=${EDITIONSTR[$EDITION]} ${EXTRA}
                     set -f
                     break

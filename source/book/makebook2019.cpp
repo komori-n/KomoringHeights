@@ -1,4 +1,4 @@
-﻿#include "../types.h"
+#include "../types.h"
 
 #if defined (ENABLE_MAKEBOOK_CMD) && (defined(EVAL_LEARN) || defined(YANEURAOU_ENGINE_DEEP))
 

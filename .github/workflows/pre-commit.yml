@@ -1,47 +1,32 @@
----
 name: pre-commit
 
 on:
-  push:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   run:
-    runs-on: ubuntu-22.04
+    # clangd-tidy の診断は clangd の版で変わる。手元の開発環境(Ubuntu 24.04、clangd 18)とそろえる。
+    runs-on: ubuntu-24.04
     steps:
-    - name: Checkout own repository
-      uses: actions/checkout@v2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       with:
         path: main
         submodules: true
-
-    - name: install clang-17
-      run: |
-        # Remove packages that conflict with clang-17 installation
-        sudo apt remove -y \
-        liblldb-11 libomp-11-dev libomp5-11 lldb-11 python3-lldb-11 \
-        liblldb-12 libomp-12-dev libomp5-12 lldb-12 python3-lldb-12
-        # install clang-17
-        wget https://apt.llvm.org/llvm.sh
-        sudo bash ./llvm.sh 17
-        sudo apt install build-essential libopenblas-dev clang-17 libomp-17-dev clang-format-17 libclang-rt-17-dev
-        sudo cat /etc/apt/sources.list
-        sudo ls -R /etc/apt/sources.list.d
-
-    - name: install libraries
-      run: |
-        wget https://github.com/linux-test-project/lcov/releases/download/v1.16/lcov-1.16.tar.gz
-        tar xvf lcov-1.16.tar.gz
-        cd lcov-1.16
-        sudo make install
-
-        pip install pre-commit cpplint coverxygen
-        sudo apt-get update && sudo apt-get install doxygen graphviz
-
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      with:
+        python-version: '3.x'
+        cache: 'pip'
+    # clangd-tidy の hook は bear で make を見て compile_commands.json を作るので、clang++ も要る。
+    - name: install clang, clangd and bear
+      run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang clangd bear
+    - run: pip install pre-commit clangd-tidy
     - name: run pre-commit
       run: |
-        export CC=clang-17
-        export CXX=clang++-17
-
         cd main
         pre-commit run -a

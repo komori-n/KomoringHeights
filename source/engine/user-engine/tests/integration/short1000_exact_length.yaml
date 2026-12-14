@@ -1,0 +1,204 @@
+short1000_exact_length:
+  description: short1000 で KH の手数が exact_memo_probe の最短手数(メモ定義)と DB 手数に一致し、速く解ける問題。mate_len は完全一致で固定する。
+  time_limit: 600000
+  tests:
+    - name: short1000-5-len7
+      sfen: 6kg1/5g3/7B1/5SN2/9/9/9/9/7L1 b N2rb2g3s2n3l18p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-11-len5
+      sfen: 9/8+B/9/9/9/9/9/3p5/k1NN5 b RSrb4g3s2n4l17p 1
+      result: proven
+      mate_len: 5
+    - name: short1000-13-len9
+      sfen: 9/9/9/9/9/2B6/5S3/4gR3/4k4 b rb3g3s4n4l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-45-len7
+      sfen: 9/5+S3/9/5S1k1/9/8+N/6N2/9/5R2L b r2b4g2s2n3l18p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-59-len9
+      sfen: 9/9/6P2/5+B2k/8g/7G1/7+N1/9/7R1 b rb2g4s3n4l17p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-60-len5
+      sfen: 2+Ps5/k2G5/9/9/9/9/4+B4/9/9 b RLrb3g3s4n3l17p 1
+      result: proven
+      mate_len: 5
+    - name: short1000-98-len5
+      sfen: 9/9/6+L1+L/R3B3g/6B1k/9/9/9/9 b r3g4s4n2l18p 1
+      result: proven
+      mate_len: 5
+    - name: short1000-114-len5
+      sfen: 9/2+R6/9/9/9/9/9/9/kB7 b BGr3g4s4n4l18p 1
+      result: proven
+      mate_len: 5
+    - name: short1000-129-len7
+      sfen: +B8/9/9/9/9/5+R3/6+Sg1/7k1/9 b rb3g3s4n4l18p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-145-len11
+      sfen: 9/9/9/9/9/9/6+PS1/3R5/5Sk1L b r2b4g2s4n3l17p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-152-len5
+      sfen: k8/2S6/8R/9/9/9/9/9/9 b Lr2b4g3s4n3l18p 1
+      result: proven
+      mate_len: 5
+    - name: short1000-155-len11
+      sfen: 8l/5+B2k/9/7Br/6GN1/9/9/9/9 b r3g4s3n3l18p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-157-len11
+      sfen: 9/9/3B5/9/9/6+R2/6RBS/9/6N1k b 4g3s3n4l18p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-165-len11
+      sfen: 5+R3/9/9/6n2/7+P1/9/5B1k1/9/7NG b rb3g4s2n4l17p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-167-len9
+      sfen: 5+R3/9/9/7S1/6g2/7kB/5B3/9/9 b r3g3s4n4l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-177-len5
+      sfen: 9/3R5/9/9/9/9/6S2/3S3G1/5k3 b Brb3g2s4n4l18p 1
+      result: proven
+      mate_len: 5
+    - name: short1000-187-len9
+      sfen: 9/9/9/+R4RS2/6ks1/9/9/5G3/9 b 2b3g2s4n4l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-232-len11
+      sfen: 9/9/9/9/9/4+B4/6+L2/2G3GR1/4k4 b rb2g4s4n3l18p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-238-len9
+      sfen: 9/9/6+R2/9/9/9/9/9/6SLk b r2b4g3s4n3l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-241-len11
+      sfen: 9/6+R2/9/9/9/6S+Pg/9/6S1k/6S2 b r2b3gs4n4l17p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-252-len7
+      sfen: 9/9/9/9/6+B2/5+B3/9/9/4k+p3 b RSr4g3s4n4l17p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-253-len11
+      sfen: 9/3+R5/9/9/9/5+B3/3+N1+P+N2/7G1/5k3 b rb3g4s2n4l17p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-270-len7
+      sfen: 9/2s+B2R2/pk7/9/9/9/2N6/9/9 b Grb3g3s3n4l17p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-277-len5
+      sfen: 2+R6/9/9/9/9/9/9/9/k8 b BGrb3g4s4n4l18p 1
+      result: proven
+      mate_len: 5
+    - name: short1000-288-len9
+      sfen: 9/9/9/9/9/9/2+R2+SS1+P/6k2/8B b rb4g2s4n4l17p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-307-len7
+      sfen: 4+R4/9/9/9/5+B3/9/5G3/9/6Sk1 b rb3g3s4n4l18p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-331-len7
+      sfen: 9/9/+B8/9/9/9/8G/6+N1r/8k b rb3g4s3n4l18p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-337-len9
+      sfen: 9/3R5/9/9/9/4B+L3/2S4+L1/4Sk3/9 b rb4g2s4n2l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-364-len5
+      sfen: 9/4B4/8p/8k/8n/5N3/9/9/9 b 2Rb4g4s2n4l17p 1
+      result: proven
+      mate_len: 5
+    - name: short1000-383-len11
+      sfen: 9/9/5G3/4R2+N1/9/6k2/9/7+B1/5G3 b rb2g4s3n4l18p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-385-len9
+      sfen: 9/9/9/9/9/2S6/2G6/k8/2B6 b RSrb3g2s4n4l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-329-len11
+      sfen: 9/9/3+R2+R2/9/9/9/3S1S+S2/3+N1k3/9 b 2b4gs3n4l18p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-651-len11
+      sfen: 6+R2/9/9/9/6+PB1/6gk1/9/9/7N1 b rb3g4s3n4l17p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-409-len9
+      sfen: 9/9/9/9/9/9/4R2+N1/9/7Bk b Rb4g4s3n4l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-473-len11
+      sfen: 6+R2/9/9/9/9/7Bk/6Sg1/6S2/9 b rb3g2s4n4l18p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-491-len7
+      sfen: 9/9/9/9/9/9/5S1SS/1R2G4/6k2 b r2b3gs4n4l18p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-523-len11
+      sfen: 9/9/3Nk4/2+P2N3/3B5/9/9/9/5+R3 b rb4g4s2n4l17p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-535-len9
+      sfen: B8/9/9/9/4+R3G/9/8k/6S2/6S2 b rb3g2s4n4l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-553-len9
+      sfen: 5B2k/7P1/5G3/6G2/9/9/9/B8/9 b 2r2g4s4n4l17p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-641-len11
+      sfen: 9/5S3/5G3/6k2/6B2/7G1/9/7L1/9 b 2rb2g3s4n3l18p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-682-len11
+      sfen: 9/9/9/5+N3/8k/9/9/7S1/3+B1+R3 b rb4g3s3n4l18p 1
+      result: proven
+      mate_len: 11
+    - name: short1000-715-len9
+      sfen: 9/9/9/9/9/2R3S1S/9/5S+L1k/9 b r2b4gs4n3l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-393-len9
+      sfen: 9/9/9/9/9/9/2+B6/2R2S3/4gk3 b rb3g3s4n4l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-362-len7
+      sfen: 2+R6/9/9/9/9/+B8/9/2G2R3/k8 b b3g4s4n4l18p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-106-len7
+      sfen: 9/9/9/9/2B6/9/8S/3R2G2/8k b rb3g3s4n4l18p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-696-len13
+      sfen: 9/9/9/9/9/9/1+R3S3/4+L4/6kgG b r2b2g3s4n3l18p 1
+      result: proven
+      mate_len: 13
+    - name: short1000-565-len7
+      sfen: 9/9/9/9/6+B2/9/+R4S+P2/8G/6k2 b rb3g3s4n4l17p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-447-len9
+      sfen: 9/9/9/R5+R2/4kB3/9/9/4G4/9 b b3g4s4n4l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-271-len7
+      sfen: 9/9/9/9/9/5BR2/2+R3+N2/9/7kS b b4g3s3n4l18p 1
+      result: proven
+      mate_len: 7
+    - name: short1000-21-len7
+      sfen: 9/9/9/9/9/3B5/8S/1R4+P2/8k b rb4g3s4n4l17p 1
+      result: proven
+      mate_len: 7

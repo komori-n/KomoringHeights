@@ -1,4 +1,4 @@
-﻿#ifndef EVALHASH_H_INCLUDED
+#ifndef EVALHASH_H_INCLUDED
 #define EVALHASH_H_INCLUDED
 
 #include "../types.h"

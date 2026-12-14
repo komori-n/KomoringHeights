@@ -1,4 +1,4 @@
-﻿// NNUE評価関数に関するUSI拡張コマンド
+// NNUE評価関数に関するUSI拡張コマンド
 
 #include "../../config.h"
 

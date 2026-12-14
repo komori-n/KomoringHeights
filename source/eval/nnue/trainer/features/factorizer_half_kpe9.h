@@ -1,4 +1,4 @@
-﻿// NNUE評価関数の特徴量変換クラステンプレートのHalfKPE9用特殊化
+// NNUE評価関数の特徴量変換クラステンプレートのHalfKPE9用特殊化
 
 #ifndef _NNUE_TRAINER_FEATURES_FACTORIZER_HALF_KPE9_H_
 #define _NNUE_TRAINER_FEATURES_FACTORIZER_HALF_KPE9_H_

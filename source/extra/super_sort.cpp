@@ -1,4 +1,4 @@
-﻿#include "../config.h"
+#include "../config.h"
 #if defined(USE_SUPER_SORT) && defined(USE_AVX2)
 #include "../types.h"
 #include "../misc.h"

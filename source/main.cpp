@@ -1,4 +1,4 @@
-﻿//#include <iostream>
+//#include <iostream>
 //#include "bitboard.h"
 //#include "position.h"
 #include "search.h"

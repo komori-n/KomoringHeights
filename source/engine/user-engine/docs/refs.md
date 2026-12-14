@@ -23,7 +23,7 @@ df-pn+アルゴリズムにおける二重カウント問題対策のコード�
 
 - 1局面の合法王手の最大数[^legal-check]
 - やねうら王 詰将棋500万問問題集[^yane-5-million]
-- shtsume[^shtsume]
+- shtsume[^shtsume]: 詰み手順の構築と短縮について、詰みを証明してから手順を組み立てて短縮する構成と、そのためのデータ構造（置換表のエントリと候補手リストの持ち方）を参考にした。
 
 [^superiority]: 脊尾昌宏. (1999). 詰将棋を解くアルゴリズムにおける優越関係の効率的な利用について. ゲームプログラミングワークショップ 1999 論文集, 1999(14), 129-136.
 [^wpns]: Ueda, Toru, et al. "Weak proof-number search." Computers and Games: 6th International Conference, CG 2008, Beijing, China, September 29-October 1, 2008. Proceedings 6. Springer Berlin Heidelberg, 2008.

@@ -1,4 +1,4 @@
-﻿#ifndef _BOOK_H_INCLUDED_
+#ifndef _BOOK_H_INCLUDED_
 #define _BOOK_H_INCLUDED_
 
 #include "../types.h"

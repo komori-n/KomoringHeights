@@ -1,4 +1,4 @@
-﻿// Definition of index list of input features
+// Definition of index list of input features
 // 入力特徴量のインデックスリストの定義
 
 #ifndef NNUE_FEATURES_INDEX_LIST_H_INCLUDED

@@ -1,4 +1,4 @@
-﻿#include "long_effect.h"
+#include "long_effect.h"
 
 // namespace Effect8 { Directions direc_table[SQ_NB_PLUS1][SQ_NB_PLUS1]; }
 // → shogi.cppで定義している。LONG_EFFECT_LIBRARYが必要なときは、この定義も用意すること。

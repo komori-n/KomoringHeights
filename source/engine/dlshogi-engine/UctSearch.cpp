@@ -1,4 +1,4 @@
-﻿#include "UctSearch.h"
+#include "UctSearch.h"
 
 #if defined(YANEURAOU_ENGINE_DEEP)
 

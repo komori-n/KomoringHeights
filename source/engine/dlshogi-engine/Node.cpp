@@ -1,4 +1,4 @@
-﻿#include "Node.h"
+#include "Node.h"
 #if defined(YANEURAOU_ENGINE_DEEP)
 #include "../../misc.h"
 

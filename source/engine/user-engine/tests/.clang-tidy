@@ -1,0 +1,18 @@
+# テストは書きやすさを優先し、明らかなバグ(use-after-move など)だけを検査する。
+# 親の設定は継承しない。関数サイズ系などを親へ追加しても、テストには効かせない。
+InheritParentConfig: false
+Checks: >
+  -*,
+  bugprone-use-after-move,
+  bugprone-dangling-handle,
+  bugprone-infinite-loop,
+  bugprone-undefined-memory-manipulation,
+  google-build-explicit-make-pair,
+  google-build-namespaces,
+  google-build-using-namespace,
+  google-explicit-constructor,
+  google-readability-casting,
+  google-readability-todo,
+  google-runtime-int,
+  google-runtime-operator,
+  modernize-use-override

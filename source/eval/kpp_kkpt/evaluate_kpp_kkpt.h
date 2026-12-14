@@ -1,4 +1,4 @@
-﻿#ifndef _EVALUATE_KPP_KKPT_H_
+#ifndef _EVALUATE_KPP_KKPT_H_
 #define _EVALUATE_KPP_KKPT_H_
 
 #include "../../config.h"

@@ -1,4 +1,4 @@
-﻿#ifndef __DLSHOGI_EVALUATE_H_INCLUDED__
+#ifndef __DLSHOGI_EVALUATE_H_INCLUDED__
 #define __DLSHOGI_EVALUATE_H_INCLUDED__
 
 #include "../../config.h"

@@ -1,4 +1,4 @@
-﻿#include "types.h"
+#include "types.h"
 #include "usi.h"
 #include "search.h"
 #include "tt.h"

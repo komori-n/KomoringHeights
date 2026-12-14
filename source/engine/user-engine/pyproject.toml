@@ -1,0 +1,4 @@
+[tool.ruff]
+line-length = 120
+lint.extend-select = ["I"]
+lint.ignore = ["E501"]

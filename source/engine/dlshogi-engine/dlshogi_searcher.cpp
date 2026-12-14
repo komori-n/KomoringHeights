@@ -1,4 +1,4 @@
-﻿#include "dlshogi_searcher.h"
+#include "dlshogi_searcher.h"
 
 #if defined(YANEURAOU_ENGINE_DEEP)
 

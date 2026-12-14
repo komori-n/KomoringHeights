@@ -1,4 +1,4 @@
-﻿#ifndef __ALL_H_INCLUDED__
+#ifndef __ALL_H_INCLUDED__
 #define __ALL_H_INCLUDED__
 
 // すべてのheaderを読み込むheader

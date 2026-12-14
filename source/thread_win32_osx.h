@@ -1,4 +1,4 @@
-﻿#ifndef THREAD_WIN32_OSX_H_INCLUDED
+#ifndef THREAD_WIN32_OSX_H_INCLUDED
 #define THREAD_WIN32_OSX_H_INCLUDED
 
 // ----------------------------

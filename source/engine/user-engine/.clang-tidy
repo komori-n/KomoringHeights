@@ -1,76 +1,54 @@
 ---
+InheritParentConfig: false
+
+# コミット時の clangd-tidy (script/check_clang_tidy.py) 用。
+# 既存コードで警告が出ないことを前提に、明らかなバグ系のチェックだけを有効にする。
+# clang-analyzer-* と bugprone-use-after-move は clangd が実行しないため含めない。
+# スタイル系は使わない。性能に直結する performance-* と、機械的に直せる少数の readability/modernize/misc だけ個別に有効にする。
 Checks: >
   -*,
   bugprone-*,
   concurrency-*,
-  cppcoreguidelines-*
-  google-*,
-  misc-*,
-  modernize-*,
-  performance-*,
-  portability-*,
-  readability-*,
+  google-build-explicit-make-pair,
+  google-build-namespaces,
+  google-build-using-namespace,
+  google-explicit-constructor,
+  google-readability-casting,
+  google-readability-todo,
+  google-runtime-int,
+  google-runtime-operator,
+  misc-misplaced-const,
+  misc-redundant-expression,
+  misc-unconventional-assign-operator,
+  misc-unused-parameters,
+  modernize-use-emplace,
+  modernize-use-override,
+  performance-inefficient-vector-operation,
+  performance-move-const-arg,
+  performance-no-automatic-move,
+  performance-unnecessary-copy-initialization,
+  performance-unnecessary-value-param,
+  readability-function-cognitive-complexity,
+  readability-else-after-return,
+  readability-function-size,
+  readability-simplify-boolean-expr,
   -bugprone-easily-swappable-parameters,
-  -misc-include-cleaner,
-  -misc-no-recursion,
-  -misc-non-private-member-variables-in-classes,
-  -modernize-avoid-c-arrays,
-  -modernize-use-nodiscard,
-  -modernize-use-trailing-return-type,
-  -readability-convert-member-functions-to-static,
-  -readability-else-after-return,
-  -readability-identifier-length,
-  -readability-named-parameter,
-  -readability-magic-numbers,
-  -readability-qualified-auto,
-  -performance-avoid-endl
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-lambda-function-name,
+  -bugprone-misplaced-widening-cast,
+  -bugprone-narrowing-conversions
 
-# Turn all the warnings from the checks above into errors.
-WarningsAsErrors: "*"
-
-HeaderFilterRegex: "engine/user-engine/*.hpp"
-
+# 量的しきい値は srcs 配下の関数単位の p99 (導入時)。
+# 超過する既存関数は NOLINT で理由を明記する。しきい値より大きい関数を新規に足さない。
+# NestingThreshold は「その深さの複合文が存在すると警告」なので、最大許容深さ + 1 を指定する。
 CheckOptions:
-  - { key: readability-identifier-naming.NamespaceCase, value: lower_case }
-  - { key: readability-identifier-naming.ClassCase, value: CamelCase }
-  - { key: readability-identifier-naming.StructCase, value: CamelCase }
-  - { key: readability-identifier-naming.UnionCase, value: CamelCase }
-  - { key: readability-identifier-naming.EnumCase, value: CamelCase }
-  - {
-      key: readability-identifier-naming.TemplateParameterCase,
-      value: CamelCase,
-    }
-  - {
-      key: readability-identifier-naming.ValueTemplateParameterCase,
-      value: CamelCase,
-    }
-  - {
-      key: readability-identifier-naming.ValueTemplateParameterPrefix,
-      value: k,
-    }
-  - { key: readability-identifier-naming.FunctionCase, value: aNy_CasE }
-  - { key: readability-identifier-naming.VariableCase, value: lower_case }
-  - { key: readability-identifier-naming.ClassMemberCase, value: lower_case }
-  - { key: readability-identifier-naming.ClassMemberSuffix, value: _ }
-  - { key: readability-identifier-naming.PrivateMemberCase, value: lower_case }
-  - { key: readability-identifier-naming.PrivateMemberSuffix, value: _ }
-  - { key: readability-identifier-naming.ProtectedMemberCase, value: lower_case }
-  - { key: readability-identifier-naming.ProtectedMemberSuffix, value: _ }
-  - { key: readability-identifier-naming.EnumConstantCase, value: CamelCase }
-  - { key: readability-identifier-naming.EnumConstantPrefix, value: k }
-  - {
-      key: readability-identifier-naming.ConstexprVariableCase,
-      value: CamelCase,
-    }
-  - { key: readability-identifier-naming.ConstexprVariablePrefix, value: k }
-  - {
-      key: readability-implicit-bool-conversion.AllowIntegerConditions,
-      value: 1,
-    }
-  - {
-      key: readability-implicit-bool-conversion.AllowPointerConditions,
-      value: 1,
-    }
-  - { key: readability-function-size.NestingThreshold, value: 7 }
-  - { key: readability-function-size.StatementThreshold, value: 300 }
-  - { key: readability-function-cognitive-complexity.Threshold, value: 30 }
+  readability-function-cognitive-complexity.Threshold: 104
+  readability-function-size.LineThreshold: 177
+  readability-function-size.StatementThreshold: 172
+  readability-function-size.NestingThreshold: 5
+  readability-function-size.ParameterThreshold: 9
+
+WarningsAsErrors: ""
+
+HeaderFilterRegex: '(^|/)engine/user-engine/.*\.hpp$'
+SystemHeaders: false

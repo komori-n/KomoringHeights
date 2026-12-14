@@ -1,7 +1,8 @@
-﻿#ifndef _POSITION_H_
+#ifndef _POSITION_H_
 #define _POSITION_H_
 #include <deque>
 #include <memory> // For std::unique_ptr
+#include <atomic>
 
 #include "bitboard.h"
 #include "evaluate.h"
@@ -219,7 +220,10 @@ public:
 	// 局面を遡るために、rootまでの局面の情報が必要であるから、それを引数のsiで渡してやる。
 	// 遡る必要がない場合は、StateInfo si;に対して&siなどとして渡しておけば良い。
 	// 内部的にmemset(si,0,sizeof(StateInfo))として、この渡されたインスタンスをクリアしている。
-	void set(std::string sfen , StateInfo* si , Thread* th);
+        void set(std::string sfen , StateInfo* si , Thread* th);
+
+        /// nodes ポインタを設定する
+        void set_nodes(std::atomic<uint64_t>* nodePtr) { nodes = nodePtr; }
 
 	// 局面のsfen文字列を取得する
 	// ※ USIプロトコルにおいては不要な機能ではあるが、デバッグのために局面を標準出力に出力して
@@ -230,7 +234,7 @@ public:
 
 	// 平手の初期盤面を設定する。
 	// siについては、上記のset()にある説明を読むこと。
-	void set_hirate(StateInfo*si,Thread* th) { set(SFEN_HIRATE,si,th); }
+        void set_hirate(StateInfo*si,Thread* th) { set(SFEN_HIRATE,si,th); }
 
 	// --- properties
 
@@ -406,8 +410,23 @@ public:
 	// attackers_to()で駒があればtrueを返す版。(利きの情報を持っているなら、軽い実装に変更できる)
 	// kingSqの地点からは玉を取り除いての利きの判定を行なう。
 #if !defined(LONG_EFFECT_LIBRARY)
-	bool effected_to(Color c, Square sq) const { return attackers_to(c, sq, pieces()); }
-	bool effected_to(Color c, Square sq, Square kingSq) const { return attackers_to(c, sq, pieces() ^ kingSq); }
+	bool effected_to(Color c, Square sq) const { return c == BLACK ? effected_to_c<BLACK>(sq, pieces()) : effected_to_c<WHITE>(sq, pieces()); }
+	bool effected_to(Color c, Square sq, Square kingSq) const { return c == BLACK ? effected_to_c<BLACK>(sq, pieces() ^ kingSq) : effected_to_c<WHITE>(sq, pieces() ^ kingSq); }
+	// attackers_to() != 0 と同じ結果を返す早期 return 版。step 駒 -> 角 -> 飛・香 の順に調べ、該当する駒が盤上になければ遠方利きの lookup を省く。
+	template <Color C>
+	bool effected_to_c(Square sq, const Bitboard& occ) const
+	{
+		constexpr Color Them = ~C;
+		const Bitboard mine = pieces<C>();
+		if (bool(((pawnEffect<Them>(sq) & pieces(PAWN)) | (knightEffect<Them>(sq) & pieces(KNIGHT))
+			| (silverEffect<Them>(sq) & pieces(SILVER_HDK)) | (goldEffect<Them>(sq) & pieces(GOLDS_HDK))) & mine))
+			return true;
+		const Bitboard bh = pieces(BISHOP_HORSE) & mine;
+		if (bh && (bishopEffect(sq, occ) & bh))
+			return true;
+		const Bitboard rl = (pieces(ROOK_DRAGON) | (lanceStepEffect<Them>(sq) & pieces(LANCE))) & mine;
+		return rl && (rookEffect(sq, occ) & rl);
+	}
 #else
 	bool effected_to(Color c, Square sq) const { return board_effect[c].effect(sq) != 0; }
 	bool effected_to(Color c, Square sq, Square kingSq) const {
@@ -638,7 +657,7 @@ public:
 	// pos.set(sfen_unpack(data),si,th); と等価。
 	// 渡された局面に問題があって、エラーのときはTools::Result::SomeErrorを返す。
 	// PackedSfenにgamePlyは含まないので復元できない。そこを設定したいのであれば引数で指定すること。
-	Tools::Result set_from_packed_sfen(const PackedSfen& sfen , StateInfo * si , Thread* th, bool mirror=false , int gamePly_ = 0);
+        Tools::Result set_from_packed_sfen(const PackedSfen& sfen , StateInfo * si , Thread* th, std::atomic<uint64_t>* nodes = nullptr, bool mirror=false , int gamePly_ = 0);
 
 	// 盤面と手駒、手番を与えて、そのsfenを返す。
 	static std::string sfen_from_rawdata(Piece board[81], Hand hands[2], Color turn, int gamePly);
@@ -793,8 +812,11 @@ private:
 	// 初期局面からの手数(初期局面 == 1)
 	int gamePly;
 
-	// この局面クラスを用いて探索しているスレッド
-	Thread* thisThread;
+        // この局面クラスを用いて探索しているスレッド
+        Thread* thisThread;
+
+        // 探索ノード数のカウンタ
+        std::atomic<uint64_t>* nodes;
 
 	// 現局面に対応するStateInfoのポインタ。
 	// do_move()で次の局面に進むときは次の局面のStateInfoへの参照をdo_move()の引数として渡される。

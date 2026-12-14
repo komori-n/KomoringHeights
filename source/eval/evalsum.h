@@ -1,4 +1,4 @@
-﻿#ifndef _EVAL_SUM_H_
+#ifndef _EVAL_SUM_H_
 #define _EVAL_SUM_H_
 
 #include "../types.h"

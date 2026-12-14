@@ -1,4 +1,4 @@
-﻿#include "movepick.h"
+#include "movepick.h"
 #if defined(USE_MOVE_PICKER)
 
 #include "thread.h"

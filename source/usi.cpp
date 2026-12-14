@@ -1,4 +1,4 @@
-﻿#include "types.h"
+#include "types.h"
 #include "usi.h"
 #include "position.h"
 #include "search.h"
@@ -605,7 +605,11 @@ void go_cmd(const Position& pos, istringstream& is , StateListPtr& states , bool
 #endif
 
 	// すべての合法手を生成するのか
+#if defined(USER_ENGINE)
+	limits.generate_all_legal_moves = true;
+#else
 	limits.generate_all_legal_moves = Options["GenerateAllLegalMoves"];
+#endif
 
 	// エンジンオプションによる探索制限(0なら無制限)
 	// このあと、depthもしくはnodesが指定されていたら、その値で上書きされる。(この値は無視される)
@@ -1235,7 +1239,7 @@ void USI::UnitTest(Test::UnitTester& tester)
 	StateInfo si;
 
 	// 平手初期化
-	auto hirate_init = [&] { pos.set_hirate(&si, Threads.main()); };
+	[[maybe_unused]] auto hirate_init = [&] { pos.set_hirate(&si, Threads.main()); };
 
 	// SFEN文字列でのPosition初期化
 	auto sfen_init = [&](const string& sfen) { pos.set(sfen, &si, Threads.main()); };

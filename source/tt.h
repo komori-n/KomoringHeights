@@ -1,4 +1,4 @@
-﻿#ifndef TT_H_INCLUDED
+#ifndef TT_H_INCLUDED
 #define TT_H_INCLUDED
 
 #include "types.h"

@@ -1,4 +1,4 @@
-﻿// Definition of layer AffineTransform of NNUE evaluation function
+// Definition of layer AffineTransform of NNUE evaluation function
 // NNUE評価関数の層AffineTransformの定義
 
 #ifndef NNUE_LAYERS_AFFINE_TRANSFORM_H_INCLUDED

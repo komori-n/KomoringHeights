@@ -1,4 +1,4 @@
-﻿#ifndef MOVEPICK_H_INCLUDED
+#ifndef MOVEPICK_H_INCLUDED
 #define MOVEPICK_H_INCLUDED
 
 #include "config.h"

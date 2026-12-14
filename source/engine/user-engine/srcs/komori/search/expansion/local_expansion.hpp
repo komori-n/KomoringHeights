@@ -1,0 +1,433 @@
+#ifndef KOMORI_SEARCH_EXPANSION_LOCAL_EXPANSION_HPP_
+#define KOMORI_SEARCH_EXPANSION_LOCAL_EXPANSION_HPP_
+
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include "komori/common/ranges.hpp"
+#include "komori/common/span.hpp"
+#include "komori/search/expansion/child_results.hpp"
+#include "komori/search/expansion/expansion_view.hpp"
+#include "komori/search/expansion/initial_estimation.hpp"
+#include "komori/search/expansion/lazy_expansion_table.hpp"
+#include "komori/search/expansion/move_result_comparer.hpp"
+#include "komori/shogi/hands.hpp"
+#include "komori/shogi/node.hpp"
+#include "komori/shogi/obvious_final.hpp"
+#include "komori/shogi/ordered_indices.hpp"
+#include "komori/shogi/typedefs.hpp"
+#include "komori/tt/transposition_table.hpp"
+
+namespace komori::search {
+
+/// 1 局面の子局面の生成、評価結果の更新、並び順、遅延展開を管理する。
+// 添字は合法手 Span と固定容量コンテナで検証し、探索ホットパスに std::array::at() を追加しない。
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index)
+class LocalExpansion {
+ private:
+  class ResultComparer {
+   public:
+    ResultComparer() = default;
+    ResultComparer(const LocalExpansion* self, Hand parent_or_hand, NodeType node_type)
+        : self_{self}, comparer_{parent_or_hand, node_type} {}
+
+    bool operator()(OrderedIndices::IndexType lhs, OrderedIndices::IndexType rhs) const;
+
+   private:
+    const LocalExpansion* self_{};
+    MoveResultComparer comparer_{};
+  };
+
+  ResultComparer MakeComparer(const Node& n) const { return ResultComparer{this, n.OrHand(), n.GetNodeType()}; }
+
+ public:
+  struct MoveState {
+    Move move{};  ///< 復元では書き換えない
+    decltype(ExtMove::value) value{};
+    PieceType captured_piece{};
+    bool excluded{};
+  };
+
+  /// 局面と合法手は含めない。復元先は同じ局面・同じ合法手から構築した展開に限る。
+  struct Snapshot {
+    bool has_old_child{};
+    std::uint32_t initialized_size{};
+    std::vector<MoveState> moves;
+    ChildResultsSnapshot children;
+    LazyExpansionTable::Snapshot lazy;
+  };
+
+  using ResultOverlay = tt::SearchResult (*)(const void*, const Node&, Move, MateLen, const tt::RetrieveResult&);
+
+  /// `overlay_proven_only` が true のとき、`Pn != 0` では `result_overlay` が結果を変えず副作用も持たないこと。
+  template <LookupMode S = LookupMode::kRelaxed>
+  LocalExpansion(LookupModeTag<S>,
+                 Span<ExtMove> moves,
+                 tt::TranspositionTable& tt,
+                 const Node& n,
+                 VisitState visit_state,
+                 MateLen len,
+                 const void* result_overlay_context = nullptr,
+                 ResultOverlay result_overlay = nullptr,
+                 bool overlay_proven_only = false)
+      : mp_{moves}, child_results_{n.GetNodeType(), MakeComparer(n)} {
+    const NodeType type = n.GetNodeType();
+    const Color us = n.Us();
+    const Square king_sq = n.AndKingSquare();
+    detail::InitialAttackCache initial_attacks{n.Pos()};
+
+    // 同じ親局面の兄弟を先読みし、評価・snapshot取得は従来の順で行う。
+    // ループ中の一時着手は必ず親を復元するため、先読みした盤面キーを後の履歴・TT読取りにも使う。
+    // 遅延展開の表は relaxed 展開の break に関わらず全手で作るため、このループで作る。
+    std::array<Key, kMaxMovesPerNode> board_keys;
+    LazyExpansionTable::Builder lazy_builder{lazy_expansion_, n};
+    for (const auto [i_raw, move] : WithIndex<std::uint32_t>(mp_)) {
+      board_keys[i_raw] = tt.PrefetchAfter(n, move.move);
+      lazy_builder.Add(i_raw, move.move,
+                       [&](Square to) { return initial_attacks.Get(n.Pos(), to)[static_cast<std::size_t>(us)] != 0; });
+    }
+
+    for (const auto [i_raw, move] : WithIndex<std::uint32_t>(mp_)) {
+      assert(board_keys[i_raw] == n.BoardKeyAfter(move.move));
+      // relaxed展開のbreakより後の手を評価しないよう、走査した時点で評価値を設定する。
+      mp_[i_raw].value = EvaluateRoughly(us, king_sq, move.move);
+      captured_pieces_[i_raw] = CapturedPieceType(n, move.move);
+      auto result = RetrieveChildResult<S>(tt, n, move.move, len, board_keys[i_raw], result_overlay_context,
+                                           result_overlay, overlay_proven_only, initial_attacks);
+      auto action = HandleLazyExpansion<S>(i_raw, result, type, false);
+      if (action == LazyAction::kContinue) {
+        const auto maybe_final = ApplyObviousFinalCheck<S>(tt, n, move.move, visit_state, result, board_keys[i_raw]);
+        if (maybe_final) {
+          result = *maybe_final;
+          action = HandleLazyExpansion<S>(i_raw, result, type, true);
+        }
+      }
+
+      child_results_.SetForInit(i_raw, result, action != LazyAction::kSkip);
+      initialized_size_ = i_raw + 1;
+      if (action == LazyAction::kSkip) {
+        continue;
+      }
+      if (action == LazyAction::kBreak) {
+        break;
+      }
+    }
+
+    child_results_.FinalizeInitialization();
+  }
+
+  LocalExpansion(const LocalExpansion&) = delete;
+  LocalExpansion(LocalExpansion&&) = delete;
+  LocalExpansion& operator=(const LocalExpansion&) = delete;
+  LocalExpansion& operator=(LocalExpansion&&) = delete;
+  ~LocalExpansion() = default;
+
+  bool Empty() const { return child_results_.Empty(); }
+
+  bool DoesHaveOldChild() const { return has_old_child_; }
+
+  Span<const ExtMove> Moves() const { return mp_; }
+
+  Snapshot ToSnapshot() const {
+    Snapshot snapshot;
+    snapshot.has_old_child = has_old_child_;
+    snapshot.initialized_size = initialized_size_;
+    snapshot.moves.reserve(mp_.size());
+    for (std::uint32_t i_raw = 0; i_raw < mp_.size(); ++i_raw) {
+      snapshot.moves.push_back({mp_[i_raw].move, mp_[i_raw].value, captured_pieces_[i_raw], excluded_[i_raw]});
+    }
+    snapshot.children = child_results_.ToSnapshot(mp_.size());
+    snapshot.lazy = lazy_expansion_.ToSnapshot(mp_.size());
+    return snapshot;
+  }
+
+  /// 同じ局面・同じ合法手から構築した展開にだけ使い、指し手と `initialized_size_` は書き換えない。
+  /// 値の範囲は呼び出し側が検査する。
+  void Restore(const Snapshot& snapshot) {
+    assert(snapshot.moves.size() == mp_.size());
+    has_old_child_ = snapshot.has_old_child;
+    for (std::uint32_t i_raw = 0; i_raw < mp_.size() && i_raw < snapshot.moves.size(); ++i_raw) {
+      mp_[i_raw].value = snapshot.moves[i_raw].value;
+      captured_pieces_[i_raw] = snapshot.moves[i_raw].captured_piece;
+      excluded_[i_raw] = snapshot.moves[i_raw].excluded;
+    }
+    child_results_.Restore(snapshot.children);
+    lazy_expansion_.Restore(snapshot.lazy);
+  }
+
+  ExpansionView<ResultComparer> GetView() const { return {mp_, child_results_}; }
+
+  [[nodiscard]] std::optional<tt::SearchResult> GetResult(Move move) const {
+    const auto i_raw = FindRawIndex(move);
+    if (!i_raw) {
+      return std::nullopt;
+    }
+    assert(child_results_.IsActive(*i_raw));
+    if (!child_results_.IsActive(*i_raw)) {
+      return std::nullopt;
+    }
+    return child_results_[*i_raw];
+  }
+
+  /// すでに除外されている手に対しては何もしない。
+  void Exclude(Move move) {
+    const auto i_raw = FindRawIndex(move);
+    if (!i_raw || excluded_[*i_raw]) {
+      return;
+    }
+
+    excluded_.set(*i_raw);
+    if (!child_results_.IsActive(*i_raw)) {
+      return;
+    }
+
+    child_results_.Deactivate(*i_raw);
+    if (std::optional<std::uint32_t> maybe_next = NextUnexcluded(*i_raw)) {
+      const std::uint32_t next_j_raw = *maybe_next;
+      if (!child_results_.IsActive(next_j_raw)) {
+        child_results_.Activate(next_j_raw);
+      }
+    } else {
+      lazy_expansion_.Remove(*i_raw);
+    }
+  }
+
+  /// 走査済みの遅延候補を公開し、全候補を走査済みなら true を返す。
+  bool RevealAll() {
+    child_results_.ActivateAll(initialized_size_, [this](std::uint32_t i_raw) { return !excluded_[i_raw]; });
+    return initialized_size_ == mp_.size();
+  }
+
+  /// 並び順 `i` 番目（0-indexed）の子を `search_result` で更新し、`tt` が非 null なら TT にも書く。
+  /// `!Empty()` かつ `i` が未除外であり、`child_board_key` 指定時は現在の `n` と更新手から得たキーであること。
+  void Update(tt::TranspositionTable* tt,
+              const Node& n,
+              std::uint32_t i,
+              const tt::SearchResult& search_result,
+              std::optional<Key> child_board_key = std::nullopt) {
+    const std::uint32_t i_raw = child_results_.RawIndex(i);
+    const bool orig_was_final = child_results_[i_raw].IsFinal();
+
+    if (tt) {
+      if (child_board_key) {
+        tt->StoreAfter(n, mp_[i_raw].move, search_result, *child_board_key);
+      } else {
+        tt->StoreAfter(n, mp_[i_raw].move, search_result);
+      }
+    }
+    child_results_.Update(i, search_result);
+
+    if (!orig_was_final && search_result.IsFinal()) {
+      lazy_expansion_.Remove(i_raw);
+      if (std::optional<std::uint32_t> maybe_next = NextUnexcluded(i_raw)) {
+        const std::uint32_t next_j_raw = *maybe_next;
+
+        if (!child_results_.IsActive(next_j_raw)) {
+          child_results_.Activate(next_j_raw);
+        }
+      }
+    }
+  }
+
+  /// active な手に対して `rhs` の final 結果を反映する。
+  void MergeFinal(const LocalExpansion& rhs, const Node& n) {
+    std::array<std::uint32_t, kMaxMovesPerNode> sorted_raw_indices;
+    for (std::uint32_t i_raw = 0; i_raw < mp_.size(); ++i_raw) {
+      sorted_raw_indices[i_raw] = i_raw;
+    }
+    const auto sorted_end = sorted_raw_indices.begin() + mp_.size();
+    std::sort(sorted_raw_indices.begin(), sorted_end,
+              [this](std::uint32_t lhs, std::uint32_t rhs) { return mp_[lhs].move < mp_[rhs].move; });
+
+    std::array<tt::SearchResult, kMaxMovesPerNode> updates;
+    std::array<bool, kMaxMovesPerNode> has_update{};
+    const MoveResultComparer comparer{n.OrHand(), n.GetNodeType()};
+    for (const std::uint32_t rhs_i_raw : rhs.child_results_) {
+      const auto& result = rhs.child_results_[rhs_i_raw];
+      if (!result.IsFinal()) {
+        continue;
+      }
+
+      const Move move = rhs.mp_[rhs_i_raw].move;
+      const auto itr =
+          std::lower_bound(sorted_raw_indices.begin(), sorted_end, move,
+                           [this](std::uint32_t i_raw, Move move_to_find) { return mp_[i_raw].move < move_to_find; });
+      if (itr == sorted_end || mp_[*itr].move != move) {
+        continue;
+      }
+
+      const std::uint32_t i_raw = *itr;
+      if (!child_results_.IsActive(i_raw)) {
+        continue;
+      }
+      const auto& current_result = child_results_[i_raw];
+      const ExtMove ext_move = mp_[i_raw];
+      if (current_result.IsFinal() &&
+          !comparer(MakeMoveResult(n, result, ext_move), MakeMoveResult(n, current_result, ext_move))) {
+        continue;
+      }
+      updates[i_raw] = result;
+      has_update[i_raw] = true;
+    }
+
+    bool updated = false;
+    for (std::uint32_t i_raw = 0; i_raw < mp_.size(); ++i_raw) {
+      if (!has_update[i_raw]) {
+        continue;
+      }
+
+      const bool was_final = child_results_[i_raw].IsFinal();
+      const bool was_active = child_results_.IsActive(i_raw);
+      child_results_.SetForBatchUpdate(i_raw, updates[i_raw], !was_active);
+      updated = true;
+
+      if (was_final) {
+        continue;
+      }
+
+      lazy_expansion_.Remove(i_raw);
+      if (was_active) {
+        if (const auto next = NextUnexcluded(i_raw); next && !child_results_.IsActive(*next)) {
+          child_results_.SetForBatchUpdate(*next, child_results_[*next], true);
+        }
+      }
+    }
+
+    if (updated) {
+      child_results_.FinalizeBatchUpdate();
+    }
+  }
+
+ private:
+  enum class LazyAction : std::uint8_t { kSkip, kContinue, kBreak };
+
+  template <LookupMode S>
+  tt::SearchResult RetrieveChildResult(tt::TranspositionTable& tt,
+                                       const Node& n,
+                                       Move move,
+                                       MateLen len,
+                                       Key board_key,
+                                       const void* result_overlay_context,
+                                       ResultOverlay result_overlay,
+                                       bool overlay_proven_only,
+                                       detail::InitialAttackCache& initial_attacks) {
+    const Hand hand = n.OrHandAfter(move);
+    if (const auto maybe_depth = n.RepetitionStartOrInferior(board_key, hand)) {
+      return tt::SearchResult::MakeRepetition(hand, *maybe_depth);
+    }
+
+    const auto retrieved =
+        tt.RetrieveAfter<S>(n, move, len, board_key, hand, MakeInitialEvaluationFunc(n, move, &initial_attacks));
+    has_old_child_ = has_old_child_ || retrieved.has_old_child;
+    return result_overlay != nullptr && (!overlay_proven_only || retrieved.result.Pn() == 0)
+               ? result_overlay(result_overlay_context, n, move, len, retrieved)
+               : retrieved.result;
+  }
+
+  template <LookupMode S>
+  LazyAction HandleLazyExpansion(std::uint32_t i_raw,
+                                 const tt::SearchResult& result,
+                                 NodeType type,
+                                 bool already_active) {
+    if (lazy_expansion_.HasPrev(i_raw) && !result.IsFinal() && !already_active) {
+      return LazyAction::kSkip;
+    }
+
+    if (result.IsFinal()) {
+      lazy_expansion_.Remove(i_raw);
+      if (result.Phi(type) == 0 && S == LookupMode::kRelaxed) {
+        return LazyAction::kBreak;
+      }
+    }
+
+    return LazyAction::kContinue;
+  }
+
+  template <LookupMode S>
+  std::optional<tt::SearchResult> ApplyObviousFinalCheck(tt::TranspositionTable& tt,
+                                                         const Node& n,
+                                                         Move move,
+                                                         VisitState visit_state,
+                                                         const tt::SearchResult& result,
+                                                         Key board_key) const {
+    const NodeType type = n.GetNodeType();
+    if (result.IsFinal()) {
+      return std::nullopt;
+    }
+    if (type != NodeType::kAndNode || visit_state != VisitState::kFirstVisit) {
+      return std::nullopt;
+    }
+    if (result.GetUnknownData().visit_state != VisitState::kFirstVisit) {
+      return std::nullopt;
+    }
+
+    if (const auto maybe_res = CheckObviousFinalAfter(n, move, S)) {
+      // 両分岐で代入してから使用し、SearchResult の事前初期化コストを避ける。
+      tt::SearchResult sr;  // NOLINT(cppcoreguidelines-pro-type-member-init)
+      if (maybe_res->proof_hand != kInvalidHand) {
+        sr = tt::SearchResult::MakeProven(maybe_res->proof_hand, MateLen{1}, maybe_res->unused);
+      } else {
+        sr = tt::SearchResult::MakeDisproven(maybe_res->disproof_hand);
+      }
+      tt.StoreAfter(n, move, sr, board_key);
+      return sr;
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> FindRawIndex(Move move) const {
+    for (const auto [i, m] : WithIndex<std::uint32_t>(mp_)) {
+      if (m.move == move) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> NextUnexcluded(std::uint32_t i_raw) const {
+    while (const auto maybe_next = lazy_expansion_.Next(i_raw)) {
+      if (*maybe_next >= initialized_size_) {
+        return std::nullopt;
+      }
+      if (!excluded_[*maybe_next]) {
+        return maybe_next;
+      }
+      i_raw = *maybe_next;
+    }
+    return std::nullopt;
+  }
+
+  Span<ExtMove> mp_;
+  // 比較対象は走査済みの手に限り、構築時に個別に設定する。
+  std::array<PieceType, kMaxMovesPerNode> captured_pieces_;
+  std::bitset<kMaxMovesPerNode> excluded_{};
+  std::uint32_t initialized_size_{};  ///< 探索結果を設定済みの先頭要素数
+  LazyExpansionTable lazy_expansion_;
+  ChildResults<ResultComparer> child_results_;
+
+  /// TCA の探索延長の判断に使う。
+  bool has_old_child_{};
+};
+
+inline bool LocalExpansion::ResultComparer::operator()(OrderedIndices::IndexType lhs,
+                                                       OrderedIndices::IndexType rhs) const {
+  assert(self_ != nullptr);
+  // ほとんどの比較はここで決まるので、`MoveResult` を組み立てる前に判定する。
+  if (const auto order = comparer_.CompareWithoutFinalData(self_->child_results_[lhs], self_->mp_[lhs].value,
+                                                           self_->child_results_[rhs], self_->mp_[rhs].value);
+      order != 0) {
+    return order < 0;
+  }
+  return comparer_({self_->child_results_[lhs], self_->mp_[lhs], self_->captured_pieces_[lhs]},
+                   {self_->child_results_[rhs], self_->mp_[rhs], self_->captured_pieces_[rhs]});
+}
+// NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index)
+
+}  // namespace komori::search
+
+#endif  // KOMORI_SEARCH_EXPANSION_LOCAL_EXPANSION_HPP_

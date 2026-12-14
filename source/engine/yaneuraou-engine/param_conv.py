@@ -1,4 +1,4 @@
-﻿
+
 # これは、
 #    yaneuraou-param.h から
 # 1) yaneuraou-param-extern.h

@@ -1,4 +1,4 @@
-﻿#ifndef _LONG_EFFECT_H_
+#ifndef _LONG_EFFECT_H_
 #define _LONG_EFFECT_H_
 
 // 遠方駒による利きのライブラリ

@@ -1,0 +1,28 @@
+pv_budget_regressions:
+  time_limit: 60000
+  tests:
+    - name: rank25-completed-witness
+      sfen: 2+R3+R2/9/9/9/9/9/6+N+P1/9/8k b 2b4g4s3n4l17p 1
+      result: proven
+      mate_len: 7
+    - name: rank153-repeat-budget-fallback
+      sfen: 5k3/4P4/9/5+P3/9/5L3/9/9/4R4 b r2b4g4s4n3l16p 1
+      result: proven
+    - name: rank428-recovery-reads
+      sfen: 7+R1/9/9/9/9/9/6S2/3+N5/5k3 b r2b4g3s3n4l18p 1
+      result: proven
+    - name: rank670-work
+      sfen: R6Sk/9/5+P3/9/9/9/9/9/9 b r2b4g3s4n4l17p 1
+      result: proven
+    - name: rank451-first-witness
+      sfen: 1k7/9/3+P5/9/N8/9/9/9/3R5 b SPr2b4g3s3n4l16p 1
+      result: proven
+    # 9i9g の後の合は全てメモ定義の無駄合で、メモ定義の厳密解は3手 9i9g P*9b R*8a(T_memo=3)。
+    # 捕獲後局面(P*9f 9g9f)の短縮が局面数上限で止まると、9i9g B*9c から始まる5手が残る。
+    - name: rank864-retained-defense
+      sfen: k8/9/9/1L7/9/9/r8/9/L8 b r2b4g4s4n2l18p 1
+      result: proven
+      mate_len: 3
+    - name: bare-kings-no-mate
+      sfen: 4k4/9/9/9/9/9/9/9/4K4 b - 1
+      nomate: true

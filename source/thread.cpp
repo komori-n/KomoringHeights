@@ -1,4 +1,4 @@
-﻿#include <algorithm> // For std::count
+#include <algorithm> // For std::count
 
 #include "thread.h"
 #include "usi.h"

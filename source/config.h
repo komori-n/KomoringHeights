@@ -1,4 +1,4 @@
-﻿#ifndef _CONFIG_H_INCLUDED
+#ifndef _CONFIG_H_INCLUDED
 #define _CONFIG_H_INCLUDED
 
 //
@@ -8,7 +8,7 @@
 
 // 思考エンジンのバージョンとしてUSIプロトコルの"usi"コマンドに応答するときの文字列。
 // ただし、この値を数値として使用することがあるので数値化できる文字列にしておく必要がある。
-#define ENGINE_VERSION "1.1.1"
+#define ENGINE_VERSION "2.0.0-rc.1"
 
 // --------------------
 //  思考エンジンの種類
@@ -485,8 +485,9 @@ constexpr int MAX_PLY_NUM = 246;
 #define USE_MATE_SOLVER
 #define USE_KEY_AFTER
 #define USE_BOARD_KEY_AFTER
-#define NO_PREFETCH
-// #define USE_TT_SAVE_AND_LOAD
+#if !defined(NDEBUG)
+#define KOMORI_DEBUG
+#endif
 #endif
 
 // --------------------

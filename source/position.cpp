@@ -1,4 +1,4 @@
-﻿#include "position.h"
+#include "position.h"
 #include "misc.h"
 #include "tt.h"
 #include "thread.h"
@@ -321,7 +321,8 @@ void Position::set(std::string sfen , StateInfo* si , Thread* th)
 		std::cout << "info string Illigal Position?" << endl;
 #endif
 
-	thisThread = th;
+        thisThread = th;
+        nodes = th ? &th->nodes : nullptr;
 
 }
 
@@ -1042,8 +1043,8 @@ void Position::do_move_impl(Move m, StateInfo& new_st, bool givesCheck)
 
 	constexpr Color Them = ~Us;
 
-	// 探索ノード数 ≒do_move()の呼び出し回数のインクリメント。
-	thisThread->nodes.fetch_add(1, std::memory_order_relaxed);
+        // 探索ノード数 ≒do_move()の呼び出し回数のインクリメント。
+        nodes->fetch_add(1, std::memory_order_relaxed);
 
 	//std::cout << *this << m << std::endl;
 
@@ -1133,12 +1134,12 @@ void Position::do_move_impl(Move m, StateInfo& new_st, bool givesCheck)
 
 		// なるべく早い段階でのTTに対するprefetch
 		// 駒打ちのときはこの時点でTT entryのアドレスが確定できる
-		const Key key = k + h;
-		prefetch(TT.first_entry(key));
-#if defined(USE_EVAL_HASH)
-		Eval::prefetch_evalhash(key);
-#endif
-
+		// const Key key = k + h;
+		// prefetch(TT.first_entry(key));
+		#if defined(USE_EVAL_HASH)
+		// Eval::prefetch_evalhash(key);
+		#endif
+		
 		put_piece(to, pc);
 
 		// 打駒した駒に関するevalListの更新。
@@ -1298,11 +1299,11 @@ void Position::do_move_impl(Move m, StateInfo& new_st, bool givesCheck)
 		k += Zobrist::psq[to][moved_after_pc];
 
 		// 駒打ちでないときはprefetchはこの時点まで延期される。
-		const Key key = k + h;
-		prefetch(TT.first_entry(key));
-#if defined(USE_EVAL_HASH)
-		Eval::prefetch_evalhash(key);
-#endif
+		// const Key key = k + h;
+		// prefetch(TT.first_entry(key));
+		#if defined(USE_EVAL_HASH)
+		// Eval::prefetch_evalhash(key);
+		#endif
 
 		// put_piece()などを用いたのでupdateする。
 		// ROOK_DRAGONなどをこの直後で用いるのでここより後ろにやるわけにはいかない。
@@ -1683,26 +1684,25 @@ void Position::do_null_move(StateInfo& newSt) {
 	// NNUEの場合、KPPT型と違って、手番が違う場合、計算なしに済ますわけにはいかない。
 	st->accumulator.computed_score = false;
 #endif
+        st->board_key_ ^= Zobrist::side;
 
-	st->board_key_ ^= Zobrist::side;
+        // このタイミングでアドレスが確定するのでprefetchしたほうが良い。(かも)
+        // →　将棋では評価関数の計算時のメモリ帯域がボトルネックになって、ここでprefetchしても
+        // 　prefetchのスケジューラーが処理しきれない可能性が…。
+        // CPUによっては有効なので一応やっておく。
 
-	// このタイミングでアドレスが確定するのでprefetchしたほうが良い。(かも)
-	// →　将棋では評価関数の計算時のメモリ帯域がボトルネックになって、ここでprefetchしても
-	// 　prefetchのスケジューラーが処理しきれない可能性が…。
-	// CPUによっては有効なので一応やっておく。
+        // const Key key = st->key();
+        // prefetch(TT.first_entry(key));
 
-	const Key key = st->key();
-	prefetch(TT.first_entry(key));
-
-	// これは、さっきアクセスしたところのはずなので意味がない。
-	//  Eval::prefetch_evalhash(key);
+        // これは、さっきアクセスしたところのはずなので意味がない。
+        //  Eval::prefetch_evalhash(key);
 
 #if defined(EVAL_NNUE) && defined(USE_EVAL_HASH)
-	// NNUEのEvalHashの場合、手番が違うと異なるentry(のはず)
-	Eval::prefetch_evalhash(key);
+        // NNUEのEvalHashの場合、手番が違うと異なるentry(のはず)
+        // Eval::prefetch_evalhash(key);
 #endif
 
-	//++st->rule50;
+        //++st->rule50;
 
 	st->pliesFromNull = 0;
 
@@ -2303,7 +2303,10 @@ Move Position::DeclarationWin() const
 
 bool Position::pos_is_ok() const
 {
-	// Bitboardの完全なテストには時間がかかるので、あまりややこしいテストは現実的ではない。
+        // Bitboardの完全なテストには時間がかかるので、あまりややこしいテストは現実的ではない。
+
+       if (nodes == nullptr)
+               return false;
 
 #if 0
 	// 1) 盤上の駒と手駒を合わせて40駒あるか。

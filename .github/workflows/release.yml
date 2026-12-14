@@ -1,282 +1,81 @@
-name: CI Build&Release
+name: release
+
+# build workflow が tag(kh-v*)の push で成功したときだけ、その成果物でGitHub Releaseを作る。
+# build workflow の push trigger は tag のみなので、event == 'push' は tag 起動と同値。
+# workflow_run.head_branch は tag 起動のとき tag 名になると想定しているが、公式ドキュメントに
+# 明記がないため、refs/tags/ 付きでも扱えるよう "Resolve tag" で正規化する。
 
 on:
-  push:
-    tags:
-      # 動作条件を変えたい場合、 workflow-syntax-for-github-actions#フィルタパターンのチートシート 参照。
-      # https://docs.github.com/ja/free-pro-team@latest/actions/reference/workflow-syntax-for-github-actions
-      - "kh-v*"
-      - "kh-V*"
+  workflow_run:
+    workflows: ["build"]
+    types:
+      - completed
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  actions: read
 
 jobs:
-  build-msys2-windows:
-    # windows-latest = windows-2019
-    # https://docs.github.com/ja/actions/using-github-hosted-runners/about-github-hosted-runners
-    # https://github.com/actions/virtual-environments/blob/main/images/win/Windows2019-Readme.md
-    runs-on: windows-latest
-
-    strategy:
-      matrix:
-        target: [normal]
-        archcpu:
-          - "ZEN3,ZEN2,ZEN1,AVX512VNNI"
-          - "AVXVNNI,AVX512,AVX2,SSE42"
-          - "SSE41,SSSE3,SSE2,NO_SSE"
-          - "OTHER"
-        edition:
-          - USER_ENGINE
-        compiler:
-          - clang++
-          - g++
-        exclude:
-          # Release target exclude: archcpu ZEN3,AVXVNNI,OTHER
-          # `-march=cascadelake`: LLVM8, GCC9 support (AVX512VNNI)
-          # `-march=alderlake` : LLVM12, GCC11 support (AVX-VNNI)
-          # `-march=znver3`: LLVM12, GCC11 support
-          - archcpu: "OTHER"
-          # Release target exclude: archcpu 'SSE41,SSSE3,SSE2,NO_SSE' and target 'tournament,evallearn'
-          - target: tournament
-            archcpu: "SSE41,SSSE3,SSE2,NO_SSE"
-          - target: evallearn
-            archcpu: "SSE41,SSSE3,SSE2,NO_SSE"
-          - target: gensfen
-            archcpu: "SSE41,SSSE3,SSE2,NO_SSE"
+  release:
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' }}
+    runs-on: ubuntu-26.04
     steps:
-      - name: Checkout own repository
-        uses: actions/checkout@v2
-        with:
-          path: main
-
-      - name: Install pkg
+      - name: Resolve tag
+        id: tag
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
-          $ErrorActionPreference = 'Continue'
-          C:\msys64\usr\bin\bash.exe -lc 'pacman --needed --noconfirm -Syuu'
-          C:\msys64\usr\bin\bash.exe -lc 'pacman --needed --noconfirm -Syuu'
-          C:\msys64\usr\bin\bash.exe -lc 'pacman --needed --noconfirm -Syuu pactoys'
-          C:\msys64\usr\bin\bash.exe -lc 'pacboy --needed --noconfirm -Sy clang:m lld:m openblas:x openmp:x toolchain:m base-devel:'
-          $ErrorActionPreference = 'Stop'
+          tag="${HEAD_BRANCH#refs/tags/}"
+          case "$tag" in
+            kh-v*) ;;
+            *) echo "not a release tag: $HEAD_BRANCH" >&2; exit 1 ;;
+          esac
+          echo "name=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: make
+      # workflow_run の既定の checkout は default branch なので、ビルドした commit を指定する。
+      # checkout は作業ディレクトリを消すので、artifacts の取得より前に置く。
+      - name: Checkout the released commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Check tag matches ENGINE_VERSION
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
+        run: python3 script/bump_version.py --check-tag "$TAG"
+
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          # pgo-profile の artifact(kh.profdata)は配布物ではないので、build-* だけを取る。
+          pattern: build-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Display downloaded files
+        run: ls -lR artifacts
+
+      # 配布物をバイナリごとの zip にまとめ、本文を組み立てる。
+      - name: Package assets
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          $env:PATH+=';C:\msys64';
-          .\main\script\msys2_build.ps1 -Edition ${{ matrix.edition }} -Compiler ${{ matrix.compiler }} -Target ${{ matrix.target }} -Cpu ${{ matrix.archcpu }}
-        shell: pwsh
+          python3 script/package_release.py --tag "$TAG" --repository "$REPOSITORY" \
+            --artifacts artifacts --out dist --body release-body.md
 
-      - uses: actions/upload-artifact@v2
-        with:
-          name: build-windows_${{ github.run_number }}_${{ github.sha }}
-          path: ./main/build/**/*
-
-  build-android:
-    # ubuntu-latest = ubuntu-18.04 => ubuntu-20.04
-    # https://github.com/actions/virtual-environments/issues/1816
-    # https://docs.github.com/ja/free-pro-team@latest/actions/reference/specifications-for-github-hosted-runners
-    runs-on: ubuntu-22.04
-
-    strategy:
-      matrix:
-        edition:
-          - USER_ENGINE
-
-    steps:
-      - name: Setup Android NDK r26b
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r26b
-
-      - name: Checkout own repository
-        uses: actions/checkout@v2
-        with:
-          path: main
-
-      - name: ndk-build
-        run: ./main/script/android_build.sh -e ${{ matrix.edition }}
-
-      - uses: actions/upload-artifact@v2
-        with:
-          name: build-android_${{ github.run_number }}_${{ github.sha }}
-          path: ./main/build/**/*
-
-  build-mac:
-    runs-on: macos-12
-    strategy:
-      matrix:
-        edition:
-          - USER_ENGINE
-        compiler: [clang++-14]
-        target: ["normal"]
-        archcpu:
-          [
-            "AVX512,AVX2,SSE42,SSE2",
-            "M1,SSE41,SSSE3,OTHER",
-          ]
-
-    steps:
-      - name: Checkout own repository
-        uses: actions/checkout@v2
-        with:
-          path: main
-
-      - name: install clang-14
-        run: |
-          brew install llvm@14
-          ln -s /usr/local/opt/llvm@14/bin/clang++ /usr/local/bin/clang++-14
-          export LDFLAGS="-L/usr/local/opt/llvm@14/lib"
-          export CPPFLAGS="-I/usr/local/opt/llvm@14/include"
-
-      - name: make
-        run: ./main/script/build.sh -e ${{ matrix.edition }} -c ${{ matrix.compiler }} -t ${{ matrix.target }} -a ${{ matrix.archcpu }} -o mac
-
-      - uses: actions/upload-artifact@v2
-        with:
-          name: build-mac_${{ github.run_number }}_${{ github.sha }}
-          path: ./main/build/**/**/*
-
-  release-pkg:
-    name: Release package
-    needs:
-      - build-msys2-windows
-      - build-android
-      - build-mac
-    # ubuntu-latest = ubuntu-18.04 => ubuntu-20.04
-    # https://github.com/actions/virtual-environments/issues/1816
-    # https://docs.github.com/ja/free-pro-team@latest/actions/reference/specifications-for-github-hosted-runners
-    runs-on: ubuntu-20.04
-    steps:
-      - name: Set version
-        id: version
-        run: |
-          REPOSITORY=$(echo ${{ github.repository }} | sed -e "s#.*/##")
-          VERSION=$(echo ${{ github.ref }} | sed -e "s#refs/tags/##g")
-          echo ::set-output name=version::$VERSION
-          echo ::set-output name=filename::$REPOSITORY-$VERSION
-      - uses: actions/checkout@v2
-        with:
-          path: main
-      - name: Download artifact to get build-windows
-        uses: actions/download-artifact@v2
-        with:
-          name: build-windows_${{ github.run_number }}_${{ github.sha }}
-          path: release-windows
-      - name: Download artifact to get build-android
-        uses: actions/download-artifact@v2
-        with:
-          name: build-android_${{ github.run_number }}_${{ github.sha }}
-          path: release-android
-      - name: Download artifact to get build-mac
-        uses: actions/download-artifact@v2
-        with:
-          name: build-mac_${{ github.run_number }}_${{ github.sha }}
-          path: release-mac
-      - name: Display structure of downloaded files
-        run: ls -R release-windows release-android release-mac
-      - name: copy docs
-        run: |
-          cp main/Copying.txt release-windows/windows
-          cp -r main/source/ release-windows/windows
-          cp -r main/docs/ release-windows/windows
-          cp -r main/source/engine/user-engine/docs/ release-windows/windows
-          chmod +x release-windows/windows/USER/*.exe
-
-          cp main/Copying.txt release-android/android/KomoringHeights
-          cp -r main/docs/ release-android/android/KomoringHeights
-          cp -r main/source/engine/user-engine/docs/ release-android/android/KomoringHeights
-          chmod +x release-android/android/KomoringHeights/KomoringHeights_*
-
-          cp main/Copying.txt release-mac/mac
-          cp -r main/source/ release-mac/mac
-          cp -r main/docs/ release-mac/mac
-          cp -r main/source/engine/user-engine/docs/ release-mac/mac
-          find release-mac/mac/KomoringHeights -type f | \
-            grep -v '.log$' | \
-            xargs chmod +x
-      - name: Display structure of downloaded files
-        run: ls -R release-windows release-android
-      - name: make build-windows zip/7z
-        run: |
-          7z a -tzip build-windows.zip windows
-          7z a -t7z build-windows.7z windows
-        working-directory: release-windows
-      - name: make build-android zip/7z
-        run: |
-          zip -jr build-android.zip android/KomoringHeights
-        working-directory: release-android
-      - name: make build-mac zip/7z
-        run: |
-          7z a -tzip build-mac.zip mac
-          7z a -t7z build-mac.7z mac
-        working-directory: release-mac
-      - name: Archive Size
-        id: archive_size
-        run: |
-          echo ::set-output name=windows_zip::$(stat -c%s "release-windows/build-windows.zip" | awk '{ split( "B KB MB GB TB PB" , v ); s=1; while( $1>1024 ){ $1/=1024; s++ } printf "%.2f %s", $1, v[s] }')
-          echo ::set-output name=windows_7z::$(stat -c%s "release-windows/build-windows.7z" | awk '{ split( "B KB MB GB TB PB" , v ); s=1; while( $1>1024 ){ $1/=1024; s++ } printf "%.2f %s", $1, v[s] }')
-          echo ::set-output name=android_zip::$(stat -c%s "release-android/build-android.zip" | awk '{ split( "B KB MB GB TB PB" , v ); s=1; while( $1>1024 ){ $1/=1024; s++ } printf "%.2f %s", $1, v[s] }')
-          echo ::set-output name=mac_zip::$(stat -c%s "release-mac/build-mac.zip" | awk '{ split( "B KB MB GB TB PB" , v ); s=1; while( $1>1024 ){ $1/=1024; s++ } printf "%.2f %s", $1, v[s] }')
-          echo ::set-output name=mac_7z::$(stat -c%s "release-mac/build-mac.7z" | awk '{ split( "B KB MB GB TB PB" , v ); s=1; while( $1>1024 ){ $1/=1024; s++ } printf "%.2f %s", $1, v[s] }')
-      - name: Create release note
-        id: create-release-note
-        run: |
-          echo 'RELEASE_BODY<<END' >> $GITHUB_OUTPUT
-          cat main/source/engine/user-engine/docs/ReleaseNote.md >> $GITHUB_OUTPUT
-          echo 'END' >> $GITHUB_OUTPUT
       - name: Create release
-        id: create_release
-        uses: actions/create-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
-          tag_name: ${{ github.ref }}
-          release_name: KomoringHeights ${{ steps.version.outputs.version }}
-          body: |
-            ${{ steps.create-release-note.outputs.RELEASE_BODY }}
-
-          # ドラフト（下書き）状態にしない(false)
-          draft: false
-          # 先行リリースのフラグを付ける(false)
-          prerelease: false
-      - name: Upload release asset build-windows.zip
-        uses: actions/upload-release-asset@v1.0.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: release-windows/build-windows.zip
-          asset_name: ${{ steps.version.outputs.filename }}-windows.zip
-          asset_content_type: application/zip
-      - name: Upload release asset build-windows.7z
-        uses: actions/upload-release-asset@v1.0.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: release-windows/build-windows.7z
-          asset_name: ${{ steps.version.outputs.filename }}-windows.7z
-          asset_content_type: application/octet-stream
-      - name: Upload release asset build-android.zip
-        uses: actions/upload-release-asset@v1.0.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: release-android/build-android.zip
-          asset_name: ${{ steps.version.outputs.filename }}-android.zip
-          asset_content_type: application/zip
-      - name: Upload release asset build-mac.zip
-        uses: actions/upload-release-asset@v1.0.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: release-mac/build-mac.zip
-          asset_name: ${{ steps.version.outputs.filename }}-mac.zip
-          asset_content_type: application/zip
-      - name: Upload release asset build-mac.7z
-        uses: actions/upload-release-asset@v1.0.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: release-mac/build-mac.7z
-          asset_name: ${{ steps.version.outputs.filename }}-mac.7z
-          asset_content_type: application/octet-stream
+          tag_name: ${{ steps.tag.outputs.name }}
+          files: dist/*.zip
+          fail_on_unmatched_files: true
+          body_path: release-body.md
+          prerelease: ${{ contains(steps.tag.outputs.name, '-rc.') }}

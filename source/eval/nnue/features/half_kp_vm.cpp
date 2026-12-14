@@ -1,4 +1,4 @@
-﻿// NNUE評価関数の入力特徴量HalfKP_vmの定義
+// NNUE評価関数の入力特徴量HalfKP_vmの定義
 
 #include "../../../config.h"
 

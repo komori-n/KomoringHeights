@@ -1,4 +1,4 @@
-﻿#ifndef YANEURAOU_PARAM_H_INCLUDED
+#ifndef YANEURAOU_PARAM_H_INCLUDED
 #define YANEURAOU_PARAM_H_INCLUDED
 
 // yaneuraou-param.h : 元ファイル

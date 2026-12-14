@@ -1,4 +1,4 @@
-﻿#include "unit_test.h"
+#include "unit_test.h"
 
 #include <iostream>
 #include <sstream>

@@ -1,4 +1,4 @@
-﻿#include "mate.h"
+#include "mate.h"
 #if defined(USE_MATE_SOLVER)
 #include "../position.h"
 #include "mate_move_picker.h"

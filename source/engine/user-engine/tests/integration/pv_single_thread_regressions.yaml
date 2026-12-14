@@ -1,0 +1,306 @@
+pv_single_thread_regressions:
+  description: Threads=1で手順が決まるPV回帰局面。make test-pv-regressionsが--threads 1で実行する。
+  time_limit: 60000
+  tests:
+    # short1000 #208の2手目局面。根の改善で1e1gが上界16手（子の手数）で証明される。
+    # 選択手5e5fの子が16手なら同点、14手なら2手長い別手になる。どちらも残して収束させると長い手順を返す。
+    - name: short1000-208-ply2-root-tied-alternative
+      sfen: 9/9/9/9/4+S+S2+R/6N2/4k4/8+R/5+B3 b b4g2s3n4l18p 3
+      result: proven
+      max_mate_len: 11
+    # short1000 #714。TT の証明に循環（cycle_edges=2）と子の証明の欠け（broken_and=2）があり、ConstructPv の前の
+    # 証明の修復が証明を5回直して根を健全にする（search_nodes=524）。修復ありは11手、修復を無効にする
+    # （diag_pv_disable_proof_cycle_repair=true）と15手を返し、この検査は too_long で落ちる。
+    - name: short1000-714-proof-repair-shortens
+      sfen: 9/9/9/9/2+R5+R/9/5k1+S1/5B3/9 b b4g3s4n4l18p 1
+      result: proven
+      mate_len: 11
+    # short1000 #320 と #729。ConstructPv の前の証明の修復で TT が変わり、検証済みの短縮の後に1回だけ行う追加の
+    # ShortenMate（post_adoption_extra_shorten）の展開が増える。枠が finalization_nodes の1倍だと、修復なしで
+    # 得る短い手順に届く前に尽き、#320 は17手（修復なし13手）、#729 は13手（修復なし11手）を返した。
+    - name: short1000-320-post-adoption-shorten-cap
+      sfen: 9/9/9/6+B2/2R3S2/5g3/6k2/6B2/4+Rg3 b 2g3s4n4l18p 1
+      result: proven
+      max_mate_len: 13
+    # #729 は根の 1i2i を先に縮めると、8h8i S*4i 後の局面を 1i2i 側の手順として保護し、8h8i 側が縮まずに
+    # 13手を返す。根の駒余り0でも保持 seed を再比較すると、最初の根が1i2i の13手になって起きた。
+    # 保護は攻方の持駒なしの局面の証明で、金を持つ 8h8i S*4i 1i2i 後には8手の詰みがある。
+    # 根に近い OR では劣等持駒の証明の保護を外して縮めるので、根の手の短縮順によらず縮む。
+    # メモ定義の手数は9手で、8h8i S*4i 1i2i 3i2i 8i4i 後の S*3i は捕獲のない続きで6手の無駄合になる
+    # （exact_memo_probe は 8i4i 後を 2i2h の4手とする）。11手は S*3i を有効合として残していた。
+    - name: short1000-729-post-adoption-shorten-cap
+      sfen: 9/9/9/9/9/8+R/9/1R2G4/6kgG b 2bg4s4n4l18p 1
+      result: proven
+      mate_len: 9
+    # short1000 #482。最初の ConstructPv の11手は、終端の開き王手に合駒が残り、最終検証を通らない。根の改善は
+    # 同じ11手で厳密な終端の候補を見つけるが、監査済みPVが空のため同手数の置換を退け、PVなしの
+    # checkmate timeout を返していた。
+    # short1000 #505。3e3d 後の R*3c の仮想捕獲の目標を R*3c 自身の長さで決めると、除去できない打合が無効合に
+    # なり、作業順の減点で古い7手の証明が縮まらずに残る。根は11手を返していた。
+    # 9手でも 3a2a 後の OR が駒余り1の保持 seed を返すと、3e3d 後の AND は同手数の R*3c を選ぶ。
+    - name: short1000-505-virtual-capture-goal
+      sfen: 3+Bgk3/9/4G4/6r2/6L2/9/9/9/9 b rb2g4s4n3l18p 1
+      result: proven
+      mate_len: 9
+      # 3e3d 後の AND が同手数の R*3c を選ばないこと。
+      forbidden_pv_moves:
+        - after: 6a5a 4a3a 3e3d
+          move: R*3c
+    - name: short1000-482-replace-unverified-root-pv
+      sfen: 9/9/9/3B1+R3/6Rg1/5+S1k1/9/9/9 b b3g3s4n4l18p 1
+      result: proven
+      mate_len: 11
+    # 同じ #482 で PV の作業を50万 node に絞ると、finalization_nodes(100万)の予約が総枠を超えて短縮が走らず、
+    # 最終検証を通らない 4f3f 終端の11手が根に残った。予約を総枠の半分までにすると厳密な11手へ進む。
+    - name: short1000-482-reserve-within-pv-nodes
+      sfen: 9/9/9/3B1+R3/6Rg1/5+S1k1/9/9/9 b b3g3s4n4l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/pv_nodes_500000.json
+      result: proven
+      mate_len: 11
+    # 2万 node では短縮が厳密な11手に届かず、根に 4f3f 終端の11手が残る。最終出力で TT の証明から全応手を
+    # 読んだ19手を作り直す。
+    - name: short1000-482-final-certificate-pv
+      sfen: 9/9/9/3B1+R3/6Rg1/5+S1k1/9/9/9 b b3g3s4n4l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/pv_nodes_20000.json
+      result: proven
+      mate_len: 19
+      exit: final_certificate
+    # short1000 #635(メモ定義7手)。最外の捕獲後局面の短縮が親sliceを使い、入れ子の短縮の
+    # 呼出数上限が64のままだと、7h7i S*6i の11手を返した。上限1024で9手に戻る。
+    - name: short1000-635-nested-capture-free-shorten
+      sfen: 8R/9/9/9/9/6+B2/7+N1/2R1+P4/6k2 b b4g4s3n4l17p 1
+      result: proven
+      max_mate_len: 9
+    # short1000 #488(メモ定義9手)。#635 と同じ入れ子の短縮の呼出数上限が低いと13手を返す。
+    - name: short1000-488-nested-capture-free-shorten
+      sfen: 9/9/4+R4/5B3/4+R4/5g3/6k2/4G3N/9 b b2g4s3n4l18p 1
+      result: proven
+      mate_len: 9
+    # short1000 #776(airsqv 9手)。1f1g 1h1i 5c6d 後の S*4f は、6d4f 後に取った銀を返した局面の6手詰みを
+    # 持駒の優等で流用すると無駄合になる。銀を持つと S*2h が無効合になって 3g の合駒が無駄合でなくなり、
+    # メモ定義では8手かかる。流用をメモ定義で確かめないと 5c6d の9手を返した。
+    # 9手は 3h2g の枝にある。根の確認は 1f1g も9手とするが、その強制表示は失敗するので 3h2g を試す。
+    - name: short1000-776-captured-mate-memo-check
+      sfen: 9/9/4+B4/6+R2/9/8+L/9/6S1k/7N1 b rb4g3s3n3l18p 1
+      result: proven
+      mate_len: 9
+      forbidden_pv_moves:
+        - after: ""
+          move: 1f1g
+    # short1000 #382(メモ定義9手)。1c2c+ G*2d 2g3f 2e1e 5b5e 後の G*4e は、5e4e で取った局面が6手、
+    # 金を返した局面が4手で詰む。移動合 2d3e が4手かかるので exact_memo_probe はこの合駒を外す。
+    # 上の #776 の検査がこの条件を見ずに有効合へ戻すと、11手を返した。
+    - name: short1000-382-captured-mate-covered-by-non-drop
+      sfen: 9/4+R4/8R/9/7k1/9/7B1/8+B/9 b 4g4s4n4l18p 1
+      result: proven
+      mate_len: 9
+    # short1000 #101 と #480。根の改善で、攻方局面の probe が slack 超過の長い新証明を返す。捨てると #101 は
+    # 無駄合 P*1e を残した11手、#480 は13手を返す。slack 内の上限で読み直して縮めると9手になる。
+    - name: short1000-101-reprobe-long-new-proof
+      sfen: 9/9/9/9/6gBk/1+R5+s1/8+B/9/8L b r3g3s4n3l18p 1
+      result: proven
+      mate_len: 9
+    - name: short1000-480-reprobe-long-new-proof
+      sfen: 9/9/1+B7/9/6B2/6R2/5S1k1/9/7g1 b r3g3s4n4l18p 1
+      result: proven
+      mate_len: 9
+    # 合成局面で、short1000 の rank 875 ではない。9f9e の後の合は全てメモ定義の無駄合で、
+    # メモ定義の厳密解は3手(T_memo=3)。gtest RetainsLongerInterpositionWithoutFixedCaptureProof と同じ手順。
+    - name: rank875-retained-defense
+      sfen: k8/9/9/9/r8/LL7/9/9/9 b r2b4g4s4n2l18p 1
+      result: proven
+      min_mate_len: 3
+      max_mate_len: 3
+      pv_prefix: 9f9e P*9b R*8a
+    # 9i9g の後の合は全てメモ定義の無駄合で、メモ定義の厳密解は3手(T_memo=3)。gtest と同じ手順。
+    # 最外の捕獲後局面の短縮の局面数上限が小さいと、Threads=1 で 9i9g B*9c から始まる5手を返す。
+    - name: rank864-retained-defense
+      sfen: k8/9/9/1L7/9/9/r8/9/L8 b r2b4g4s4n2l18p 1
+      result: proven
+      min_mate_len: 3
+      max_mate_len: 3
+      pv_prefix: 9i9g P*9b R*8a
+    # short1000 #394。遠い無効合(5eなど)を取った後のTTの手数は合駒を全て数えた上界で、メモ定義の手数より長い。
+    # その手数では無効合を除去できず、根は15手を返していた。捕獲後局面をメモ定義の厳密探索で解くと7手になる。
+    - name: short1000-394-memo-exact-invalid-drop
+      sfen: 9/9/3B5/9/2+B6/9/4+R2S1/9/8k b r4g3s4n4l18p 1
+      result: proven
+      max_mate_len: 9
+    # short1000 #394 の7手目。2hの合駒を取った後の局面は、持駒の少ない別の手順で通常の規則のまま縮めて保護済みになる。
+    # 保護の手数が目標と同じため、メモ定義の反復でも縮め直さず9手を返していた。旧メモ定義では7手。
+    # airsqv では 4f3g の後の R*2h(L=6)が同じ升の無効合 P*2h の L=8 へそろい、9手になる。
+    - name: short1000-394-ply7-memo-inferior-protection
+      sfen: 9/9/3B5/9/9/5+B3/4+R1sS1/9/8k b SPr4gs4n4l17p 7
+      result: proven
+      mate_len: 9
+    # short1000 #653。D=32 では最初の PV が15手で、末尾の 2c5c 5a6a 3b6b(2c2a なら1手)を含む完成鎖が TT に残る。
+    # 短縮が見つけた短い証明は完成鎖を置き換えず保護だけを付けるので、4f4e 4d4c 後の OR が 2h2c+ を
+    # 保護済みの10手と読み、根は13手を返した。短縮の OR が隠れた短い証明の手数を使うと11手になる。
+    - name: short1000-653-completed-chain-hidden-proof
+      sfen: 9/9/5S3/5k3/4R4/5G3/9/7R1/9 b 2b3g3s4n4l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/tca_reset_min_depth_32.json
+      result: proven
+      mate_len: 11
+    # short1000 #572。D=32 の根の改善で、根の短縮が 4d4e の11手を提案した直後に予約枠で止まると、最終化は
+    # 短縮前の13手を上界に完成鎖を読み、13手を作った(初回の構築の11手が残れば exit は fallback になる)。
+    # 止まった短縮の根の提案を上界にすると、隠れた短い証明の再構築が11手を作る。
+    # メモ定義の反復の前に根の手の強制表示を試すようになり、同じ11手をその表示が先に返す。
+    - name: short1000-572-stopped-shorten-root-proposal
+      sfen: 9/9/1+R1g5/5RS2/1S2kg3/9/5+P3/9/9 b 2b2g2s4n4l17p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/tca_reset_min_depth_32.json
+      result: proven
+      mate_len: 11
+      exit: refinement_goal
+    # short1000 #250。メモ定義も11手で、4手目は最長の 3h4i(後が7手)を選ぶ。3h2g(後が5手)は 5b2b+ 後の
+    # 2c〜2e の合駒がすべて無駄合になる。メモ定義を13手とした旧 expected は probe の誤りである。
+    - name: short1000-250-memo-definition-11
+      sfen: 9/4R4/9/9/9/9/4SRB2/4S4/6k2 b b4g2s4n4l18p 1
+      result: proven
+      mate_len: 11
+    # short1000 #255。通常の反復は根の 4c3d+ を TT の7手から縮められず、R*6i の7手を選ぶ。未決の打合を見て
+    # メモ定義の反復が始まり、4c3d+ の後の 4e、5f、6g の打合を無効合と判定すると、4c3d+ の5手に縮む。
+    - name: short1000-255-memo-probe-far-drop
+      sfen: 9/9/5B3/9/9/9/+N1S6/9/1k7 b Rrb4g3s3n4l18p 1
+      result: proven
+      mate_len: 5
+    # short1000 #67。初期の構築は L*1c の7手で、根の反復はメモ定義の5手へ縮められずに約30秒読む。反復の前に
+    # 厳密探索で根のメモ定義の最短が5手と確かめ、その手数の表示候補 L*1b の5手を探して反復を省く。
+    # 初手の違いで行う手順構築の前の短い証明は、先に L*1b を選んでこの経路を通らないので止める。
+    - name: short1000-67-memo-short-display-before-refinement
+      sfen: 8k/9/1+R4+N2/9/9/9/9/9/9 b RL2b4g4s3n3l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/pre_pv_proof_on_memo_mismatch_off.json
+      result: proven
+      mate_len: 5
+      exit: refinement_goal
+    # short1000 #778。5手目の攻方の手(5b7d か 5b8e)の差で、代替手を調べ残した間に反復を進めないと13手で止まる。
+    # 反復を進めると 5b8e の11手に縮む。
+    - name: short1000-778-alternatives-incomplete-iterations
+      sfen: 4+R4/4+B4/9/4S1B2/9/6k2/9/4G1S2/9 b r3g2s4n4l18p 1
+      result: proven
+      mate_len: 11
+    # short1000 #856。2手目の 5b4b はメモ定義で後が7手、5b5a は10手。メモ定義の反復で表示予算を予約すると
+    # 短縮が打ち切られて 5b4b の13手に戻る。予約せずに縮め、根のメモ定義の手数まで反復を足すと11手になる。
+    # 既定の Hash では約40秒かかるため、60秒の既定より長くする。
+    - name: short1000-856-memo-probe-no-display-reserve
+      sfen: 3+Pgs3/4k4/2Rgpg1S1/6B2/1+R7/9/9/9/9 b bg2s4n4l16p 1
+      time_limit: 100000
+      result: proven
+      mate_len: 11
+    # short1000 #684。根の改善の短縮が11手を見つけても採らないと、4c5d の13手を返す。
+    # OR の短縮で hidden_short_proofs_ の短い詰みを候補にすると、7a7e の11手を採る。
+    - name: short1000-684-hidden-short-proof-root-improvement
+      sfen: 2+R6/5+B3/3p1+R3/5+N3/1B2k4/4N4/5P3/9/9 b 4g4s2n4l16p 1
+      result: proven
+      mate_len: 11
+    # short1000 #303。5c4b+ の子は TT に長い詰みだけが残り、反復でもメモ定義の9手へ縮まない。根の手を厳密探索の
+    # 5c4b+ に固定し、合駒の有効無効をメモ定義で決める表示候補の探索が9手を作る。
+    - name: short1000-303-memo-root-move-display
+      sfen: 9/9/4B1k2/9/9/9/8+B/5+R3/9 b Gr3g4s4n4l18p 1
+      result: proven
+      mate_len: 9
+    # short1000 #90。4g2i の後の4g の打合を TT の手数で有効合と数え、メモ定義の5手を作れずに G*3h の7手を返した。
+    # 根の手を固定した表示候補の探索を5手と7手のメモ手数にも使う。
+    - name: short1000-90-memo-root-move-display-short
+      sfen: 9/9/4+R4/9/6+P2/9/1R3Bk2/4S4/9 b Gb3g3s4n4l17p 1
+      result: proven
+      mate_len: 5
+    # 2d1d は IsValidMoveInterposition が無効と判定する移動合。最終検証がこれを認証できず、1手 2f1f を
+    # 返せずに `pv=unavailable` と checkmate timeout を出していた。
+    - name: invalid-move-interposition-final-verify
+      sfen: 7l1/7lk/7l1/7r1/nn5N1/sss4R1/nlg6/bgg5p/bgs6 b 17p 1
+      result: proven
+      mate_len: 1
+    # short1000 #983。根の手ごとの構築で、手順(20手)とメモ定義の手数(10手)の差が大きいのにメモ定義の反復を
+    # 足すと、2h4h 後の AND に L*4f を有効合と数えた14手が TT に残る。根の構築は 2h4h を縮め直さず、
+    # 6e5d の13手を返していた。
+    - name: short1000-983-root-move-memo-probe-gap
+      sfen: 9/9/5B3/3G5/3+B1k3/7P1/7G1/7+R1/9 b r2g4s4n4l17p 1
+      result: proven
+      mate_len: 11
+    # short1000 #267。7h7i 後の B*4i、B*5i、B*6i は同じ形で、どの枝も S*3i 後の B*8c で縮む。メモ定義の反復で
+    # B*4i の枝が縮むと PV 外の B*5i が最長になるが、そこでは作業順の減点で後ろに回った無効合 S*3i を縮めず、
+    # 11手を返していた。
+    - name: short1000-267-memo-probe-sibling-interposition
+      sfen: 9/9/9/9/5+R3/7+B1/6+P2/2R2+L3/7k1 b b4g4s4n3l17p 1
+      result: proven
+      mate_len: 9
+    # short1000 #284(メモ定義5手)。2回目の根の手順構築で、読み切れない打合ごとに有効合へ戻すかのメモ定義の判定
+    # (`ReturnedMateRead::kMemoRefutesCaptured`)が反復のたびに10万読みまで読み、手順構築だけで約77秒かかった。並列計測では時間切れになった
+    # 判定結果の再利用と探索ごとの読み数上限で約25秒になる。
+    - name: short1000-284-captured-mate-memo-check-budget
+      sfen: 9/9/6R2/9/9/9/9/9/5+RB1k b b4g4s4n4l18p 1
+      result: proven
+      max_mate_len: 7
+    # short1000 #354(メモ定義9手)。pre_pv_proof_factor=4 の pre-PV 証明が 2g3g ... 1i1h 後の局面に 4a1a の証明を残す。
+    # 2i2h 1h1i 後は 4a1a の1手詰めだが、TT には合駒を含む長さ14の証明が残る。2i2h への再帰の内側で目標手数 2 の
+    # 再帰を許さないと 2i2h が縮まず、11手を返した。
+    - name: short1000-354-pre-pv-proof-inner-small-target
+      sfen: 5+R3/9/9/9/9/7R1/7+P1/5SkS1/6B2 b b4g2s4n4l17p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/pre_pv_proof_factor_4.json
+      result: proven
+      mate_len: 9
+    # short1000 #551(メモ定義11手)。最初の証明の初手 6g5f はメモ定義の最短の初手 3f2g と異なる。6g5f の後の
+    # P*4g などは無効合でも L=14 > M+2=12 なので無駄合でなく、6g5f の下はメモ定義でも15手以上になる。3f2g の
+    # 強制表示は反復が共有の呼出し枠を使い切った後に読まずに失敗し、15手を返していた。強制表示を自前の上限で
+    # 抑え、攻方の手をメモ定義の最短手数で選んで11手を返す。
+    - name: short1000-551-memo-root-mismatch-pre-pv-proof
+      sfen: 9/9/9/9/9/6S2/2R+BR4/6k2/9 b b4g3s4n4l18p 1
+      result: proven
+      mate_len: 11
+    # scan112 の玉方が手番の根の局面(メモ定義10手)。N*6c の根の手ごとの構築で、7c6c 3c2d 後の OR は TT に長い
+    # 証明しかないメモ定義の手 N*3f を選べず、4g4d の12手を返した。表示候補の探索で根の手ごとの構築の根(深さ1)の
+    # 手を厳密探索の 7c6c に固定し、N*6c の後を10手に縮める。
+    - name: scan112-and-root-child-memo-root-move-display
+      sfen: 9/3+B5/2+R3k2/9/9/9/5+R3/9/9 w rn 1
+      result: proven
+      mate_len: 10
+    # 上の局面の 3c2d 後(メモ定義9手)。根で手を変える9手の候補は規則の証明に棄却され続け、メモ定義の反復が
+    # 約13秒空回りしてから強制表示が9手を見つけていた。期限が先に来ると 4g4d の13手を返した。反復の前に強制表示を
+    # 試し、約2秒で9手を返す。修正前は約15秒かかるため、期限を短くして遅れも検出する。
+    - name: scan112-or-root-memo-forced-display-before-probe
+      sfen: 9/3+B5/2+R6/7k1/9/9/5+R3/9/9 b rn 2
+      result: proven
+      mate_len: 9
+      time_limit: 12000
+    # short1000 #455。1h2g R*1h 1i1h 後に飛を返した局面の6手の証明が、持駒の優等で金飛を持つ局面の8手の証明を
+    # 置き換え、R*1h が最長の応手から外れて9手を返した。メモ定義の手数は11手である。
+    - name: short1000-455-returned-proof-replaces-capture-mate
+      sfen: 9/9/8+B/6G1g/7gk/9/9/8S/8L b G2rb3s4n3l18p 1
+      result: proven
+      mate_len: 11
+    # short1000 #771(#577 も同じ機構)。7c7g 後の合駒が merge と判定されず、初回の PV は13手で上界も13手になる。
+    # 改善反復で旧候補が strict でないまま11手を採ると即取り終端の認証を経ず、最後の strict 再構築が
+    # 合駒を残した13手の strict 表示で置き換えていた。
+    - name: short1000-771-strict-display-keeps-certified-capture-mate
+      sfen: 9/9/2+R6/9/9/3RB4/4k4/6S2/9 b b4g3s4n4l18p 1
+      result: proven
+      mate_len: 11
+    # short1000 #789。通常の構築は 4i2i 後の P*2h を旧メモ定義に近い規則で無駄合として捨て、R*2h の9手を返す。
+    # airsqv では 2i2h で取った歩を返すと詰まないので P*2h は有効合で、最短は11手になる。根で旧メモ定義が手順より
+    # 短く詰むときだけ airsqv の最短手数を読み、根の手の強制表示で11手へ延ばす。
+    - name: short1000-789-lengthen-to-airsqv-valid-drop
+      sfen: 1+B7/9/9/6S2/6k2/9/6B2/9/5R3 b r4g3s4n4l18p 1
+      result: proven
+      mate_len: 11
+    # short1000 #198。通常の構築は 5d5i 後の S*2i を旧メモ定義に近い規則で無駄合として捨て、S*4i を合する。
+    # S*4i は airsqv の空中の合の規則で無駄合なので、同じ11手で S*2i の手順に作り直す。
+    - name: short1000-198-replace-airsqv-futile-air-drop
+      sfen: 9/9/9/1+R2+R4/9/8+B/9/9/6B1k b 4g4s4n4l18p 1
+      result: proven
+      mate_len: 11
+      forbidden_pv_moves:
+        - after: 3i2h 1i2h 8d8h 2h1i 5d5i
+          move: S*4i
+    # 1万問の rank 1626。R*4h 後の 2h2i が TT の長い証明(5手)のときに合流判定が 3h の打合を全て無駄合とし、
+    # その判定を cache が応手の数だけで使い回したので、2h2i が3手に縮んだ後も 3h の打合を除いて9手を返した。
+    # 3h の打合は airsqv でも長さ8で残るので、R*4h は13手になり、根は R*3h の11手を選ぶ。
+    - name: rank10000-1626-merge-cache-uses-reply-lens
+      sfen: 9/9/9/6R2/9/6gkP/9/4B2+r1/6G2 b b2g4s4n4l17p 1
+      result: proven
+      mate_len: 11

@@ -1,4 +1,4 @@
-﻿#ifndef __MATE_H_INCLUDED__
+#ifndef __MATE_H_INCLUDED__
 #define __MATE_H_INCLUDED__
 
 #include "../types.h"
@@ -20,6 +20,10 @@ namespace Mate
 	// 詰みがある場合は、その指し手を返す。詰みがない場合は、MOVE_NONEが返る。
 	// 王手がかかっている局面で呼び出してはならない。(この関数は、王手を回避しながらの詰みを探すわけではない)
 	Move mate_1ply(const Position& pos);
+
+	// PV構築向けの順序で1手詰めを探す。
+	// 駒打ち、非捕獲、捕獲の順に優先する。mate_1ply()と同様、王手中には呼び出せない。
+	Move mate_1ply_for_pv(const Position& pos);
 
 	// mate_1ply()の手番をtemplateにしたやつ。
 	template <Color Us>
@@ -364,4 +368,3 @@ namespace Mate::Dfpn
 #endif // namespace Mate
 
 #endif // __MATE_H_INCLUDED__
-

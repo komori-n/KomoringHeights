@@ -1,4 +1,4 @@
-﻿#include "../config.h"
+#include "../config.h"
 
 // 学習関係のルーチン
 //
@@ -1979,7 +1979,7 @@ void LearnerThink::thread_worker(size_t thread_id)
 		// ↑sfenを経由すると遅いので専用の関数を作った。
 		StateInfo si;
 		const bool mirror = prng.rand(100) < mirror_percentage;
-		if (pos.set_from_packed_sfen(ps.sfen,&si,th,mirror).is_not_ok())
+                if (pos.set_from_packed_sfen(ps.sfen,&si,th,&th->nodes,mirror).is_not_ok())
 		{
 			// 変なsfenを掴かまされた。デバッグすべき！
 			// 不正なsfenなのでpos.sfen()で表示できるとは限らないが、しないよりマシ。
@@ -3170,7 +3170,7 @@ namespace Learner {
 		// 定跡の局面を一つ取り出す
 		auto& ps = my_book_sfens[prng.rand(my_book_sfens.size())];
 		ASSERT_LV3(ps.gamePly != 0);
-		pos.set_from_packed_sfen(ps.sfen , &states[0 /* ここは確実に空いてる */] , &th , /*mirror = */ false , ps.gamePly);
+                pos.set_from_packed_sfen(ps.sfen , &states[0 /* ここは確実に空いてる */] , &th , &th.nodes , /*mirror = */ false , ps.gamePly);
 
 		// ランダムムーブで1手進める
 		// 実現確率が高い局面の周辺局面ということならランダムムーブ1手がベスト

@@ -1,0 +1,14 @@
+pv_display_rule:
+  time_limit: 60000
+  tests:
+    - name: certified-multiple-defense-five-ply
+      sfen: 9/5+B3/1S7/p8/k8/9/2G6/9/9 b 2Rb3g3s4n4l17p 1
+      result: proven
+      max_mate_len: 5
+    - name: no-silver-keeps-completed-pv
+      sfen: 9/5+B3/9/p8/k8/9/2G6/9/9 b 2Rb3g3s4n4l17p 1
+      result: proven
+      min_mate_len: 7
+    - name: unproven-no-mate
+      sfen: 4k4/9/9/9/9/9/9/9/4K4 b - 1
+      nomate: true

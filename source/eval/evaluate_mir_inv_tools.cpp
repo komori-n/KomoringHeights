@@ -1,4 +1,4 @@
-﻿#include "evaluate_mir_inv_tools.h"
+#include "evaluate_mir_inv_tools.h"
 #if defined(USE_EVAL_LIST)
 
 namespace Eval

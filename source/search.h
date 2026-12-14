@@ -1,4 +1,4 @@
-﻿#ifndef _SEARCH_H_INCLUDED_
+#ifndef _SEARCH_H_INCLUDED_
 #define _SEARCH_H_INCLUDED_
 
 #include "config.h"

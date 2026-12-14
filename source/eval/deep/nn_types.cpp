@@ -1,4 +1,4 @@
-﻿#include "nn_types.h"
+#include "nn_types.h"
 
 #if defined(EVAL_DEEP)
 

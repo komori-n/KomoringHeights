@@ -1,4 +1,4 @@
-﻿// Definition of layer ClippedReLU of NNUE evaluation function
+// Definition of layer ClippedReLU of NNUE evaluation function
 // NNUE評価関数の層ClippedReLUの定義
 
 #ifndef NNUE_LAYERS_CLIPPED_RELU_H_INCLUDED

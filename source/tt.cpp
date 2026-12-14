@@ -1,4 +1,4 @@
-﻿#include <cstring>	// std::memset()
+#include <cstring>	// std::memset()
 #include "misc.h"
 #include "thread.h"
 #include "tt.h"

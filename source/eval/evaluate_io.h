@@ -1,4 +1,4 @@
-﻿#ifndef _EVALUATE_IO_H_
+#ifndef _EVALUATE_IO_H_
 #define _EVALUATE_IO_H_
 
 // あらゆる形式の評価関数のファイル←→メモリ間、ファイル←→ファイル間の入力/出力、フォーマットの変換を行なう。

@@ -1,4 +1,4 @@
-﻿#ifndef USI_H_INCLUDED
+#ifndef USI_H_INCLUDED
 #define USI_H_INCLUDED
 
 #include <map>

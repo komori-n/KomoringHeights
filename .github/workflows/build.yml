@@ -1,0 +1,222 @@
+name: build
+
+on:
+  push:
+    tags: ['kh-v*']
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # tag(kh-v*)では全variant、それ以外(PR・手動実行)では代表variantだけをbuildする。
+  plan:
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Select build matrix
+        id: matrix
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            matrix='{"include":['
+            matrix+='{"os":"ubuntu-22.04","compiler":"clang++","arch":"AVX2"},'
+            matrix+='{"os":"ubuntu-22.04","compiler":"clang++","arch":"SSE42"},'
+            matrix+='{"os":"ubuntu-22.04-arm","compiler":"clang++","arch":"ARM64"},'
+            matrix+='{"os":"macos-15","compiler":"clang++","arch":"M1"},'
+            matrix+='{"os":"macos-15","compiler":"clang++","arch":"M2"},'
+            matrix+='{"os":"macos-15-intel","compiler":"clang++","arch":"AVX2"},'
+            matrix+='{"os":"windows-2025","compiler":"clang++","arch":"AVX2"},'
+            matrix+='{"os":"windows-2025","compiler":"clang++","arch":"SSE42"}'
+            matrix+=']}'
+          else
+            matrix='{"include":['
+            matrix+='{"os":"ubuntu-22.04","compiler":"clang++","arch":"AVX2"},'
+            matrix+='{"os":"macos-15","compiler":"clang++","arch":"M1"},'
+            matrix+='{"os":"windows-2025","compiler":"clang++","arch":"AVX2"}'
+            matrix+=']}'
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  # tag(kh-v*)のときだけ、PGO(profile-guided optimization)用のprofileを1回だけ作り、全variantで共有する。
+  # 取得環境(ubuntu-22.04のclang)は配布するclangの中で最も古いため、新しいclangでも読める。
+  # PR・手動実行(tagなし)ではPGOを使わない。
+  pgo-profile:
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+          path: main
+
+      # llvm-profdata は llvm パッケージに含まれる(clang の依存には入らない)。
+      - name: Set up compiler
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
+
+      - name: Build instrumented engine and collect profile
+        run: python3 main/source/engine/user-engine/script/build_pgo.py --train-only --root "$RUNNER_TEMP/pgo" TARGET_CPU=AVX2 COMPILER=clang++
+        shell: bash
+
+      - name: Upload profile
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: pgo-profile
+          path: ${{ runner.temp }}/pgo/profile/kh.profdata
+          if-no-files-found: error
+
+  build:
+    needs: [plan, pgo-profile]
+    # pgo-profile は tag のときだけ動く(それ以外は skipped)。失敗したら build しない(PGOなしの配布物を混ぜない)。
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.pgo-profile.result != 'failure' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+          path: main
+
+      - name: Download PGO profile
+        if: ${{ github.ref_type == 'tag' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: pgo-profile
+          path: main/pgo
+
+      - name: Set up compiler (Linux)
+        if: startsWith(matrix.os, 'ubuntu-')
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      # tag のときだけ profile を使う(source/Makefile の PGO ブロック)。PGO_PROFILE は source/ からの相対パス。
+      - name: Build (Linux/macOS)
+        if: ${{ !startsWith(matrix.os, 'windows-') }}
+        run: |
+          extra=()
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then extra=(-x "PGO=use PGO_PROFILE=../pgo/kh.profdata"); fi
+          os=linux
+          if [ "$RUNNER_OS" = "macOS" ]; then os=mac; fi
+          ./main/script/build.sh -e USER_ENGINE -c ${{ matrix.compiler }} -t normal -a ${{ matrix.arch }} -o "$os" "${extra[@]}"
+        shell: bash
+
+      - name: Set up MSYS2
+        if: startsWith(matrix.os, 'windows-')
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c  # v2.34.0
+        with:
+          install: >-
+            mingw-w64-x86_64-clang
+            mingw-w64-x86_64-lld
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-python
+            git
+            make
+
+      - name: Build (Windows)
+        if: startsWith(matrix.os, 'windows-')
+        shell: msys2 {0}
+        run: |
+          extra=()
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then extra=(-x "PGO=use PGO_PROFILE=../pgo/kh.profdata"); fi
+          ./main/script/msys2_build.sh -e USER_ENGINE -c clang++ -t normal -a ${{ matrix.arch }} "${extra[@]}"
+
+      # releaseの資産名はファイル名のみで決まるため、バイナリと将棋所用の日本語訳(*_ja.txt)だけを平坦に集める。
+      - name: Collect binaries
+        shell: bash
+        run: |
+          mkdir dist
+          find main/build -type f ! -name '*.log' \( ! -name '*.txt' -o -name '*_ja.txt' \) -exec cp {} dist/ \;
+          ls -l dist
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: build-${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.arch }}
+          path: dist
+
+  wasm:
+    needs: pgo-profile
+    if: ${{ !cancelled() && needs.pgo-profile.result != 'failure' }}
+    runs-on: ubuntu-26.04
+    # script/ci_preflight.py も同じ image で build する。版を変えるときは両方を同じ digest にそろえる。
+    container: emscripten/emsdk:6.0.6@sha256:be96eff5810e42c632f3f8b795388a6b596e4fb21ec28b9e1fb1bc49bb3b1eef
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+          path: main
+
+      - name: Download PGO profile
+        if: ${{ github.ref_type == 'tag' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: pgo-profile
+          path: main/pgo
+
+      - name: Build (Wasm)
+        run: |
+          em++ --version
+          mkdir -p main/build/wasm/out
+          cd main/source
+          pgo=()
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then pgo=(PGO=use PGO_PROFILE=../pgo/kh.profdata); fi
+          make -f engine/user-engine/wasm/Makefile wasm COMPILER=em++ TARGET_CPU=OTHER \
+            WASM_OUT="$GITHUB_WORKSPACE/main/build/wasm/out" -j"$(nproc)" "${pgo[@]}"
+          cd ../build/wasm/out
+          zip ../KomoringHeights-wasm.zip kh.js kh.wasm engine.json LICENSE.txt
+        shell: bash
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: build-wasm
+          path: ./main/build/wasm/KomoringHeights-wasm.zip
+
+  android:
+    needs: pgo-profile
+    if: ${{ !cancelled() && needs.pgo-profile.result != 'failure' }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+          path: main
+
+      - name: Download PGO profile
+        if: ${{ github.ref_type == 'tag' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: pgo-profile
+          path: main/pgo
+
+      - name: Set up NDK
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779  # v1.6.0
+        with:
+          ndk-version: r30
+
+      # jni/Application.mk は APP_ABI := all だが、配布対象は arm64-v8a のみ。
+      # tag のときは APP_CPPFLAGS / APP_LDFLAGS で profile を渡す(Android.mk は変更しない)。パスは ndk-build の cwd(リポジトリ直下)からの相対。
+      - name: Build (Android arm64)
+        run: |
+          cd main
+          abi="APP_ABI=arm64-v8a"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then abi="$abi APP_CPPFLAGS=-fprofile-instr-use=pgo/kh.profdata APP_LDFLAGS=-fprofile-instr-use=pgo/kh.profdata"; fi
+          ./script/android_build.sh -e USER_ENGINE -x "$abi"
+          mkdir -p ../dist
+          cp build/android/KomoringHeights/KomoringHeights_arm64-v8a ../dist/KomoringHeights-android-arm64-v8a
+        shell: bash
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: build-android-arm64-v8a
+          path: dist

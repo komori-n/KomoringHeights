@@ -1,0 +1,55 @@
+# srcs/komori 内ディレクトリ間の #include 依存ルール。script/check_include_layers.py が pre-commit で検査する。
+#
+# 書式:
+#   unit <ディレクトリ> : <include してよい unit> ...   (srcs/komori からの相対パス。unit 自身は常に許可)
+#   except <ファイル> -> <include 先ヘッダ> : <理由>    (既存の違反。増やす場合は理由を書き、報告に載せる)
+#
+# unit の決め方: ファイルは最長一致する unit に属する。search/pv の下位ディレクトリはそれぞれ別の unit で、
+# search/pv は直下のファイルだけを持つ。
+# search 直下にはファイルを置かず、責務ごとの下位ディレクトリを unit にする。
+# 対象は `#include "komori/..."` のみ。<...> と komori/ で始まらない "..." (YaneuraOu 本体・生成ヘッダ・標準ライブラリ)
+# は検査しない。
+#
+# 層の順序 (下 → 上) と根拠:
+#   common < shogi < tt < diagnostic < search/expansion < search/params
+#     < search/pv/budget < search/pv/types < search/pv/rule < search/pv/resolve < search/pv/certificate
+#     < search/pv/repair < search/pv < search/monitor < search/report < search/core < search/engine < ui/usi
+#   common           : 他に依存しない汎用部品 (型特性、ロック、配列など)。
+#   shogi            : 盤面・手の型。common のみ使う。
+#   tt               : 置換表。盤面型の上に載る。
+#   diagnostic       : fixture の入出力と棋譜履歴の再構成。探索を使わない。
+#   search/expansion : 局面展開と子の評価 (LocalExpansion とその部品、初期推定、しきい値)。
+#   search/params    : 探索オプションと評価パラメータ。初期推定の既定値を使う。
+#   search/pv/*      : 手順構築の部品。探索コアの下請けとして tt・diagnostic・params を使う。下位から順に:
+#     budget         : 作業量とメモリの予算、証明 node の所有ハンドル。
+#     types          : 証明書・修復状態・要求と値の型、witness の文脈、canonical pool の入口、診断の受け口。
+#     rule           : 無駄合・無効合の規則と、完成した手順の検証。
+#     resolve        : ResolveMate の候補と TT の参照。
+#     certificate    : 証明書の読取り・合成と、候補の選択の比較。
+#     repair         : 認証付き修復の状態と防御の監査。
+#   search/pv        : 手順構築の直下 (fallback PV、厳密探索器、環境変数など)。下位ディレクトリをすべて使う。
+#   search/monitor   : 探索の進捗監視と停止判定。手順構築の作業予算を参照する。
+#   search/report    : 根の手の結果と探索情報の出力。
+#   search/core      : 探索本体 (SearchCore)。展開・手順構築・監視・出力を使う。
+#   search/engine    : KomoringHeights、並列探索の調停、fixture の保存・再生と最終 PV の検証。
+#                      PvFixture と KomoringHeights が互いを使うので同じ unit に置く (namespace は komori::diagnostic のまま)。
+#   ui/usi           : USI 入出力。最上層。
+
+unit common :
+unit shogi : common
+unit tt : common shogi
+unit diagnostic : common shogi tt
+unit search/expansion : common shogi tt
+unit search/params : common shogi tt search/expansion
+unit search/pv/budget : common shogi tt diagnostic search/params
+unit search/pv/types : common shogi tt diagnostic search/params search/pv/budget
+unit search/pv/rule : common shogi tt diagnostic search/params search/pv/budget search/pv/types
+unit search/pv/resolve : common shogi tt diagnostic search/params search/pv/budget search/pv/types search/pv/rule
+unit search/pv/certificate : common shogi tt diagnostic search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve
+unit search/pv/repair : common shogi tt diagnostic search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate
+unit search/pv : common shogi tt diagnostic search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair
+unit search/monitor : common shogi tt search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv
+unit search/report : common shogi tt search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor
+unit search/core : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report
+unit search/engine : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/core
+unit ui/usi : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/core search/engine

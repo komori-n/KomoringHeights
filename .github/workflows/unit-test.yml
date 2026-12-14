@@ -1,0 +1,57 @@
+name: unit-test
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: main
+          submodules: true
+      - name: Set up documentation tools
+        run: sudo apt-get update && sudo apt-get install -y doxygen graphviz
+      - name: Generate documentation
+        run: |
+          cd main/source/engine/user-engine
+          make docs
+
+  test:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          path: main
+          submodules: true
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.x'
+          cache: 'pip'
+      - name: Set up compiler
+        run: sudo apt-get update && sudo apt-get install -y clang
+      # script/usi_process.py などが yaml を読む。setup-python の python には入っていない。
+      - name: Install Python packages
+        run: pip install pyyaml
+      - name: run tests
+        shell: bash
+        run: |
+          cd main/source/engine/user-engine
+          set -o pipefail
+          # CI は通常 engine（kh-usi-engine）を build しないため、engine を使うPythonテストは明示的に省く。
+          # skip した件数と理由は make test の末尾に出る。
+          export KH_ALLOW_NO_ENGINE=1
+          make test test-slow 2>&1 | tee "$RUNNER_TEMP/make-test.log"
+      - name: record test build warnings
+        shell: bash
+        run: |
+          warnings=$(grep -c 'warning:' "$RUNNER_TEMP/make-test.log" || true)
+          echo "test build warnings: ${warnings}" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "${warnings}" -eq 0

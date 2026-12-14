@@ -1,4 +1,4 @@
-﻿
+
 // Windows環境下でのプロセッサグループの割当関係
 #ifdef _WIN32
 #if _WIN32_WINNT < 0x0601
@@ -368,7 +368,7 @@ void prefetch(void* addr) {
 
 namespace {
 	// LargeMemoryを使っているかどうかがわかるように初回だけその旨を出力する。
-	bool largeMemoryAllocFirstCall = true;
+	[[maybe_unused]] bool largeMemoryAllocFirstCall = true;
 }
 
 /// std_aligned_alloc() is our wrapper for systems where the c++17 implementation

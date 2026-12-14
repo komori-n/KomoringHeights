@@ -1,4 +1,4 @@
-﻿// Constants used in NNUE evaluation function
+// Constants used in NNUE evaluation function
 // NNUE評価関数で用いる定数など
 
 #ifndef NNUE_COMMON_H_INCLUDED

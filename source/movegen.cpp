@@ -1,4 +1,4 @@
-﻿//   指し手生成ライブラリ
+//   指し手生成ライブラリ
 
 #include "types.h"
 #include "position.h"

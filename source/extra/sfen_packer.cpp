@@ -1,4 +1,4 @@
-﻿#include "../config.h"
+#include "../config.h"
 
 #if defined (USE_SFEN_PACKER)
 
@@ -342,7 +342,7 @@ struct SfenPacker
 
 // 高速化のために直接unpackする関数を追加。かなりしんどい。
 // packer::unpack()とPosition::set()とを合体させて書く。
-Tools::Result Position::set_from_packed_sfen(const PackedSfen& sfen , StateInfo * si, Thread* th, bool mirror , int gamePly_ /* = 0 */)
+Tools::Result Position::set_from_packed_sfen(const PackedSfen& sfen , StateInfo * si, Thread* th, std::atomic<uint64_t>* nodePtr, bool mirror , int gamePly_ /* = 0 */)
 {
 	SfenPacker packer;
 	auto& stream = packer.stream;
@@ -488,7 +488,8 @@ Tools::Result Position::set_from_packed_sfen(const PackedSfen& sfen , StateInfo 
 	//if (!is_ok(*this))
 	//	std::cout << "info string Illigal Position?" << endl;
 
-	thisThread = th;
+       thisThread = th;
+       nodes = nodePtr ? nodePtr : &th->nodes;
 
 	return Tools::Result::Ok();
 }

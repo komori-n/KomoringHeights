@@ -39,7 +39,10 @@ YANEURAOU_EDITION = USER_ENGINE
 # AMDのRyzen(Zen/Zen2)はZEN1/ZEN2を選択するとBMI2命令が使わずに速くなる。(10%程度高速化)
 # Ryzen Zen3シリーズはZEN3を選択。(clang/llvm 13.0.0以降、gcc 11.2以降)
 #
-# ARM系はGraviton2ならGRAVITON2、これ以外ならOTHERを指定する。
+# ARM系はGraviton2ならGRAVITON2、Apple SiliconはM1またはM2を指定する。
+# ARM64は特定のCPUに依存しないLinux等のaarch64向け汎用設定(armv8-a基準)。
+# M1はM1以降で動作する基準設定、M2はM2以降向けの最適化設定。
+# OTHERは命令セット固有の最適化を行わない汎用設定。
 # Windows x86(32bit環境)用はNO_SSEを指定する。
 #
 # AVX-512対応(サーバー向けSkylake以降)ならAVX512を指定する。
@@ -62,7 +65,10 @@ TARGET_CPU = AVX2
 #TARGET_CPU = ZEN3
 # -- ARMとか
 #TARGET_CPU = OTHER
+#TARGET_CPU = ARM64
 #TARGET_CPU = GRAVITON2
+#TARGET_CPU = M1
+#TARGET_CPU = M2
 
 
 # デバッガーを使用するか (debugger)
@@ -89,15 +95,17 @@ COMPILER = clang++
 
 # 標準的なコンパイルオプション (standard compile options)
 ifeq ($(DEBUG),OFF)
-  CPPFLAGS   = -std=c++17 -fno-exceptions -fno-rtti -Wunused-variable -Wextra -Ofast -MMD -MP -fpermissive
+  CPPFLAGS   = -std=c++17 -fno-exceptions -fno-rtti -Wunused-variable -Wextra -O3 -ffast-math -MMD -MP -fpermissive
 else
   CPPFLAGS   = -std=c++17 -fno-exceptions -Wunused-variable -Wextra -O0 -MMD -MP
 endif
 
+CPPFLAGS += -I../third-party/saturation_arithmetic
 WCPPFLAGS  =
 LDFLAGS  = $(EXTRA_LDFLAGS)
 LIBS     =
 INCLUDE  = # -I../include
+INCLUDE += -I.
 
 # makeするときにCPPFLAGSを追加で指定したいときはこれを用いる。
 EXTRA_CPPFLAGS =
@@ -151,7 +159,6 @@ ifneq (,$(findstring clang++,$(COMPILER)))
 	# static 変数を初期化したかを pthread_mutex_t でロックを取って確認し、
 	# 最初の実行なら初期化するスレッドセーフなコードを生成するためのもの。
 	# → 本当に消してしまっても大丈夫か？
-	WCPPFLAGS += -fno-threadsafe-statics
 
 else
 	ifneq (,$(findstring g++,$(COMPILER)))
@@ -170,13 +177,13 @@ TARGETDIR = .
 ifeq ($(OS),Windows_NT)
 	CPPFLAGS += $(WCPPFLAGS)
 	LDFLAGS += -static -Wl,--stack,25000000
-	TARGET = $(TARGETDIR)/KomoringHeights-by-gcc.exe
+        TARGET = $(TARGETDIR)/kh-usi-engine.exe
 else
 	CPPFLAGS += -D_LINUX
 	ifeq ($(DEBUG),OFF)
-		TARGET = $(TARGETDIR)/KomoringHeights-by-gcc
+                TARGET = $(TARGETDIR)/kh-usi-engine
 	else
-		TARGET = $(TARGETDIR)/KomoringHeights-by-gcc-debug
+                TARGET = $(TARGETDIR)/kh-usi-engine-debug
 	endif
 endif
 
@@ -190,7 +197,8 @@ endif
 # MSYS2 clang++ で -flto 指定時にリンクを行えない問題の回避
 ifneq (,$(findstring clang++,$(COMPILER)))
 	ifeq ($(OS),Windows_NT)
-		LDFLAGS += -fuse-ld=lld
+		LDFLAGS += -fuse-ld=lld -femulated-tls
+		CPPFLAGS += -femulated-tls
 	endif
 endif
 
@@ -199,7 +207,12 @@ CPPFLAGS  += -DUNICODE
 
 # stripの指示。(実行ファイルのサイズを小さく)
 ifeq ($(DEBUG),OFF)
-	LDFLAGS += -Wl,-s
+	# macOSのldでは完全strip形式の -s が廃止されているため、ローカルシンボルを削除する。
+	ifeq ($(shell uname -s),Darwin)
+		LDFLAGS += -Wl,-x
+	else
+		LDFLAGS += -Wl,-s
+	endif
 endif
 
 # mingw64では-D_WIN64,-D_WIN32は環境に応じて自動で設定されるので指定すべきではない。
@@ -441,9 +454,37 @@ ifeq ($(YANEURAOU_EDITION),YANEURAOU_MATE_ENGINE)
 endif
 
 ifeq ($(YANEURAOU_EDITION),USER_ENGINE)
-	SOURCES += \
-		engine/user-engine/komoring_heights.cpp \
-		engine/user-engine/user-search.cpp
+       SOURCES += \
+               engine/user-engine/srcs/komori/search/engine/komoring_heights.cpp \
+               engine/user-engine/srcs/komori/diagnostic/pv_build_provenance.cpp \
+               engine/user-engine/srcs/komori/search/engine/komoring_heights_fixture.cpp \
+               engine/user-engine/srcs/komori/search/core/search_core.cpp \
+               engine/user-engine/srcs/komori/search/core/search_core_diagnostics.cpp \
+               engine/user-engine/srcs/komori/search/core/search_core_interposition.cpp \
+               engine/user-engine/srcs/komori/search/core/search_core_certified_probe.cpp \
+               engine/user-engine/srcs/komori/search/core/search_core_certified_repair.cpp \
+               engine/user-engine/srcs/komori/search/core/search_core_shorten.cpp \
+               engine/user-engine/srcs/komori/search/core/search_core_resolve_mate.cpp \
+               engine/user-engine/srcs/komori/search/core/search_core_pv_witness.cpp \
+               engine/user-engine/srcs/komori/search/pv/resolve/resolve_mate_lookup.cpp \
+               engine/user-engine/srcs/komori/search/pv/resolve/resolve_mate_candidates.cpp \
+               engine/user-engine/srcs/komori/search/pv/certificate/canonical_pool.cpp \
+               engine/user-engine/srcs/komori/search/pv/certificate/completed_owner.cpp \
+               engine/user-engine/srcs/komori/search/pv/repair/certified_repair_state.cpp \
+               engine/user-engine/srcs/komori/search/pv/repair/defense_audit.cpp \
+               engine/user-engine/srcs/komori/search/pv/certificate/interposition_certificate.cpp \
+               engine/user-engine/srcs/komori/search/pv/certificate/proof_certificate_reader.cpp \
+               engine/user-engine/srcs/komori/search/pv/certificate/selection_compare.cpp \
+               engine/user-engine/srcs/komori/search/report/search_info_reporter.cpp \
+               engine/user-engine/srcs/komori/search/engine/search_coordinator.cpp \
+               engine/user-engine/srcs/komori/search/params/evaluation_parameters.cpp \
+               engine/user-engine/srcs/komori/search/params/evaluation_parameters_loader.cpp \
+               engine/user-engine/srcs/komori/search/params/search_parameter_json.cpp \
+               engine/user-engine/srcs/komori/search/params/search_settings_loader.cpp \
+               engine/user-engine/srcs/komori/ui/usi/usi_engine.cpp \
+               engine/user-engine/srcs/komori/ui/usi/usi_options.cpp \
+               engine/user-engine/srcs/komori/ui/usi/usi_serializer.cpp
+    INCLUDE += -Iengine/user-engine/srcs
 endif
 
 
@@ -532,13 +573,46 @@ else ifeq ($(TARGET_CPU),GRAVITON2)
 	# for Amazon Web Servece EC2, the Graviton2 CPU [M6g/M6gd, C6g/C6gd/C6gn, R6g/R6gd, T4g, X2gd] instances
 	# https://github.com/aws/aws-graviton-getting-started/blob/main/c-c++.md
 	CPPFLAGS += -DIS_64BIT -DUSE_NEON -march=armv8.2-a+fp16+rcpc+dotprod+crypto
+else ifeq ($(TARGET_CPU),ARM64)
+	# 汎用aarch64(Linux等)。armv8-a基準で、dotprod等のオプション拡張に依存しない。NEONはarmv8-aで必須。
+	CPPFLAGS += -DIS_64BIT -DUSE_NEON -march=armv8-a
 else ifeq ($(TARGET_CPU),M1)
-	# for Apple M1
-	CPPFLAGS += -DIS_64BIT -DUSE_NEON -target arm64-apple-macos11 -march=armv8.5-a
+	# Apple M1。最低対応macOSとCPUターゲットを明示する。
+	CPPFLAGS += -DIS_64BIT -DUSE_NEON -target arm64-apple-macos11 -mcpu=apple-m1
+else ifeq ($(TARGET_CPU),M2)
+	# Apple M2以降向け。M3以降でもこの設定を使用する。
+	CPPFLAGS += -DIS_64BIT -DUSE_NEON -target arm64-apple-macos11 -mcpu=apple-m2
 
 else ifeq ($(TARGET_CPU),OTHER)
 	CPPFLAGS += -DNO_SSE
 
+endif
+
+# PGO（profile-guided optimization）。clang系（clang++ / em++）専用。user-engine 用の独立ブロック。
+#   make normal PGO=generate OBJDIR=<dir> TARGET=<path>
+#       計測コード付きでbuildする。実行すると LLVM_PROFILE_FILE に profraw を出す。
+#   make normal PGO=use PGO_PROFILE=<file.profdata>
+#       llvm-profdata merge で作った profile を使って最適化する。
+# 通常版と成果物を分けたいときは OBJDIR と TARGET も指定する。
+# PGO を指定した build は obj/.build-success（通常版の stamp）を書かない（`normal` の DIAG_BUILD を参照）。
+PGO ?=
+ifneq ($(PGO),)
+  ifeq (,$(findstring clang,$(COMPILER))$(findstring em++,$(COMPILER)))
+    $(error PGO は clang 系専用（clang++ / em++）: COMPILER=$(COMPILER))
+  endif
+  ifeq ($(PGO),generate)
+    PGOFLAGS = -fprofile-instr-generate
+  else ifeq ($(PGO),use)
+    ifeq ($(PGO_PROFILE),)
+      $(error PGO=use には PGO_PROFILE=<file.profdata> が必要)
+    endif
+    # out-of-date（source 変更で profile が合わなくなった関数）の警告は残して、陳腐化を検出できるようにする。
+    PGOFLAGS = -fprofile-instr-use=$(abspath $(PGO_PROFILE)) -Wno-profile-instr-unprofiled
+  else
+    $(error PGO は generate か use: PGO=$(PGO))
+  endif
+  CPPFLAGS += $(PGOFLAGS)
+  LDFLAGS += $(PGOFLAGS)
 endif
 
 # YANEURAOU_EDITION , CPUターゲット名 などのシンボルをコンパイル時に定義してやる。
@@ -546,14 +620,28 @@ CPPFLAGS += -D$(YANEURAOU_EDITION) -DTARGET_CPU=\"$(TARGET_CPU)\" $(EXTRA_CPPFLA
 
 OBJECTS  = $(addprefix $(OBJDIR)/, $(SOURCES:.cpp=.o))
 DEPENDS  = $(OBJECTS:.o=.d)
+BUILD_CONFIG = $(OBJDIR)/.build-config
 
 all: normal
-.PHONY : all normal clean
+.PHONY : all normal pgo clean FORCE_BUILD_CONFIG
 
-$(TARGET): $(OBJECTS) $(LIBS)
-	$(COMPILER) -o $@ $^ $(CPPFLAGS) $(LDFLAGS)
+FORCE_BUILD_CONFIG:
 
-$(OBJDIR)/%.o: %.cpp
+$(BUILD_CONFIG): FORCE_BUILD_CONFIG
+	@mkdir -p $(dir $@)
+	@printf '%s\n' \
+		'COMPILER=$(COMPILER)' \
+		'COMPILER_VERSION=$(shell $(COMPILER) --version | head -n 1)' \
+		'CPPFLAGS=$(CPPFLAGS)' \
+		'INCLUDE=$(INCLUDE)' \
+		'LDFLAGS=$(LDFLAGS)' \
+		'LIBS=$(LIBS)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+
+$(TARGET): $(OBJECTS) $(LIBS) $(BUILD_CONFIG) Makefile
+	$(COMPILER) -o $@ $(filter-out $(BUILD_CONFIG) Makefile,$^) $(CPPFLAGS) $(LDFLAGS)
+
+$(OBJDIR)/%.o: %.cpp $(BUILD_CONFIG)
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
 	$(COMPILER) $(CPPFLAGS) $(INCLUDE) -o $@ -c $<
 
@@ -563,8 +651,40 @@ $(OBJDIR)/%.o: %.cpp
 # ビルドターゲット
 
 # 通常使用。
+# 診断ビルドは通常版の stamp（obj/.build-success）とマニフェストを書き換えない。
+# 診断ビルドの条件は、次のいずれかを満たすこと。
+#   - PGO を指定した
+#   - EXTRA_CPPFLAGS を指定した
+#   - OBJDIR か TARGET をコマンドラインで指定し、かつ OBJDIR が既定（../obj）と異なる、
+#     または TARGET を指定した
+# 診断ビルドでは stamp の削除とマニフェストの書込を行わない。引数なしの make normal は従来どおり書く。
+DIAG_BUILD =
+ifneq ($(PGO)$(strip $(EXTRA_CPPFLAGS)),)
+  DIAG_BUILD = 1
+endif
+ifeq ($(origin OBJDIR),command line)
+  ifneq ($(abspath $(OBJDIR)),$(abspath ../obj))
+    DIAG_BUILD = 1
+  endif
+endif
+ifeq ($(origin TARGET),command line)
+  DIAG_BUILD = 1
+endif
+
 normal:
+ifeq ($(DIAG_BUILD),)
+	rm -f $(OBJDIR)/.build-success
+endif
 	$(MAKE) CPPFLAGS='$(CPPFLAGS) $(LTOFLAGS)' LDFLAGS='$(LDFLAGS) $(LTOFLAGS)' $(TARGET)
+ifeq ($(DIAG_BUILD),)
+	python3 engine/user-engine/script/build_artifact_manifest.py --kind normal --write
+endif
+
+# PGO 版を source/kh-usi-engine-pgo に作る（中間物は obj/pgo/）（user-engine の `make pgo` と同じ）。user-engine 用の独立ターゲット。
+# コマンドラインの変数（TARGET_CPU=... COMPILER=...）はそのまま渡す。省略時は AVX2・clang++。
+#   make pgo TARGET_CPU=AVX2 COMPILER=clang++
+pgo:
+	python3 engine/user-engine/script/build_pgo.py $(MAKEOVERRIDES)
 
 clean:
 	rm -rf $(OBJECTS) $(DEPENDS) $(TARGET) ${OBJECTS:.o=.gcda} ${OBJDIR}

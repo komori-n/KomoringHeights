@@ -1,4 +1,4 @@
-﻿#include "../evaluate.h"
+#include "../evaluate.h"
 #include "../position.h"
 
 using namespace std;

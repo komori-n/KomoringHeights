@@ -1,4 +1,4 @@
-﻿#ifndef __NN_ONNX_RUNTIME_H_INCLUDED__
+#ifndef __NN_ONNX_RUNTIME_H_INCLUDED__
 #define __NN_ONNX_RUNTIME_H_INCLUDED__
 #include "../../config.h"
 

@@ -7,3 +7,9 @@
 [submodule "third-party/benchmark"]
 	path = third-party/benchmark
 	url = https://github.com/google/benchmark.git
+[submodule "third-party/saturation_arithmetic"]
+	path = third-party/saturation_arithmetic
+	url = https://github.com/komori-n/saturation_arithmetic.git
+[submodule "third-party/gtest-parallel"]
+	path = third-party/gtest-parallel
+	url = https://github.com/google/gtest-parallel.git

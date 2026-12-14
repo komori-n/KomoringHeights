@@ -1,4 +1,4 @@
-﻿#ifndef __MATE_MOVE_PICKER_H_INCLUDED__
+#ifndef __MATE_MOVE_PICKER_H_INCLUDED__
 #define __MATE_MOVE_PICKER_H_INCLUDED__
 
 #include "../config.h"

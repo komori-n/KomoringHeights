@@ -1,4 +1,4 @@
-﻿#ifndef _LEARN_H_
+#ifndef _LEARN_H_
 #define _LEARN_H_
 
 #include "../config.h"

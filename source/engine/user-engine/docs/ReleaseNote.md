@@ -1,21 +1,7 @@
 <!-- markdownlint-disable -->
 
-English follows Japanese.
+つよつよAIエージェント連合 (claude, gemini, codex) の手を借りて PV 探索まわりを全面的に作り直したリリース候補バージョンです。
+正式リリースではないため、若干のバグや不安定さが残っている可能性があります。
 
-## 変更点
-
-- マルチスレッド探索のサポート
-- MultiPV機能のサポート
-- シングルスレッド探索性能の改善
-- 「不詰」を-4000手詰（内部的な-∞）ではなく-9999手詰と表示するよう修正
-- 不詰のとき玉方応手を1手出力
-    - 攻方 ▲XXX が不詰のとき、玉方の最善応手のひとつ △YYY を表示する
-- コードのクリーンアップ
-
-## Changes
-
-- Add multithreading support
-- Add MultiPV feature
-- Improve single-thread performance
-- Use `mate -9999` instead of `mate -4000` for nomate position
-- Clean up code
+This is a release candidate in which the PV search has been rebuilt from the ground up with the help of a powerful alliance of AI agents (Claude, Gemini and Codex).
+As this is not a final release, some bugs or instability may remain.

@@ -1,4 +1,4 @@
-﻿#include "mate.h"
+#include "mate.h"
 
 // 超高速1手詰め判定ライブラリ
 // 利きを用いる場合の実装

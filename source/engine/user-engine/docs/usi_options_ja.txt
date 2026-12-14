@@ -1,0 +1,23 @@
+# KomoringHeights USI option names for Shogidokoro (<exe name>_ja.txt). UTF-8 without BOM, LF.
+# Format: "<option name or combo var>" and "<Japanese>" separated by spaces. No spaces inside the Japanese part.
+# Keys must match the output of the usi command. script/check_usi_options_ja_test.py checks this.
+Threads                 探索スレッド数
+MultiPV                 候補手数
+USI_Hash                置換表サイズ(MB)
+WriteDebugLog           デバッグログの出力先
+NodesLimit              探索局面数制限(0で無制限)
+PvInterval              探索情報の表示間隔(ミリ秒)
+PvMode                  最終手順構築のモード
+PvConstructionIteration 手順構築の追加反復回数
+PvRedundantInterposition 無駄合候補の除外
+SearchParameterFile     探索パラメータファイル
+ScoreCalculation        評価値の計算方法
+RootIsAndNodeIfChecked  王手中は手番側を玉方にする
+# combo values
+Off                     オフ
+Fast                    高速
+Quality                 品質優先
+None                    なし
+Dn                      dn値
+MinusPn                 -pn値
+Ponanza                 ポナンザ式

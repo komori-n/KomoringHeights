@@ -1,38 +1,147 @@
 # See https://pre-commit.com for more information
 # See https://pre-commit.com/hooks.html for more hooks
-files: '^source/engine/user-engine/.*$'
+default_stages: [pre-commit]
 fail_fast: true
 repos:
+- repo: https://github.com/compilerla/conventional-pre-commit
+  rev: 5f496519e98822d09ebb82ddf1ae12fad38ff6c5  # frozen: v2.1.1
+  hooks:
+  - id: conventional-pre-commit
+    stages: [commit-msg]
 - repo: https://github.com/pre-commit/pre-commit-hooks
-  rev: v4.3.0
+  rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
   hooks:
   - id: check-case-conflict
+    files: '^(source/engine/user-engine/|script/check_|[^/]*\.md$|[^/]*\.json$|\.github/)'
   - id: check-merge-conflict
+    files: '^(source/engine/user-engine/|script/check_|[^/]*\.md$|[^/]*\.json$|\.github/)'
   - id: check-yaml
+    files: '^(source/engine/user-engine/|script/check_|[^/]*\.md$|[^/]*\.json$|\.github/)'
+  - id: check-json
+    files: '^(source/engine/user-engine/|script/check_|[^/]*\.md$|[^/]*\.json$|\.github/)'
   - id: check-added-large-files
+    files: '^(source/engine/user-engine/|script/check_|[^/]*\.md$|[^/]*\.json$|\.github/)'
   - id: detect-private-key
+    files: '^(source/engine/user-engine/|script/check_|[^/]*\.md$|[^/]*\.json$|\.github/)'
   - id: end-of-file-fixer
+    files: '^(source/engine/user-engine/|script/check_|[^/]*\.md$|[^/]*\.json$|\.github/)'
+  # 文字コードと改行の検査は、由来を問わず追跡する全テキストファイルにかける。
+  - id: fix-byte-order-marker
   - id: mixed-line-ending
     args: [--fix=lf]
   - id: trailing-whitespace
+    files: '^(source/engine/user-engine/|script/check_|[^/]*\.md$|[^/]*\.json$|\.github/)'
 - repo: https://github.com/pre-commit/mirrors-clang-format
-  rev: v17.0.4
+  rev: 75ca4ad908dc4a99f57921f29b7e6c1521e10b26  # frozen: v21.1.8
   hooks:
   - id: clang-format
-- repo: https://github.com/pocc/pre-commit-hooks
-  rev: v1.3.5
+    files: '^(source/engine/user-engine/|script/check_)'
+    types_or: [c, c++]
+- repo: https://github.com/shellcheck-py/shellcheck-py
+  rev: 745eface02aef23e168a8afb6b5737818efbea95  # frozen: v0.11.0.1
   hooks:
-  - id: cpplint
-    exclude: '^source/engine/user-engine/benchmark/.*$'
+  - id: shellcheck
+    files: '^(source/engine/user-engine/|script/check_).*\.sh$'
+- repo: https://github.com/astral-sh/ruff-pre-commit
+  rev: 45ef068da5f21267bb2a7ec4a623092959f09ce5  # frozen: v0.14.14
+  hooks:
+  - id: ruff-check
+    files: '^(source/engine/user-engine/|script/check_).*\.py$'
+    # 自動修正は import の並べ替えだけにする。
+    args: [--config, source/engine/user-engine/pyproject.toml, --fix, --fixable, I]
+  - id: ruff-format
+    files: '^(source/engine/user-engine/|script/check_).*\.py$'
+    args: [--config, source/engine/user-engine/pyproject.toml]
+- repo: https://github.com/rhysd/actionlint
+  rev: 914e7df21a07ef503a81201c76d2b11c789d3fca  # frozen: v1.7.12
+  hooks:
+  - id: actionlint
+    files: '^\.github/workflows/'
+    # v1.7.12 は ubuntu-26.04 の GA より前の版で、このラベルを知らない。
+    args: [-ignore, 'label "ubuntu-26\.04" is unknown']
+- repo: https://github.com/igorshubovych/markdownlint-cli
+  rev: 76b3d32d3f4b965e1d6425253c59407420ae2c43  # frozen: v0.47.0
+  hooks:
+  - id: markdownlint
+    files: '^(source/engine/user-engine/|script/check_|[^/]*\.md$|[^/]*\.json$|\.github/)'
+    types: [markdown]
 - repo: local
   hooks:
-  - id: gen-docs
-    name: gen-docs
-    entry: source/engine/user-engine/tests/generate-docs
-    language: script
+  - id: check-utf-8
+    name: check text files are UTF-8
+    entry: >-
+      python3 -c 'import sys;
+      bad = [p for p in sys.argv[1:] if b"\0" in (d := open(p, "rb").read()) or d.decode("utf-8", "ignore").encode() != d];
+      sys.exit("\n".join(p + ": not UTF-8 text" for p in bad) if bad else 0)'
+    language: system
+    types: [text]
+  - id: forbid-local-dir
+    name: forbid committing files under local/
+    entry: "local/ is git-ignored; do not commit files under it"
+    language: fail
+    files: ^local/
+  - id: check-commit-subject-ascii
+    name: check commit subject is ASCII
+    entry: python3 source/engine/user-engine/script/check_commit_msg.py subject-ascii
+    language: system
+    stages: [commit-msg]
+    always_run: true
+  - id: check-pre-commit-revs
+    name: check pre-commit revs
+    entry: python3 script/check_pre_commit_revs.py
+    language: system
     pass_filenames: false
-  - id: run-test
-    name: run-test
-    entry: source/engine/user-engine/tests/run-test
-    language: script
+    always_run: true
+  - id: check-workflow-pins
+    name: check workflow action and image pins
+    entry: python3 script/check_workflow_pins.py
+    language: system
+    files: '^(\.github/workflows/|script/check_workflow_pins)'
     pass_filenames: false
+  - id: check-include-layers
+    name: check komori include layers
+    entry: python3 source/engine/user-engine/script/check_include_layers.py
+    language: system
+    files: '^source/engine/user-engine/(srcs/komori/|script/check_include_layers)'
+    pass_filenames: false
+  - id: check-pv-duplication
+    name: check pv duplication counts
+    entry: python3 source/engine/user-engine/script/check_pv_duplication.py --warn-only
+    verbose: true
+    language: system
+    files: '^source/engine/user-engine/(srcs/komori/|script/check_pv_duplication)'
+    pass_filenames: false
+  - id: clangd-tidy
+    name: clangd-tidy
+    files: '^(source/engine/user-engine/|script/check_)'
+    entry: python3 script/check_clang_tidy.py
+    language: system
+    types_or: [c, c++]
+    require_serial: true
+  - id: check-file-lines
+    name: check file lines
+    files: '^(source/engine/user-engine/|script/check_)'
+    entry: python3 source/engine/user-engine/script/check_file_lines.py --warn-only
+    verbose: true
+    language: system
+    types_or: [c, c++]
+  - id: check-lint-baseline
+    name: check lint baseline
+    entry: python3 source/engine/user-engine/script/check_lint_baseline.py --warn-only
+    verbose: true
+    language: system
+    pass_filenames: false
+    always_run: true
+  - id: check-search-metrics-baseline
+    name: check search metrics baseline
+    entry: python3 source/engine/user-engine/script/measure_search_metrics.py --check-baseline fast --warn-only
+    verbose: true
+    language: system
+    files: '^source/engine/user-engine/(srcs/.*\.(cpp|hpp|h)|script/measure_search_metrics\.py)$'
+    pass_filenames: false
+  - id: check-glossary
+    name: check glossary banned terms in added lines
+    entry: python3 source/engine/user-engine/script/check_glossary.py
+    language: system
+    files: '\.(md|cpp|hpp|h)$'
+    exclude: '^(source/engine/user-engine/docs/dev/glossary\.md|third-party/|source/(?!engine/user-engine/))'

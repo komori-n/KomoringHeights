@@ -1,4 +1,4 @@
-﻿#ifndef __PRINT_INFO_H_INCLUDED__
+#ifndef __PRINT_INFO_H_INCLUDED__
 #define __PRINT_INFO_H_INCLUDED__
 
 #include "../../config.h"

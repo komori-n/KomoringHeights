@@ -1,4 +1,4 @@
-﻿//Common header of input features of NNUE evaluation function
+//Common header of input features of NNUE evaluation function
 // NNUE評価関数の入力特徴量の共通ヘッダ
 
 #ifndef NNUE_FEATURES_COMMON_H_INCLUDED
