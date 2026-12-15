@@ -59,6 +59,18 @@ TEST(PeriodicAlarm, StopAndRestart) {
   EXPECT_TRUE(PollUntilNotify(alarm));
 }
 
+TEST(PeriodicAlarm, PollChecksClockOnEveryCall) {
+  std::uint64_t now = 0;
+  PeriodicAlarm alarm{[&now] { return now; }};
+
+  alarm.Start(100);
+  now = 99;
+  EXPECT_FALSE(alarm.Poll());
+  now = 100;
+  EXPECT_TRUE(alarm.Poll());
+  EXPECT_FALSE(alarm.Poll());
+}
+
 #ifndef NDEBUG
 TEST(PeriodicAlarm, TickBeforeStartDies) {
   PeriodicAlarm alarm{[] { return std::uint64_t{0}; }};

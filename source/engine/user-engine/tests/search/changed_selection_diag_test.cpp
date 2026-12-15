@@ -3,7 +3,7 @@
 
 #include <gtest/gtest.h>
 
-#include "komori/search/core/search_core_diagnostics.hpp"
+#include "komori/search/construct/port/pv_diagnostics.hpp"
 
 namespace komori::search {
 namespace {

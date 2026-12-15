@@ -306,7 +306,7 @@ TEST_F(PvInterpositionCertificateTest, FiniteVirtualWithReporterCannotEnterOuter
   const auto restore_reporter = Defer([&] { core_.SetReporter(nullptr); });
   const auto before = n_.Pos().sfen();
   CertifiedRepairProbe status;
-  const auto proof = core_.ReadFinitePvVirtualProof(*n_, MateLen{3}, kAlwaysTrue, 250, 50000, 128, status);
+  const auto proof = core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen{3}, kAlwaysTrue, 250, 50000, 128, status);
   ASSERT_TRUE(proof) << status.search_reason << "/" << status.certificate_reason;
   EXPECT_TRUE(status.context_restored);
   EXPECT_FALSE(status.table);
@@ -320,13 +320,13 @@ TEST_F(PvInterpositionCertificateTest, FiniteVirtualStopAndReadCapRestoreRealHis
   const auto before = n_.Pos().sfen();
   const auto path = n_->GetPathKey();
   CertifiedRepairProbe status;
-  EXPECT_FALSE(core_.ReadFinitePvVirtualProof(*n_, MateLen{3}, kAlwaysFalse, 250, 50000, 128, status));
+  EXPECT_FALSE(core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen{3}, kAlwaysFalse, 250, 50000, 128, status));
   EXPECT_TRUE(status.context_restored);
   EXPECT_STREQ(status.search_reason, "stage_budget");
-  EXPECT_FALSE(core_.ReadFinitePvVirtualProof(*n_, MateLen{3}, kAlwaysTrue, 250, 1, 128, status));
+  EXPECT_FALSE(core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen{3}, kAlwaysTrue, 250, 1, 128, status));
   EXPECT_TRUE(status.context_restored);
   EXPECT_STREQ(status.search_reason, "node_limit");
-  EXPECT_FALSE(core_.ReadFinitePvVirtualProof(*n_, MateLen{3}, kAlwaysTrue, 250, 50000, 0, status));
+  EXPECT_FALSE(core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen{3}, kAlwaysTrue, 250, 50000, 0, status));
   EXPECT_EQ(status.certificate_reads, 0U);
   EXPECT_STREQ(status.certificate_reason, "node_cap");
   EXPECT_TRUE(status.context_restored);
@@ -1273,7 +1273,8 @@ TEST_F(PvInterpositionCertificateTest, StrictDisplayPortfolioKeepsLongerComplete
   nodes_ = 0;
   n.Pos().set_nodes(&nodes_);
   CertifiedRepairProbe probe;
-  const auto original = core_.ReadFinitePvVirtualProof(*n, MateLen{5}, kAlwaysTrue, 250, 100000, 50000, probe);
+  const auto original =
+      core_.Certified().ReadFinitePvVirtualProof(*n, MateLen{5}, kAlwaysTrue, 250, 100000, 50000, probe);
   ASSERT_TRUE(original) << probe.certificate_reason;
   ASSERT_EQ(original->resolution.update.len, MateLen{5});
   ASSERT_GT(original->resolution.update.effective_unused, 0U);

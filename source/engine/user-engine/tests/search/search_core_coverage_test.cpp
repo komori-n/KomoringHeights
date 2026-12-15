@@ -11,8 +11,8 @@
 
 #include <gtest/gtest.h>
 
+#include "komori/search/construct/port/pv_construction_session.hpp"
 #include "komori/search/core/search_core.hpp"
-#include "komori/search/core/search_core_internal.hpp"
 #include "komori/search/pv/resolve/resolve_mate_candidates.hpp"
 #include "test_lib.hpp"
 
@@ -56,6 +56,9 @@ class SearchCoreCoverageTest : public testing::Test {
         core_{monitor_, tt_, root_moves_, 0, false, false, 1, false} {
     tt_.Resize(16);
   }
+
+  InterpositionStage& Interposition() { return core_.interposition_; }
+  ShortenStage& Shorten() { return core_.shorten_; }
 
   /// 根を解いて詰みの初手を返し、TTは空に戻す。
   Move SolveMateMove(RootNode& n) {
@@ -104,18 +107,18 @@ class SearchCoreCoverageTest : public testing::Test {
                   PvConstructionSession& session,
                   std::uint32_t node_max_len,
                   std::uint32_t child_max_len) {
-    SearchCore::ShortenOrLoop loop{*n,
-                                   session,
-                                   candidates,
-                                   nullptr,
-                                   session.probe_thpn_max,
-                                   MateLen{static_cast<std::uint16_t>(node_max_len)},
-                                   false,
-                                   MateLen{static_cast<std::uint16_t>(child_max_len)},
-                                   false,
-                                   std::nullopt,
-                                   0};
-    core_.ExtendRootUnknownProbes(loop);
+    ShortenStage::ShortenOrLoop loop{*n,
+                                     session,
+                                     candidates,
+                                     nullptr,
+                                     session.probe_thpn_max,
+                                     MateLen{static_cast<std::uint16_t>(node_max_len)},
+                                     false,
+                                     MateLen{static_cast<std::uint16_t>(child_max_len)},
+                                     false,
+                                     std::nullopt,
+                                     0};
+    core_.shorten_.ExtendRootUnknownProbes(loop);
   }
 
   std::uint64_t NodeCount() const { return monitor_.NodeCount(); }
@@ -124,10 +127,10 @@ class SearchCoreCoverageTest : public testing::Test {
                            PvConstructionSession& session,
                            std::vector<ResolveCandidate>& candidates,
                            ResolveCandidate& candidate) {
-    SearchCore::ShortenOrLoop loop{
+    ShortenStage::ShortenOrLoop loop{
         *n,          session, candidates,   nullptr, session.probe_thpn_max, MateLen{11}, false,
         MateLen{10}, false,   std::nullopt, 0};
-    core_.ShortenOrUnknownChild(loop, candidate);
+    core_.shorten_.ShortenOrUnknownChild(loop, candidate);
   }
 
   LookupEntry ProbeAndWithLimit(RootNode& n, MateLen len, PvConstructionSession& session, std::uint64_t node_limit) {
@@ -209,8 +212,9 @@ class SearchCoreCoverageTest : public testing::Test {
   }
 
   std::optional<MateShortening> ShortenOr(RootNode& n, std::uint32_t previous_len, PvConstructionSession& session) {
-    return core_.ShortenMateOr(*n, MateLen{static_cast<std::uint16_t>(previous_len)},
-                               MateLen{static_cast<std::uint16_t>(previous_len)}, session.probe_thpn_max, session);
+    return core_.shorten_.ShortenMateOr(*n, MateLen{static_cast<std::uint16_t>(previous_len)},
+                                        MateLen{static_cast<std::uint16_t>(previous_len)}, session.probe_thpn_max,
+                                        session);
   }
   bool WriteUndoActive() const { return core_.tt_.WriteUndoActive(); }
 
@@ -382,7 +386,7 @@ TEST_F(SearchCoreAndDefenseTest, VerifyNarrowLongestDefenseReplacesLongestWhenSh
   auto candidates = FakeAndCandidates(session, 33, 31);
   const std::uint64_t before = NodeCount();
 
-  EXPECT_TRUE(core_.VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
+  EXPECT_TRUE(Shorten().VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
 
   EXPECT_GT(NodeCount(), before);
   EXPECT_FALSE(WriteUndoActive());
@@ -403,7 +407,7 @@ TEST_F(SearchCoreAndDefenseTest, VerifyNarrowLongestDefenseRollsBackAndRecordsFa
   const Key board_key = n_->BoardKeyAfter(candidates.front().move);
   const Key path_key = n_->PathKeyAfter(candidates.front().move);
 
-  EXPECT_FALSE(core_.VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
+  EXPECT_FALSE(Shorten().VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
 
   EXPECT_FALSE(WriteUndoActive());
   EXPECT_EQ(TakeSnapshot(n_, candidates), snapshot);
@@ -412,7 +416,7 @@ TEST_F(SearchCoreAndDefenseTest, VerifyNarrowLongestDefenseRollsBackAndRecordsFa
   EXPECT_FALSE(session.shorten.narrow_defense_failures.Covers(board_key, path_key, 27, 2));
 
   const std::uint64_t spent = session.shorten.spent_narrow_defense_nodes;
-  EXPECT_FALSE(core_.VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
+  EXPECT_FALSE(Shorten().VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
   EXPECT_EQ(session.shorten.spent_narrow_defense_nodes, spent);
 }
 
@@ -452,7 +456,7 @@ TEST_F(SearchCoreAndDefenseTest, VerifyNarrowLongestDefenseSkipsWhenAnyCondition
     }
     const std::uint64_t before = NodeCount();
     const std::uint64_t spent = session.shorten.spent_narrow_defense_nodes;
-    EXPECT_FALSE(core_.VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
+    EXPECT_FALSE(Shorten().VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
     EXPECT_EQ(NodeCount(), before);
     EXPECT_EQ(session.shorten.spent_narrow_defense_nodes, spent);
     EXPECT_EQ(session.shorten.narrow_defense_failures.Size(), 0U);
@@ -463,7 +467,7 @@ TEST_F(SearchCoreAndDefenseTest, VerifyNarrowLongestDefenseSkipsWhenAnyCondition
     auto session = MakeSession(/*root_work_owner=*/false);
     auto candidates = FakeAndCandidates(session, 33, 31);
     const std::uint64_t before = NodeCount();
-    EXPECT_FALSE(core_.VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
+    EXPECT_FALSE(Shorten().VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
     EXPECT_EQ(NodeCount(), before);
   }
   {
@@ -472,7 +476,7 @@ TEST_F(SearchCoreAndDefenseTest, VerifyNarrowLongestDefenseSkipsWhenAnyCondition
     auto candidates = FakeAndCandidates(session, 33, 31);
     core_.BeginTtWriteUndo();
     const std::uint64_t before = NodeCount();
-    EXPECT_FALSE(core_.VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
+    EXPECT_FALSE(Shorten().VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
     EXPECT_EQ(NodeCount(), before);
     core_.RollbackTtWriteUndo();
   }
@@ -484,7 +488,7 @@ TEST_F(SearchCoreAndDefenseTest, VerifyNarrowLongestDefenseSkipsWhenAnyCondition
                                                    n_->PathKeyAfter(candidates.front().move), 27,
                                                    NarrowDefenseFailureLog::kExhaustive);
     const std::uint64_t before = NodeCount();
-    EXPECT_FALSE(core_.VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
+    EXPECT_FALSE(Shorten().VerifyNarrowLongestDefense(*n_, candidates, session.probe_thpn_max, session));
     EXPECT_EQ(NodeCount(), before);
   }
 }
@@ -498,7 +502,7 @@ TEST_F(SearchCoreAndDefenseTest, ProbeWideLongestDefenseRefreshesAllCandidatesWh
   auto all_candidates = candidates;
   const std::uint64_t before = NodeCount();
 
-  EXPECT_TRUE(core_.ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
+  EXPECT_TRUE(Shorten().ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
 
   EXPECT_GT(NodeCount(), before);
   EXPECT_GT(session.shorten.spent_wide_defense_nodes, 0U);
@@ -520,7 +524,7 @@ TEST_F(SearchCoreAndDefenseTest, ProbeWideLongestDefenseRecordsFailureWhenMateIs
   const Key board_key = n_->BoardKey();
   const Key path_key = n_->GetPathKey();
 
-  EXPECT_FALSE(core_.ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
+  EXPECT_FALSE(Shorten().ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
 
   EXPECT_GT(session.shorten.spent_wide_defense_nodes, 0U);
   EXPECT_EQ(session.shorten.wide_defense_failures.Size(), 1U);
@@ -532,7 +536,7 @@ TEST_F(SearchCoreAndDefenseTest, ProbeWideLongestDefenseRecordsFailureWhenMateIs
   EXPECT_EQ(TakeSnapshot(n_, all_candidates).candidates, snapshot.candidates);
 
   const std::uint64_t spent = session.shorten.spent_wide_defense_nodes;
-  EXPECT_FALSE(core_.ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
+  EXPECT_FALSE(Shorten().ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
   EXPECT_EQ(session.shorten.spent_wide_defense_nodes, spent);
 }
 
@@ -569,7 +573,7 @@ TEST_F(SearchCoreAndDefenseTest, ProbeWideLongestDefenseSkipsWhenAnyConditionFai
     auto all_candidates = candidates;
     const std::uint64_t before = NodeCount();
     const std::uint64_t spent = session.shorten.spent_wide_defense_nodes;
-    EXPECT_FALSE(core_.ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
+    EXPECT_FALSE(Shorten().ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
     EXPECT_EQ(NodeCount(), before);
     EXPECT_EQ(session.shorten.spent_wide_defense_nodes, spent);
     EXPECT_EQ(session.shorten.wide_defense_failures.Size(), 0U);
@@ -583,7 +587,7 @@ TEST_F(SearchCoreAndDefenseTest, ProbeWideLongestDefenseSkipsWhenAnyConditionFai
   session.shorten.wide_defense_failures.Record(n_->BoardKey(), n_->GetPathKey(), 4,
                                                NarrowDefenseFailureLog::kExhaustive);
   const std::uint64_t before = NodeCount();
-  EXPECT_FALSE(core_.ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
+  EXPECT_FALSE(Shorten().ProbeWideLongestDefense(*n_, candidates, all_candidates, session));
   EXPECT_EQ(NodeCount(), before);
 }
 
@@ -775,7 +779,7 @@ TEST_F(SearchCoreCoverageTest, DetourResolveExportsOnlyWhenSolvedWithinLimit) {
 
   auto tight = PvWorkBudget::Share::PerRun(1, 1);
   DetourResolveStats tight_stats;
-  core_.ResolveDetourAfterInterposition(*n, tight, tight_stats);
+  Interposition().ResolveDetourAfterInterposition(*n, tight, tight_stats);
   EXPECT_EQ(tight_stats.targets, 1U);
   EXPECT_EQ(tight_stats.proven, 0U);
   EXPECT_EQ(tight_stats.exported, 0U);
@@ -785,7 +789,7 @@ TEST_F(SearchCoreCoverageTest, DetourResolveExportsOnlyWhenSolvedWithinLimit) {
 
   auto wide = PvWorkBudget::Share::PerRun(1000000, 1000000);
   DetourResolveStats wide_stats;
-  core_.ResolveDetourAfterInterposition(*n, wide, wide_stats);
+  Interposition().ResolveDetourAfterInterposition(*n, wide, wide_stats);
   EXPECT_EQ(wide_stats.proven, 1U);
   EXPECT_EQ(wide_stats.exported, 1U);
   EXPECT_GT(wide_stats.stored, 0U);

@@ -68,8 +68,7 @@ struct PvConstructionOutputs {
   bool* fallback_pv_seeded{nullptr};
   /// `PvConstructionRequest::repair_walk_pv` を初期の完成 PV として使ったら true、使わなければ false を書く。
   bool* repair_walk_pv_seeded{nullptr};
-  /// 根の手順を airsqv に合わせて置き換えた表示(最短手数まで延ばす、無駄合を含む手順を同じ手数で作り直す)を
-  /// 返したら true を書く。
+  /// 根の手順の無駄合を airsqv に合わせて同じ手数で作り直した表示を返したら true を書く。
   bool* memo_rewritten{nullptr};
 };
 

@@ -8,8 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include "komori/search/construct/port/pv_construction_session.hpp"
 #include "komori/search/core/search_core.hpp"
-#include "komori/search/core/search_core_internal.hpp"
 #include "komori/search/pv/resolve/resolve_mate_candidates.hpp"
 #include "test_lib.hpp"
 
@@ -76,7 +76,7 @@ class SearchCoreInvalidInterpositionTest : public testing::Test {
   }
 
   void Mark(TestNode& n, std::vector<ResolveCandidate>& candidates, PvConstructionSession& session) {
-    core_.MarkInvalidInterpositions(*n, candidates, session);
+    core_.interposition_.MarkInvalidInterpositions(*n, candidates, session);
   }
 
   PvConstructionSession MakeSession() { return PvConstructionSession{core_, PvWorkBudget::SessionSettings(), true}; }

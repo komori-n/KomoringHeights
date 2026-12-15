@@ -104,12 +104,44 @@ class SearchMonitor {
     SetReplayWorkOnly(true);
   }
 
+  /// 証明の修復や根の手の比較は `ConstructPv` の予算 scope の外で長く読むので、表示する区間を scope とは別に持つ。
+  /// 主スレッドだけが作る。
+  class PvPhaseScope {
+   public:
+    explicit PvPhaseScope(SearchMonitor& monitor) : monitor_{monitor}, previous_{monitor.pv_phase_} {
+      monitor_.pv_phase_ = true;
+    }
+    PvPhaseScope(const PvPhaseScope&) = delete;
+    PvPhaseScope& operator=(const PvPhaseScope&) = delete;
+    ~PvPhaseScope() { monitor_.pv_phase_ = previous_; }
+
+   private:
+    SearchMonitor& monitor_;
+    const bool previous_;
+  };
+
+  bool InPvPhase() const { return pv_phase_ || PvWorkBudget::Active(); }
+
   /// PV 中の主スレッドだけが、`PvInterval` ごとに通常の探索情報を表示する。
   void TickPvProgress(std::uint32_t thread_id) {
-    if (PvWorkBudget::Active() && thread_id == 0 && pv_progress_ && ShouldPrint()) {
+    if (thread_id == 0 && InPvPhase() && pv_progress_ && ShouldPrint()) {
       pv_progress_();
     }
   }
+
+  /// GC 中と sub thread の合流待ちの表示。GC は entry を lock して詰め直すので、表示側は TT を辿ってはならない
+  /// （`CanWalkTt()`）。呼び出しがまばらでも遅れないように、毎回時計を確認する。
+  void TickBlockingProgress(std::uint32_t thread_id) {
+    if (thread_id == 0 && pv_progress_ && printer_.ShouldPrintNow()) {
+      counter_.RecordSnapshot();
+      in_blocking_section_ = true;
+      pv_progress_();
+      in_blocking_section_ = false;
+    }
+  }
+
+  /// 表示用の手順を TT から辿ってよいか。
+  bool CanWalkTt() const { return !in_blocking_section_ && !InPvPhase(); }
 
   /// `force_check` は PV 候補の確定境界で使い、外部 stop と時計の間引きを待たない。
   bool ShouldStop(std::uint32_t thread_id, bool force_check = false) {
@@ -159,6 +191,8 @@ class SearchMonitor {
   HashfullChecker hashfull_;
   PrintScheduler printer_;
   std::function<void()> pv_progress_;
+  bool pv_phase_{false};
+  bool in_blocking_section_{false};
   std::atomic_uint64_t rolled_back_{0};
 };
 

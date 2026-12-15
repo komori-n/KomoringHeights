@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <numeric>
@@ -275,14 +276,18 @@ class RegularTable {
 
   /// 使用中 TTエントリが 1 個以上ある状態で、低優先度の TTエントリを間引き空きを詰める。
   /// `keep_proven` が true なら `kGcKeepProvenKindWeights` を使い、手順構築中の proven final をできるだけ残す。
-  GarbageCollectStats CollectGarbage(double gc_removal_ratio, Color or_color, bool keep_proven = false) {
+  /// `progress` は全 slot を走査する間に繰り返し呼ぶ。呼ぶ時点で保持する entry の lock は圧縮の起点だけである。
+  GarbageCollectStats CollectGarbage(double gc_removal_ratio,
+                                     Color or_color,
+                                     bool keep_proven = false,
+                                     const std::function<void()>& progress = {}) {
     assert(0.0 < gc_removal_ratio && gc_removal_ratio < 1.0);
     GarbageCollectStats stats;
     const ProtectionGeneration protection_generation = CurrentProtectionGeneration();
 
     std::array<std::vector<GcPriority>, 3> samples;
     std::array<std::size_t, 3> deletable_counts{};
-    CollectGcSamples(or_color, protection_generation, stats, samples, deletable_counts);
+    CollectGcSamples(or_color, protection_generation, stats, samples, deletable_counts, progress);
 
     // TT の最大要素数は double で整数を正確に表現できる範囲内である。
     stats.target_removed_entries =
@@ -327,10 +332,10 @@ class RegularTable {
 
     auto compaction_anchor = LockEmptyEntry();
     RemoveEntries(or_color, protection_generation, has_threshold, delete_all, thresholds, compaction_anchor.entry,
-                  stats);
+                  stats, progress);
 
     stats.removed_none = stats.removed_entries == 0;
-    CompactEntries(compaction_anchor.entry, stats);
+    CompactEntries(compaction_anchor.entry, stats, progress);
     return stats;
   }
 
@@ -350,6 +355,14 @@ class RegularTable {
     Entry* entry{};
     std::unique_lock<Entry> lock{};
   };
+
+  static constexpr std::size_t kGcProgressInterval = 1 << 16;
+
+  static void ReportGcProgress(const std::function<void()>& progress, std::size_t index) {
+    if (index % kGcProgressInterval == 0 && progress) {
+      progress();
+    }
+  }
 
   enum class GcEntryKind : std::uint8_t { kNonFinal, kDisprovenFinal, kProvenFinal };
 
@@ -371,13 +384,15 @@ class RegularTable {
                         ProtectionGeneration protection_generation,
                         GarbageCollectStats& stats,
                         std::array<std::vector<GcPriority>, 3>& samples,
-                        std::array<std::size_t, 3>& deletable_counts) const {
+                        std::array<std::size_t, 3>& deletable_counts,
+                        const std::function<void()>& progress) const {
     for (auto& kind_samples : samples) {
       kind_samples.reserve(std::min(detail::kGcSamplingEntries, entries_.size()));
     }
     const std::size_t sampling_stride = detail::SamplingStride(entries_.size());
     std::size_t idx = 0;
     while (stats.scanned_entries < entries_.size()) {
+      ReportGcProgress(progress, stats.scanned_entries);
       auto& entry = entries_[idx];
       const auto snapshot = entry.LoadSnapshot();
       if (!snapshot.IsNull()) {
@@ -526,8 +541,11 @@ class RegularTable {
                      const std::array<bool, 3>& delete_all,
                      const std::array<GcPriority, 3>& thresholds,
                      const Entry* compaction_anchor,
-                     GarbageCollectStats& stats) {
+                     GarbageCollectStats& stats,
+                     const std::function<void()>& progress) {
+    std::size_t index = 0;
     for (auto&& entry : entries_) {
+      ReportGcProgress(progress, index++);
       if (&entry == compaction_anchor) {
         continue;
       }
@@ -564,7 +582,7 @@ class RegularTable {
   }
 
   /// `anchor` が nullptr でなければ、GC 前から Null だった位置として排他 lock 中に 1 周で詰める。
-  void CompactEntries(Entry* anchor, GarbageCollectStats& stats) {
+  void CompactEntries(Entry* anchor, GarbageCollectStats& stats, const std::function<void()>& progress) {
     auto* const begin = entries_.data();
     auto* const end = begin + entries_.size();
     if (anchor != nullptr) {
@@ -574,23 +592,25 @@ class RegularTable {
       if (first == end) {
         first = begin;
       }
-      CompactEntriesOnePass(CircularEntryPointer{first, begin, end}, entries_.size() - 1, anchor, stats);
+      CompactEntriesOnePass(CircularEntryPointer{first, begin, end}, entries_.size() - 1, anchor, stats, progress);
       return;
     }
 
     // GC 前に満杯だった場合は循環配列の切れ目がない。移動のたびに本来位置からの距離は必ず短くなるので、
     // 移動がなくなるまで反復すると最終的にすべての歯抜けが解消する。
     const CircularEntryPointer first{begin, begin, end};
-    while (CompactEntriesOnePass(first, entries_.size(), nullptr, stats)) {
+    while (CompactEntriesOnePass(first, entries_.size(), nullptr, stats, progress)) {
     }
   }
 
   bool CompactEntriesOnePass(CircularEntryPointer entry_ptr,
                              std::size_t count,
                              const Entry* locked_anchor,
-                             GarbageCollectStats& stats) {
+                             GarbageCollectStats& stats,
+                             const std::function<void()>& progress) {
     bool moved = false;
     for (std::size_t i = 0; i < count; ++i, ++entry_ptr) {
+      ReportGcProgress(progress, i);
       auto& entry = *entry_ptr;
       const std::lock_guard lock{entry};
       if (entry.IsNull()) {

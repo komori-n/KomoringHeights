@@ -248,12 +248,12 @@ LOCAL_SRC_FILES += \
                 ../source/engine/user-engine/srcs/komori/search/engine/komoring_heights_fixture.cpp \
                 ../source/engine/user-engine/srcs/komori/search/core/search_core.cpp \
                 ../source/engine/user-engine/srcs/komori/search/core/search_core_diagnostics.cpp \
-                ../source/engine/user-engine/srcs/komori/search/core/search_core_interposition.cpp \
-                ../source/engine/user-engine/srcs/komori/search/core/search_core_certified_probe.cpp \
-                ../source/engine/user-engine/srcs/komori/search/core/search_core_certified_repair.cpp \
-                ../source/engine/user-engine/srcs/komori/search/core/search_core_shorten.cpp \
-                ../source/engine/user-engine/srcs/komori/search/core/search_core_resolve_mate.cpp \
-                ../source/engine/user-engine/srcs/komori/search/core/search_core_pv_witness.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/interposition/interposition_stage.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/certified/certified_probe.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/certified/certified_repair.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/shorten/shorten_stage.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/resolve/resolve_mate.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/resolve/pv_witness.cpp \
                 ../source/engine/user-engine/srcs/komori/search/pv/resolve/resolve_mate_lookup.cpp \
                 ../source/engine/user-engine/srcs/komori/search/pv/resolve/resolve_mate_candidates.cpp \
                 ../source/engine/user-engine/srcs/komori/search/pv/certificate/canonical_pool.cpp \

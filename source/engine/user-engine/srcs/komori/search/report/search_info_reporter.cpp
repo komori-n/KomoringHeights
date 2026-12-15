@@ -199,7 +199,7 @@ MultiPVInfo SearchInfoReporter::BuildMultiPVInfo(NodeType root_node_type) const 
       pv.pv.assign(root_pv.begin(), root_pv.end());
       // 探索中の最後の訪問経路は短く、currmove とも食い違うので、未確定の単一PVはTTの最善の子を辿って表示する。
       if (option_.multi_pv == 1 && !root_sfen_.empty() && !root_pv.empty() && !moves_[i].IsFrozen() &&
-          !maybe_result->IsFinal() && !PvWorkBudget::Active()) {
+          !maybe_result->IsFinal() && monitor_.CanWalkTt()) {
         if (auto walked = ConstructProgressPv(root_pv.front()); !walked.empty()) {
           pv.pv = std::move(walked);
         }

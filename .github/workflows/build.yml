@@ -111,11 +111,12 @@ jobs:
         if: startsWith(matrix.os, 'windows-')
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c  # v2.34.0
         with:
+          msystem: CLANG64
           install: >-
-            mingw-w64-x86_64-clang
-            mingw-w64-x86_64-lld
-            mingw-w64-x86_64-make
-            mingw-w64-x86_64-python
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-make
+            mingw-w64-clang-x86_64-python
             git
             make
 
@@ -126,6 +127,28 @@ jobs:
           extra=()
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then extra=(-x "PGO=use PGO_PROFILE=../pgo/kh.profdata"); fi
           ./main/script/msys2_build.sh -e USER_ENGINE -c clang++ -t normal -a ${{ matrix.arch }} "${extra[@]}"
+
+      # 配布 exe が CLANG64/MSYS2 の DLL(libc++.dll、libunwind.dll 等)に依存しないことを確かめる。
+      - name: Check Windows DLL dependencies
+        if: startsWith(matrix.os, 'windows-')
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          exes=(main/build/windows/USER/*.exe)
+          if [ "${#exes[@]}" -eq 0 ]; then
+            echo "::error::no Windows exe found under main/build/windows/USER/"
+            exit 1
+          fi
+          for exe in "${exes[@]}"; do
+            echo "=== $exe ==="
+            deps="$(ldd "$exe")"
+            printf '%s\n' "$deps"
+            if printf '%s\n' "$deps" | grep -iE '=> /(clang64|mingw64|ucrt64|usr)/'; then
+              echo "::error::$exe depends on MSYS2/CLANG64 DLLs"
+              exit 1
+            fi
+          done
 
       # releaseの資産名はファイル名のみで決まるため、バイナリと将棋所用の日本語訳(*_ja.txt)だけを平坦に集める。
       - name: Collect binaries

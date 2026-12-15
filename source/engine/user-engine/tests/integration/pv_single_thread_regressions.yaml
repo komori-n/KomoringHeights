@@ -32,7 +32,7 @@ pv_single_thread_regressions:
       sfen: 9/9/9/9/9/8+R/9/1R2G4/6kgG b 2bg4s4n4l18p 1
       result: proven
       mate_len: 9
-    # short1000 #482。最初の ConstructPv の11手は、終端の開き王手に合駒が残り、最終検証を通らない。根の改善は
+    # short1000 #482。最初の ConstructPv の11手は、終端の開き王手に合駒が残り、最終検証を通らなかった。根の改善は
     # 同じ11手で厳密な終端の候補を見つけるが、監査済みPVが空のため同手数の置換を退け、PVなしの
     # checkmate timeout を返していた。
     # short1000 #505。3e3d 後の R*3c の仮想捕獲の目標を R*3c 自身の長さで決めると、除去できない打合が無効合に
@@ -51,22 +51,22 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 11
     # 同じ #482 で PV の作業を50万 node に絞ると、finalization_nodes(100万)の予約が総枠を超えて短縮が走らず、
-    # 最終検証を通らない 4f3f 終端の11手が根に残った。予約を総枠の半分までにすると厳密な11手へ進む。
+    # 厳密な終端でない 4f3f 終端の11手が根に残った。予約を総枠の半分までにすると厳密な11手へ進む。
     - name: short1000-482-reserve-within-pv-nodes
       sfen: 9/9/9/3B1+R3/6Rg1/5+S1k1/9/9/9 b b3g3s4n4l18p 1
       engine_opts:
         SearchParameterFile: tests/integration/settings/pv_nodes_500000.json
       result: proven
       mate_len: 11
-    # 2万 node では短縮が厳密な11手に届かず、根に 4f3f 終端の11手が残る。最終出力で TT の証明から全応手を
-    # 読んだ19手を作り直す。
+    # 2万 node では短縮が厳密な終端の11手に届かず、根に 4f3f 終端の11手が残る。4f3f は 6d の角の開き王手で、
+    # 2h の合駒だけを龍で取る(rank 6471 と同じ形)。最終検証の実木の検査がこの終端を認証し、11手を返す。
+    # 検査が仕事量の上限で落ちていた間は、TT の証明から全応手を読んだ19手を作り直していた。
     - name: short1000-482-final-certificate-pv
       sfen: 9/9/9/3B1+R3/6Rg1/5+S1k1/9/9/9 b b3g3s4n4l18p 1
       engine_opts:
         SearchParameterFile: tests/integration/settings/pv_nodes_20000.json
       result: proven
-      mate_len: 19
-      exit: final_certificate
+      mate_len: 11
     # short1000 #635(メモ定義7手)。最外の捕獲後局面の短縮が親sliceを使い、入れ子の短縮の
     # 呼出数上限が64のままだと、7h7i S*6i の11手を返した。上限1024で9手に戻る。
     - name: short1000-635-nested-capture-free-shorten
@@ -281,13 +281,12 @@ pv_single_thread_regressions:
       sfen: 9/9/2+R6/9/9/3RB4/4k4/6S2/9 b b4g3s4n4l18p 1
       result: proven
       mate_len: 11
-    # short1000 #789。通常の構築は 4i2i 後の P*2h を旧メモ定義に近い規則で無駄合として捨て、R*2h の9手を返す。
-    # airsqv では 2i2h で取った歩を返すと詰まないので P*2h は有効合で、最短は11手になる。根で旧メモ定義が手順より
-    # 短く詰むときだけ airsqv の最短手数を読み、根の手の強制表示で11手へ延ばす。
-    - name: short1000-789-lengthen-to-airsqv-valid-drop
+    # short1000 #789(メモ定義 7 手)。4i2i 後の P*2h はメモ定義で無駄合なので、airsqv の空中の合の規則で有効合として
+    # 指す 11 手へは延ばさず、R*2h の 9 手を返す。
+    - name: short1000-789-keep-memo-futile-drop
       sfen: 1+B7/9/9/6S2/6k2/9/6B2/9/5R3 b r4g3s4n4l18p 1
       result: proven
-      mate_len: 11
+      mate_len: 9
     # short1000 #198。通常の構築は 5d5i 後の S*2i を旧メモ定義に近い規則で無駄合として捨て、S*4i を合する。
     # S*4i は airsqv の空中の合の規則で無駄合なので、同じ11手で S*2i の手順に作り直す。
     - name: short1000-198-replace-airsqv-futile-air-drop
@@ -304,3 +303,9 @@ pv_single_thread_regressions:
       sfen: 9/9/9/6R2/9/6gkP/9/4B2+r1/6G2 b b2g4s4n4l17p 1
       result: proven
       mate_len: 11
+    # 1万問の rank 6471(DB 5手)。終端 3g2f は 6d の角の開き王手で、2h の合駒だけは龍で取る。最終検証の実木の検査が
+    # 合駒を取らない攻方の打ち手まで仕事量に数えて上限で落ち、詰みを証明した後に checkmate timeout を返していた。
+    - name: rank10000-6471-long-discovered-check-terminal
+      sfen: 9/9/9/3B5/9/5+R3/6G2/5S1k1/9 b rb3g3s4n4l18p 1
+      result: proven
+      max_mate_len: 7

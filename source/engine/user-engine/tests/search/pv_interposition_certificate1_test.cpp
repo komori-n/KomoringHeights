@@ -924,8 +924,8 @@ TEST_F(PvInterpositionCertificateTest, FiniteAdjustedRuleRetainsActualAndCertifi
   const auto digest = diagnostic::PvFixture::TableDigest(tt_);
   const auto start_nodes = nodes_.load();
   CertifiedRepairProbe status;
-  const auto actual = core_.ReadFinitePvVirtualProof(*n_, MateLen{5}, kAlwaysTrue, 250, 50000, 512, status, &tt_,
-                                                     nullptr, MateLen::Zero());
+  const auto actual = core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen{5}, kAlwaysTrue, 250, 50000, 512, status,
+                                                                 &tt_, nullptr, MateLen::Zero());
   ASSERT_TRUE(actual) << status.certificate_reason;
   EXPECT_EQ(actual->root->Update().len, MateLen{2});
   ASSERT_TRUE(status.rule_certificate) << status.certificate_reason;
@@ -947,14 +947,14 @@ TEST_F(PvInterpositionCertificateTest, FiniteAdjustedRuleStopAndReadExhaustionKe
   };
   CertifiedRepairProbe actual_status;
   const auto actual =
-      core_.ReadFinitePvVirtualProof(*n_, MateLen{5}, count_actual, 250, 50000, 512, actual_status, &tt_);
+      core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen{5}, count_actual, 250, 50000, 512, actual_status, &tt_);
   ASSERT_TRUE(actual);
   std::uint64_t calls = 0;
   const auto fail_at = actual_calls + 8;
   const std::function<bool()> one_shot_stop = [&] { return ++calls != fail_at; };
   CertifiedRepairProbe stopped;
-  ASSERT_TRUE(core_.ReadFinitePvVirtualProof(*n_, MateLen{5}, one_shot_stop, 250, 50000, 512, stopped, &tt_, nullptr,
-                                             MateLen::Zero()));
+  ASSERT_TRUE(core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen{5}, one_shot_stop, 250, 50000, 512, stopped, &tt_,
+                                                         nullptr, MateLen::Zero()));
   EXPECT_FALSE(stopped.rule_certificate);
   EXPECT_TRUE(stopped.certificate_stop_hit);
   EXPECT_STREQ(stopped.certificate_reason, "stop");
@@ -962,8 +962,8 @@ TEST_F(PvInterpositionCertificateTest, FiniteAdjustedRuleStopAndReadExhaustionKe
   EXPECT_EQ(detail::InterpositionProofContext(*n_), context);
   CertifiedRepairProbe capped;
   const auto read_limit = actual_status.certificate_reads * 2;
-  ASSERT_TRUE(core_.ReadFinitePvVirtualProof(*n_, MateLen{5}, kAlwaysTrue, 250, 50000, read_limit, capped, &tt_,
-                                             nullptr, MateLen::Zero()));
+  ASSERT_TRUE(core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen{5}, kAlwaysTrue, 250, 50000, read_limit, capped,
+                                                         &tt_, nullptr, MateLen::Zero()));
   EXPECT_FALSE(capped.rule_certificate);
   EXPECT_TRUE(capped.certificate_read_limit_hit);
   EXPECT_STREQ(capped.certificate_capacity_reason, "virtual_rule_read_limit");
@@ -981,8 +981,8 @@ TEST_F(PvInterpositionCertificateTest, UnknownCurrentGuideFallsBackWithinOnePriv
   const auto start_nodes = nodes_.load();
   std::unique_ptr<tt::TranspositionTable> private_table;
   CertifiedRepairProbe status;
-  const auto proof =
-      core_.ReadFinitePvVirtualProof(*n, MateLen{15}, kAlwaysTrue, 250, 50000, 128, status, &tt_, &private_table);
+  const auto proof = core_.Certified().ReadFinitePvVirtualProof(*n, MateLen{15}, kAlwaysTrue, 250, 50000, 128, status,
+                                                                &tt_, &private_table);
   ASSERT_TRUE(proof) << status.certificate_reason;
   EXPECT_LE(proof->root->Update().len, MateLen{15});
   EXPECT_GT(status.search_nodes, 0U);
@@ -995,8 +995,8 @@ TEST_F(PvInterpositionCertificateTest, UnknownCurrentGuideFallsBackWithinOnePriv
   ASSERT_TRUE(private_table);
   const auto old_root = proof->root;
   private_table->NewSearch();
-  const auto again =
-      core_.ReadFinitePvVirtualProof(*n, MateLen{15}, kAlwaysTrue, 250, 50000, 128, status, &tt_, &private_table);
+  const auto again = core_.Certified().ReadFinitePvVirtualProof(*n, MateLen{15}, kAlwaysTrue, 250, 50000, 128, status,
+                                                                &tt_, &private_table);
   ASSERT_TRUE(again) << status.certificate_reason;
   EXPECT_NE(again->root, old_root);
   EXPECT_EQ(again->root->Context(), context);
@@ -1018,7 +1018,8 @@ TEST_F(PvInterpositionCertificateTest, CurrentGuideSoftZeroDoesNotProveNontermin
   ASSERT_GT(MoveList<LEGAL_ALL>{n_.Pos()}.size(), 0U);
   tt_.StoreProtected(*n_, tt::SearchResult::MakeProven(n_->OrHand(), MateLen::Zero(), 0));
   CertifiedRepairProbe status;
-  const auto proof = core_.ReadFinitePvVirtualProof(*n_, MateLen::Zero(), kAlwaysTrue, 250, 50000, 128, status, &tt_);
+  const auto proof =
+      core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen::Zero(), kAlwaysTrue, 250, 50000, 128, status, &tt_);
   EXPECT_FALSE(proof);
   EXPECT_EQ(status.search_nodes, 0U);
   EXPECT_TRUE(status.context_restored);
@@ -1032,8 +1033,8 @@ TEST_F(PvInterpositionCertificateTest, CurrentGuideOneShotStopCannotResumeAtAnot
   const auto context = detail::InterpositionProofContext(*n_);
   std::uint64_t calls = 0;
   CertifiedRepairProbe status;
-  const auto proof =
-      core_.ReadFinitePvVirtualProof(*n_, MateLen{4}, [&] { return ++calls != 3; }, 250, 50000, 128, status, &tt_);
+  const auto proof = core_.Certified().ReadFinitePvVirtualProof(
+      *n_, MateLen{4}, [&] { return ++calls != 3; }, 250, 50000, 128, status, &tt_);
   EXPECT_FALSE(proof);
   EXPECT_EQ(status.search_nodes, 0U);
   EXPECT_TRUE(status.context_restored);

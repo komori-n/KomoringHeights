@@ -33,19 +33,47 @@ def allow_missing() -> bool:
     return os.environ.get(ALLOW_ENV) == "1"
 
 
-def newest_build_input(repo: Path = REPO_ROOT) -> tuple[float, str] | None:
-    """binary のbuild入力（git管理下のソースと source/Makefile）のうち最も新しい更新時刻と相対パス。"""
+def build_inputs(repo: Path = REPO_ROOT) -> list[str]:
+    """build入力になりうるファイル（git管理下のソースと source/Makefile）の相対パス。"""
     listed = subprocess.run(
         ["git", "-C", str(repo), "ls-files", "-z", "--", "source"],
         capture_output=True,
         check=True,
     ).stdout.decode()
+    return [
+        name
+        for name in listed.split("\0")
+        if name
+        and not name.startswith(IGNORED_PREFIXES)
+        and (name in BUILD_MAKEFILES or Path(name).suffix in BUILD_SUFFIXES)
+    ]
+
+
+def engine_dependencies(repo: Path, names: list[str]) -> set[str] | None:
+    """前回の通常buildが読んだファイル（obj の .d の依存）を source/ 始まりの相対パスで返す。
+
+    分からないとき（main.d が無い）は None。
+    """
+    if not (repo / "obj/main.d").is_file():
+        return None
+    dependencies = set()
+    for name in names:
+        source = Path(name)
+        if source.suffix != ".cpp":
+            continue
+        # .d は names の翻訳単位の分だけ読む。obj/pgo などの別buildの .d を混ぜない。
+        depfile = repo / "obj" / source.relative_to("source").with_suffix(".d")
+        if not depfile.is_file():
+            continue
+        # 先頭の論理行が「object: 依存...」で、以降は -MP の空ルール。パスは source/ からの相対。
+        rule = depfile.read_text().replace("\\\n", " ").split("\n", 1)[0]
+        dependencies.update(os.path.normpath(f"source/{path}") for path in rule.partition(":")[2].split())
+    return dependencies
+
+
+def newest_of(repo: Path, names: list[str]) -> tuple[float, str] | None:
     newest = None
-    for name in listed.split("\0"):
-        if not name or name.startswith(IGNORED_PREFIXES):
-            continue
-        if name not in BUILD_MAKEFILES and Path(name).suffix not in BUILD_SUFFIXES:
-            continue
+    for name in names:
         try:
             mtime = (repo / name).stat().st_mtime
         except FileNotFoundError:
@@ -55,6 +83,23 @@ def newest_build_input(repo: Path = REPO_ROOT) -> tuple[float, str] | None:
     return newest
 
 
+def newest_build_input(repo: Path = REPO_ROOT) -> tuple[float, str] | None:
+    """build_inputs() のうち最も新しい更新時刻と相対パス。"""
+    return newest_of(repo, build_inputs(repo))
+
+
+def newest_engine_input(repo: Path = REPO_ROOT) -> tuple[float, str] | None:
+    """通常engineのbuild入力のうち最も新しい更新時刻と相対パス。
+
+    通常buildが読まないファイルは、新しくても `make normal` がengineを作り直さないので除く。
+    """
+    names = build_inputs(repo)
+    dependencies = engine_dependencies(repo, names)
+    if dependencies is not None:
+        names = [name for name in names if name in BUILD_MAKEFILES or name in dependencies]
+    return newest_of(repo, names)
+
+
 def problem(repo: Path = REPO_ROOT) -> str | None:
     """binaryを使えない理由を返す。使えるときは None。"""
     engine = engine_path(repo)
@@ -62,7 +107,7 @@ def problem(repo: Path = REPO_ROOT) -> str | None:
         return f"通常engineがない: {engine}。`cd source && make -j$(nproc) normal` で build する"
     if "KH_USI_ENGINE" in os.environ:
         return None
-    newest = newest_build_input(repo)
+    newest = newest_engine_input(repo)
     if newest is not None and newest[0] > engine.stat().st_mtime:
         return f"通常engineがソースより古い（{newest[1]} が新しい）: {engine}。`cd source && make -j$(nproc) normal` で build し直す"
     return None

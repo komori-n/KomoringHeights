@@ -1,3 +1,5 @@
+#include "komori/search/construct/interposition/interposition_stage.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -13,9 +15,8 @@
 #include <utility>
 #include <vector>
 
-#include "komori/search/core/proof_cycle_repair.hpp"
-#include "komori/search/core/search_core.hpp"
-#include "komori/search/core/search_core_internal.hpp"
+#include "komori/search/construct/port/proof_cycle_repair.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/search/pv/byte_bounded_state_set.hpp"
 #include "komori/search/pv/certificate/virtual_proof_ledger.hpp"
@@ -46,10 +47,10 @@ std::optional<MateLen> NonDropReplyLen(const Node& n, const std::vector<ResolveC
 }
 }  // namespace
 
-std::optional<MateLen> SearchCore::ReturnedMateWithinByFullWidth(Node& n,
-                                                                 PieceType dropped_piece,
-                                                                 MateLen max_len,
-                                                                 PvConstructionSession& session) {
+std::optional<MateLen> InterpositionStage::ReturnedMateWithinByFullWidth(Node& n,
+                                                                         PieceType dropped_piece,
+                                                                         MateLen max_len,
+                                                                         PvConstructionSession& session) {
   auto& cache = session.interposition.virtual_capture_returned_mates;
   const std::uint64_t key = static_cast<std::uint64_t>(n.Pos().key()) ^
                             (static_cast<std::uint64_t>(dropped_piece) * 0x9e3779b97f4a7c15ULL) ^
@@ -76,7 +77,7 @@ std::optional<MateLen> SearchCore::ReturnedMateWithinByFullWidth(Node& n,
   return found;
 }
 
-std::optional<MateLen> SearchCore::ReadReturnedMateAs(
+std::optional<MateLen> InterpositionStage::ReadReturnedMateAs(
     detail::ReturnedMateKind<ReturnedMateRead::kVirtualBlockerVariantLen>,
     Node& n,
     Square capturer_sq,
@@ -102,7 +103,7 @@ std::optional<MateLen> SearchCore::ReadReturnedMateAs(
 
   if (session.construction_active) {
     n.Pos().steal_hand(dropped_piece);
-    const auto entry = LookupBestEntry(n);
+    const auto entry = core_.LookupBestEntry(n);
     n.Pos().give_hand(dropped_piece);
     // PV 用の lookup が返す長い上界だけでは、通常TTにある短い独立証明を否定できない。
     if (entry) {
@@ -117,7 +118,7 @@ std::optional<MateLen> SearchCore::ReadReturnedMateAs(
     }
   }
 
-  if (const auto len = tt_.JudgeIfProvenWithout(n, dropped_piece); len && *len <= max_len) {
+  if (const auto len = core_.Tt().JudgeIfProvenWithout(n, dropped_piece); len && *len <= max_len) {
     return len;
   }
   return std::nullopt;
@@ -125,14 +126,14 @@ std::optional<MateLen> SearchCore::ReadReturnedMateAs(
 
 // 添字は盤上の Square であり、探索ホットパスに std::array::at() を追加しない。
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index)
-bool SearchCore::UpdateVirtualBlockerCaptureMateLen(Node& n,
-                                                    Square capturer_sq,
-                                                    Square dest,
-                                                    PieceType dropped_piece,
-                                                    MateLen max_len,
-                                                    PvConstructionSession& session,
-                                                    std::optional<MateLen>& shortest_len,
-                                                    Move* selected_capture) {
+bool InterpositionStage::UpdateVirtualBlockerCaptureMateLen(Node& n,
+                                                            Square capturer_sq,
+                                                            Square dest,
+                                                            PieceType dropped_piece,
+                                                            MateLen max_len,
+                                                            PvConstructionSession& session,
+                                                            std::optional<MateLen>& shortest_len,
+                                                            Move* selected_capture) {
   for (const bool promote : {false, true}) {
     if (const auto len = ReadReturnedMate<ReturnedMateRead::kVirtualBlockerVariantLen>(
             *this, n, capturer_sq, dest, promote, dropped_piece, max_len, session)) {
@@ -150,12 +151,13 @@ bool SearchCore::UpdateVirtualBlockerCaptureMateLen(Node& n,
   return false;
 }
 
-std::optional<MateLen> SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kVirtualBlockerLen>,
-                                                      Node& n,
-                                                      Move drop,
-                                                      MateLen max_len,
-                                                      PvConstructionSession& session,
-                                                      Move* selected_capture) {
+std::optional<MateLen> InterpositionStage::ReadReturnedMateAs(
+    detail::ReturnedMateKind<ReturnedMateRead::kVirtualBlockerLen>,
+    Node& n,
+    Move drop,
+    MateLen max_len,
+    PvConstructionSession& session,
+    Move* selected_capture) {
   if (selected_capture) {
     *selected_capture = MOVE_NONE;
   }
@@ -190,9 +192,9 @@ std::optional<MateLen> SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<R
 
 // p99 しきい値導入時点で超過している既存関数 (複雑度=124, lines=250, statements=227)。分割は行わない。
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
-void SearchCore::MarkInvalidInterpositions(Node& n,
-                                           std::vector<ResolveCandidate>& candidates,
-                                           PvConstructionSession& session) {
+void InterpositionStage::MarkInvalidInterpositions(Node& n,
+                                                   std::vector<ResolveCandidate>& candidates,
+                                                   PvConstructionSession& session) {
   for (auto& candidate : candidates) {
     candidate.invalid_interposition = false;
     candidate.invalid_drop = false;
@@ -204,7 +206,7 @@ void SearchCore::MarkInvalidInterpositions(Node& n,
     candidate.fixed_capture.reset();
   }
 
-  if (!enable_pv_redundant_interposition_ || n.GetNodeType() != NodeType::kAndNode || candidates.empty()) {
+  if (!core_.RedundantInterpositionEnabled() || n.GetNodeType() != NodeType::kAndNode || candidates.empty()) {
     return;
   }
 
@@ -326,16 +328,16 @@ void SearchCore::MarkInvalidInterpositions(Node& n,
   // 総枠の残り4分の1で一局面の読取を抑える。未完了なら防御を残す。
   detail::FixedCaptureReadMeter fixed_capture_meter{session.limit_fixed_capture_reads,
                                                     session.stats.tt_witness_read_calls, session.tt_witness_read_limit};
-  const auto consume_fixed_capture = [&] { return fixed_capture_meter.ConsumeRead(ShouldStop()); };
-  const auto consume_fixed_capture_entry = [&] { return fixed_capture_meter.ConsumeEntry(ShouldStop()); };
+  const auto consume_fixed_capture = [&] { return fixed_capture_meter.ConsumeRead(core_.ShouldStop()); };
+  const auto consume_fixed_capture_entry = [&] { return fixed_capture_meter.ConsumeEntry(core_.ShouldStop()); };
   const auto read_fixed_capture = [&](const Node& current) -> std::optional<MateLen> {
     tt::PvLookup lookup{current.OrHand(), current.GetDepth()};
     const bool complete =
-        tt_.ForEachEntryBudgeted(current, consume_fixed_capture_entry,
-                                 [&](const tt::Context& context, const tt::EntrySnapshot& entry, std::size_t) {
-                                   lookup.Visit(entry, context.protection_generation);
-                                   return true;
-                                 });
+        core_.Tt().ForEachEntryBudgeted(current, consume_fixed_capture_entry,
+                                        [&](const tt::Context& context, const tt::EntrySnapshot& entry, std::size_t) {
+                                          lookup.Visit(entry, context.protection_generation);
+                                          return true;
+                                        });
     if (!complete) {
       return std::nullopt;
     }
@@ -380,11 +382,11 @@ void SearchCore::MarkInvalidInterpositions(Node& n,
       candidate.invalid_drop = true;
       candidate.inferred_drop_mate = true;
       ++session.stats.inferred_drop_hits;
-      if (reporter_ && pv_env_.trace) {
-        reporter_->DiagStream() << "pv inferred drop move=" << USI::move(candidate.move)
-                                << " pn=" << candidate.lookup.pn << " dn=" << candidate.lookup.dn
-                                << " path=" << n.GetPathKey()
-                                << " capture=" << USI::move(candidate.fixed_capture->capture);
+      if (core_.Reporter() && core_.Env().trace) {
+        core_.Reporter()->DiagStream() << "pv inferred drop move=" << USI::move(candidate.move)
+                                       << " pn=" << candidate.lookup.pn << " dn=" << candidate.lookup.dn
+                                       << " path=" << n.GetPathKey()
+                                       << " capture=" << USI::move(candidate.fixed_capture->capture);
       }
     }
   }
@@ -486,7 +488,7 @@ void SearchCore::MarkInvalidInterpositions(Node& n,
   // メモ定義の無効合は、取った駒を持つ局面と取り駒を返した局面の詰み手数が等しい合駒である。
   // 形による印と仮想捕獲の比較はこの差を見ないので、取った駒で詰みが短くなると
   // ProbeCaptureDependentDrops が確かめた打合(飛角の合駒など)は有効合へ戻す。
-  if (!interposition_memo_.capture_dependent_drops.empty() || !session.memo_valid_capture_len.empty()) {
+  if (!memo_.capture_dependent_drops.empty() || !session.memo_valid_capture_len.empty()) {
     for (auto& candidate : candidates) {
       if (!candidate.invalid_drop || candidate.lookup.pn != 0 || !candidate.fixed_capture) {
         continue;
@@ -496,8 +498,7 @@ void SearchCore::MarkInvalidInterpositions(Node& n,
         continue;
       }
       const auto memo_valid = session.memo_valid_capture_len.find(key);
-      if (memo_valid != session.memo_valid_capture_len.end() ||
-          interposition_memo_.capture_dependent_drops.count(key) != 0) {
+      if (memo_valid != session.memo_valid_capture_len.end() || memo_.capture_dependent_drops.count(key) != 0) {
         if (memo_valid != session.memo_valid_capture_len.end()) {
           candidate.memo_valid_len = MateLen{memo_valid->second + 2};
         }
@@ -867,10 +868,10 @@ class MergeAnalysis {
 // T1 は升ごとに静的な合流を判定し、T2 は合流しない枝を予算つきで並走して確かめる。
 // 添字は盤上の Square であり、探索ホットパスに std::array::at() を追加しない。
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index)
-void SearchCore::MarkMergeInterpositions(Node& n,
-                                         std::vector<ResolveCandidate>& candidates,
-                                         const std::vector<std::tuple<std::size_t, Square, int>>& drop_blocks,
-                                         PvConstructionSession& session) {
+void InterpositionStage::MarkMergeInterpositions(Node& n,
+                                                 std::vector<ResolveCandidate>& candidates,
+                                                 const std::vector<std::tuple<std::size_t, Square, int>>& drop_blocks,
+                                                 PvConstructionSession& session) {
   const auto checker_sq = TryGetCheckerSquare(n);
   // 攻方に玉がある局面(逆王手がありうる)は対象外にする。
   if (!checker_sq || drop_blocks.empty() || n.GetDepth() + 8 >= kMaxDepthFromRoot ||
@@ -914,14 +915,14 @@ void SearchCore::MarkMergeInterpositions(Node& n,
   // T1/T2のTT読取は解析ごとの専用予算で数える。共有のtt_witness_read_*は消費しない。
   std::uint64_t merge_reads = 0;
   const auto consume = [&] {
-    if (ShouldStop() || merge_reads >= kPvSmallTableCapacity) {
+    if (core_.ShouldStop() || merge_reads >= kPvSmallTableCapacity) {
       return false;
     }
     ++merge_reads;
     return true;
   };
   MergeAnalysis analysis{n, candidates, *checker_sq, consume, [this](const Node& node, Move move) {
-                           return LookupBestEntryAfter(node, move, /*resolved_from_protection=*/false);
+                           return core_.LookupBestEntryAfter(node, move, /*resolved_from_protection=*/false);
                          }};
   analysis.CollectTargets();
 
@@ -930,7 +931,7 @@ void SearchCore::MarkMergeInterpositions(Node& n,
   std::stable_sort(ordered.begin(), ordered.end(),
                    [](const auto& lhs, const auto& rhs) { return std::get<2>(lhs) < std::get<2>(rhs); });
   analysis.ClassifySquares(ordered);
-  if (analysis.ReplayWanted() && !ShouldStop()) {
+  if (analysis.ReplayWanted() && !core_.ShouldStop()) {
     // T1で合流しなかった応手がある。T2で再判定する。
     analysis.EnableReplay();
     analysis.ClassifySquares(ordered);
@@ -946,7 +947,7 @@ void SearchCore::MarkMergeInterpositions(Node& n,
   }
   mark_candidates(merged_squares);
   // 予算は解析ごとの専用なので、尽きた判定も同じ入力なら同じ結果になる。中断された解析だけ保存しない。
-  if (!ShouldStop()) {
+  if (!core_.ShouldStop()) {
     if (session.interposition.merge_cache.size() >= kPvTableCapacity) {
       session.interposition.merge_cache.clear();
     }
@@ -955,10 +956,10 @@ void SearchCore::MarkMergeInterpositions(Node& n,
 }
 // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index)
 
-std::vector<Move> SearchCore::FindInferredDropSkips(Node& n,
-                                                    const std::vector<ResolveCandidate>& candidates,
-                                                    PvConstructionSession& session) {
-  if (!enable_pv_redundant_interposition_ || n.GetNodeType() != NodeType::kAndNode) {
+std::vector<Move> InterpositionStage::FindInferredDropSkips(Node& n,
+                                                            const std::vector<ResolveCandidate>& candidates,
+                                                            PvConstructionSession& session) {
+  if (!core_.RedundantInterpositionEnabled() || n.GetNodeType() != NodeType::kAndNode) {
     return {};
   }
   bool has_pair = false;
@@ -982,7 +983,7 @@ std::vector<Move> SearchCore::FindInferredDropSkips(Node& n,
   }
   auto classified = candidates;
   MarkInvalidInterpositions(n, classified, session);
-  if (ShouldStop()) {
+  if (core_.ShouldStop()) {
     return {};
   }
   SortResolveCandidates(classified, PreferResolveMateAndCandidate);
@@ -1002,13 +1003,13 @@ std::vector<Move> SearchCore::FindInferredDropSkips(Node& n,
   return inferred;
 }
 
-bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kCaptureFree>,
-                                    Node& n,
-                                    Move defense,
-                                    Move capture,
-                                    MateLen max_len,
-                                    PvConstructionSession& session,
-                                    std::optional<MateLen>* proven_len) {
+bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kCaptureFree>,
+                                            Node& n,
+                                            Move defense,
+                                            Move capture,
+                                            MateLen max_len,
+                                            PvConstructionSession& session,
+                                            std::optional<MateLen>* proven_len) {
   const auto defense_scope = n.DoMoveScoped(defense);
   const PieceType captured = raw_type_of(n.Pos().piece_on(to_sq(capture)));
   const auto capture_scope = n.DoMoveScoped(capture);
@@ -1019,7 +1020,7 @@ bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::k
   const auto restore_hand = Defer([&] { n.Pos().give_hand(captured); });
   const SearchThresholds thresholds{kInfiniteThreshold, kInfiniteThreshold};
   // 取った駒を除いた捕獲後局面の有限探索1回の局面数上限。
-  const auto entry = ProbeAndWithNodeLimit(n, max_len, thresholds, session, kPvSmallProbeLimit);
+  const auto entry = core_.ProbeAndWithNodeLimit(n, max_len, thresholds, session, kPvSmallProbeLimit);
   const auto note_proven = [&](const auto& proven) {
     if (proven_len != nullptr && proven.pn == 0 && (!*proven_len || proven.len < **proven_len)) {
       *proven_len = proven.len;
@@ -1038,7 +1039,7 @@ bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::k
   // 終わったら親sliceと中断状態を戻し、使った局面数と呼出数は親sliceの起点をずらして外す。
   // 入れ子の短縮は局所の上限で抑える。親と同じ大きさにすると、各段が計上から外れた大きなsliceを使い直す。
   // 最外の局所sliceの局面数は呼出数上限に見合う大きさにする。有限探索1回の上限では呼出数上限より先に尽きる。
-  const std::uint64_t started_nodes = monitor_.NodeCount();
+  const std::uint64_t started_nodes = core_.Monitor().NodeCount();
   const std::uint64_t started_calls = session.stats.shorten_search_calls;
   const bool nested = session.interposition.capture_free_shorten_nesting > 0;
   const std::uint64_t slice_nodes = session.shorten_slice && !nested ? session.shorten_slice->nodes
@@ -1059,25 +1060,25 @@ bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::k
     --session.interposition.capture_free_shorten_nesting;
     session.off_pv_interposition_probe_depth = previous_probe_depth;
     if (session.shorten_slice) {
-      session.shorten_slice->start_nodes += monitor_.NodeCount() - started_nodes;
+      session.shorten_slice->start_nodes += core_.Monitor().NodeCount() - started_nodes;
       session.shorten_slice->start_calls += session.stats.shorten_search_calls - started_calls;
     }
   });
   const PvConstructionSession::ScopedShortenSlice slice_scope{
       session, PvWorkBudget::Share::Window(started_nodes, started_calls, slice_nodes, slice_calls)};
-  const auto shortened = ShortenMateAnd(n, max_len, session.probe_thpn_max, session);
+  const auto shortened = core_.ShortenMateAnd(n, max_len, session.probe_thpn_max, session);
   if (shortened) {
     note_proven(shortened->entry);
   }
   return shortened && shortened->entry.pn == 0 && shortened->entry.len <= max_len;
 }
 
-bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kAnyCaptureFree>,
-                                    Node& n,
-                                    Move drop,
-                                    std::optional<Move> first_capture,
-                                    MateLen max_len,
-                                    PvConstructionSession& session) {
+bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kAnyCaptureFree>,
+                                            Node& n,
+                                            Move drop,
+                                            std::optional<Move> first_capture,
+                                            MateLen max_len,
+                                            PvConstructionSession& session) {
   if (!is_drop(drop) || !n.Pos().template pseudo_legal_s<true>(drop) || !n.Pos().legal(drop) ||
       n.RepetitionStartOrInferiorAfter(drop)) {
     return false;
@@ -1100,7 +1101,7 @@ bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::k
   for (const Move capture : captures) {
     const auto known_len = [&]() -> std::optional<MateLen> {
       const auto drop_scope = n.DoMoveScoped(drop);
-      const auto entry = LookupBestEntryAfter(n, capture, false);
+      const auto entry = core_.LookupBestEntryAfter(n, capture, false);
       return entry && entry->pn == 0 ? std::optional{entry->len} : std::nullopt;
     }();
     std::optional<MateLen> proven_len;
@@ -1120,54 +1121,53 @@ bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::k
       if (!refuted) {
         return true;
       }
-      interposition_memo_.capture_dependent_drops.insert(CaptureDependenceKey(n, drop, capture));
+      memo_.capture_dependent_drops.insert(CaptureDependenceKey(n, drop, capture));
       return false;
     }
-    if (ShouldStop() || IsShortenStoppedOrMemoryLimitHit(session)) {
+    if (core_.ShouldStop() || core_.IsShortenStoppedOrMemoryLimitHit(session)) {
       return false;
     }
   }
   return false;
 }
 
-bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kMemoRefutesCaptured>,
-                                    Node& n,
-                                    Move drop,
-                                    Move capture,
-                                    MateLen max_len) {
-  // 読み数だけで打ち切るので、結果は局面と max_len で決まり経路によらない(interposition_memo_.capture_dependent_drops
+bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kMemoRefutesCaptured>,
+                                            Node& n,
+                                            Move drop,
+                                            Move capture,
+                                            MateLen max_len) {
+  // 読み数だけで打ち切るので、結果は局面と max_len で決まり経路によらない(memo_.capture_dependent_drops
   // も経路を見ない)。 反復ごとに解き直すと、読み切れない打合に毎回上限まで読む。
   const std::uint64_t cache_key =
       CaptureDependenceKey(n, drop, capture) ^ (static_cast<std::uint64_t>(max_len.Len()) * 0xff51afd7ed558ccdULL);
-  if (const auto it = interposition_memo_.memo_refutes_captured_mate_cache.find(cache_key);
-      it != interposition_memo_.memo_refutes_captured_mate_cache.end()) {
+  if (const auto it = memo_.memo_refutes_captured_mate_cache.find(cache_key);
+      it != memo_.memo_refutes_captured_mate_cache.end()) {
     return it->second;
   }
   // 読み切れない打合が多い局面では、再利用しても1探索で数百万読みを費やす。short1000 で有効合へ戻した判定は
   // 累積 200k 読みまでに出た。上限を超えたら判定せず、取った駒を使わない詰みをそのまま採る。
   // 上の判定に1探索で使う読み数の合計の上限。
-  if (interposition_memo_.memo_refutes_captured_mate_reads >= kPvStageLimit) {
+  if (memo_.memo_refutes_captured_mate_reads >= kPvStageLimit) {
     return false;
   }
   const bool refuted = [&] {
-    auto* const thread_nodes = monitor_.ThreadCounter(thread_id_);
+    auto* const thread_nodes = core_.Monitor().ThreadCounter(core_.ThreadId());
     const auto started_nodes = thread_nodes->load(std::memory_order_relaxed);
     const auto rollback_nodes = Defer([&] {
       const auto spent_nodes = thread_nodes->load(std::memory_order_relaxed) - started_nodes;
       thread_nodes->fetch_sub(spent_nodes, std::memory_order_relaxed);
-      monitor_.AddRolledBack(spent_nodes);
+      core_.Monitor().AddRolledBack(spent_nodes);
     });
     // 返した局面の詰みを取った駒を持つ局面へ流用してよいかを、メモ定義の厳密探索で確かめる読み数の上限。
-    auto solver = MakeMemoExactSolver(kPvProbeLimit, memo_exact::Rule::kMemo);
-    const auto count_reads =
-        Defer([&] { interposition_memo_.memo_refutes_captured_mate_reads += solver.TotalReads(); });
+    auto solver = core_.MakeMemoExactSolver(kPvProbeLimit, memo_exact::Rule::kMemo);
+    const auto count_reads = Defer([&] { memo_.memo_refutes_captured_mate_reads += solver.TotalReads(); });
     int returned_len = -1;
     {
       const auto drop_scope = n.DoMoveScoped(drop);
       const auto capture_scope = n.DoMoveScoped(capture);
       memo_exact::ReturnPosition returned{n, move_dropped_piece(drop)};
       const auto add_returned_nodes =
-          Defer([&] { monitor_.AddRolledBack(returned.nodes.load(std::memory_order_relaxed)); });
+          Defer([&] { core_.Monitor().AddRolledBack(returned.nodes.load(std::memory_order_relaxed)); });
       returned_len = solver.Shortest(*returned.node, static_cast<int>(max_len.Len()), /*ret_depth=*/1);
       if (returned_len < 0 || solver.Within(n, returned_len).ok) {
         return false;
@@ -1186,27 +1186,27 @@ bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::k
     }
     return !solver.Exhausted() && solver.Cutoffs() == 0;
   }();
-  interposition_memo_.memo_refutes_captured_mate_cache.emplace(cache_key, refuted);
+  memo_.memo_refutes_captured_mate_cache.emplace(cache_key, refuted);
   return refuted;
 }
 
-bool SearchCore::CapturedPieceShortensMate(Node& n, Move drop, MateLen max_len) {
+bool InterpositionStage::CapturedPieceShortensMate(Node& n, Move drop, MateLen max_len) {
   // 全幅探索なので結果は局面と max_len で決まる。手順構築の回をまたいで同じ打合を読み直さない。
   const std::uint64_t cache_key =
       CaptureDependenceKey(n, drop, MOVE_NONE) ^ (static_cast<std::uint64_t>(max_len.Len()) * 0xff51afd7ed558ccdULL);
-  if (const auto it = interposition_memo_.captured_piece_shortens_mate_cache.find(cache_key);
-      it != interposition_memo_.captured_piece_shortens_mate_cache.end()) {
+  if (const auto it = memo_.captured_piece_shortens_mate_cache.find(cache_key);
+      it != memo_.captured_piece_shortens_mate_cache.end()) {
     return it->second;
   }
-  if (interposition_memo_.captured_piece_shortens_mate_reads >= kPvStageLimit) {
+  if (memo_.captured_piece_shortens_mate_reads >= kPvStageLimit) {
     return false;
   }
-  auto* const thread_nodes = monitor_.ThreadCounter(thread_id_);
+  auto* const thread_nodes = core_.Monitor().ThreadCounter(core_.ThreadId());
   const auto started_nodes = thread_nodes->load(std::memory_order_relaxed);
   const auto rollback_nodes = Defer([&] {
     const auto spent_nodes = thread_nodes->load(std::memory_order_relaxed) - started_nodes;
     thread_nodes->fetch_sub(spent_nodes, std::memory_order_relaxed);
-    monitor_.AddRolledBack(spent_nodes);
+    core_.Monitor().AddRolledBack(spent_nodes);
   });
   const PieceType captured = move_dropped_piece(drop);
   const auto drop_scope = n.DoMoveScoped(drop);
@@ -1225,8 +1225,7 @@ bool SearchCore::CapturedPieceShortensMate(Node& n, Move drop, MateLen max_len) 
   for (const Move capture : captures) {
     const auto capture_scope = n.DoMoveScoped(capture);
     std::uint64_t budget = kPvSmallProbeLimit;
-    const auto count_reads =
-        Defer([&] { interposition_memo_.captured_piece_shortens_mate_reads += kPvSmallProbeLimit - budget; });
+    const auto count_reads = Defer([&] { memo_.captured_piece_shortens_mate_reads += kPvSmallProbeLimit - budget; });
     const int limit = shortest_len.value_or(static_cast<int>(max_len.Len()));
     int len = 0;
     // 初期値の false により、1度も読まないときは詰みなしとして次の捕獲へ進む。
@@ -1252,57 +1251,56 @@ bool SearchCore::CapturedPieceShortensMate(Node& n, Move drop, MateLen max_len) 
     shortest_len = len;
   }
   const bool result = complete && shortens;
-  interposition_memo_.captured_piece_shortens_mate_cache.emplace(cache_key, result);
+  memo_.captured_piece_shortens_mate_cache.emplace(cache_key, result);
   return result;
 }
 
-void SearchCore::InvalidateReturnedProof(Node& n, Move drop, Move capture) {
+void InterpositionStage::InvalidateReturnedProof(Node& n, Move drop, Move capture) {
   const auto drop_scope = n.DoMoveScoped(drop);
   const PieceType captured = raw_type_of(n.Pos().piece_on(to_sq(capture)));
   const auto capture_scope = n.DoMoveScoped(capture);
   n.Pos().steal_hand(captured);
-  InvalidateTtProven(n);
+  core_.InvalidateTtProven(n);
   n.Pos().give_hand(captured);
 }
 
-bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kMemoConfirmsProof>,
-                                    Node& n,
-                                    Move drop,
-                                    Move capture,
-                                    MateLen len) {
+bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kMemoConfirmsProof>,
+                                            Node& n,
+                                            Move drop,
+                                            Move capture,
+                                            MateLen len) {
   const std::uint64_t cache_key =
       CaptureDependenceKey(n, drop, capture) ^ (static_cast<std::uint64_t>(len.Len()) * 0xff51afd7ed558ccdULL);
-  if (const auto it = interposition_memo_.memo_confirms_returned_proof_cache.find(cache_key);
-      it != interposition_memo_.memo_confirms_returned_proof_cache.end()) {
+  if (const auto it = memo_.memo_confirms_returned_proof_cache.find(cache_key);
+      it != memo_.memo_confirms_returned_proof_cache.end()) {
     return it->second;
   }
-  if (interposition_memo_.memo_confirms_returned_proof_reads >= kPvStageLimit) {
+  if (memo_.memo_confirms_returned_proof_reads >= kPvStageLimit) {
     return false;
   }
   const bool confirmed = [&] {
-    auto* const thread_nodes = monitor_.ThreadCounter(thread_id_);
+    auto* const thread_nodes = core_.Monitor().ThreadCounter(core_.ThreadId());
     const auto started_nodes = thread_nodes->load(std::memory_order_relaxed);
     const auto rollback_nodes = Defer([&] {
       const auto spent_nodes = thread_nodes->load(std::memory_order_relaxed) - started_nodes;
       thread_nodes->fetch_sub(spent_nodes, std::memory_order_relaxed);
-      monitor_.AddRolledBack(spent_nodes);
+      core_.Monitor().AddRolledBack(spent_nodes);
     });
-    auto solver = MakeMemoExactSolver(kPvProbeLimit, memo_exact::Rule::kMemo);
-    const auto count_reads =
-        Defer([&] { interposition_memo_.memo_confirms_returned_proof_reads += solver.TotalReads(); });
+    auto solver = core_.MakeMemoExactSolver(kPvProbeLimit, memo_exact::Rule::kMemo);
+    const auto count_reads = Defer([&] { memo_.memo_confirms_returned_proof_reads += solver.TotalReads(); });
     const auto drop_scope = n.DoMoveScoped(drop);
     const auto capture_scope = n.DoMoveScoped(capture);
     return solver.Within(n, static_cast<int>(len.Len())).ok;
   }();
-  interposition_memo_.memo_confirms_returned_proof_cache.emplace(cache_key, confirmed);
+  memo_.memo_confirms_returned_proof_cache.emplace(cache_key, confirmed);
   return confirmed;
 }
 
-bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kVirtualCaptureFree>,
-                                    Node& n,
-                                    Move drop,
-                                    MateLen max_len,
-                                    PvConstructionSession& session) {
+bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kVirtualCaptureFree>,
+                                            Node& n,
+                                            Move drop,
+                                            MateLen max_len,
+                                            PvConstructionSession& session) {
   const auto checker_sq = TryGetCheckerSquare(n);
   if (!checker_sq || !is_drop(drop)) {
     return false;
@@ -1374,25 +1372,25 @@ std::pair<int, int> MemoShortestCapture(Node& n,
 }
 }  // namespace
 
-SearchCore::MemoDropJudgment SearchCore::JudgeDropByMemoDefinition(Node& n,
-                                                                   std::uint64_t key,
-                                                                   Square to,
-                                                                   PieceType captured,
-                                                                   int upper,
-                                                                   PvConstructionSession& session) {
+InterpositionStage::MemoDropJudgment InterpositionStage::JudgeDropByMemoDefinition(Node& n,
+                                                                                   std::uint64_t key,
+                                                                                   Square to,
+                                                                                   PieceType captured,
+                                                                                   int upper,
+                                                                                   PvConstructionSession& session) {
   const std::uint64_t cache_key = key ^ (static_cast<std::uint64_t>(upper) * 0xff51afd7ed558ccdULL) ^
                                   (session.memo_exact_rule == memo_exact::Rule::kMemo ? 0x9e3779b97f4a7c15ULL : 0);
-  auto cached = interposition_memo_.memo_exact_probe_cache.find(cache_key);
-  if (cached == interposition_memo_.memo_exact_probe_cache.end() &&
+  auto cached = memo_.memo_exact_probe_cache.find(cache_key);
+  if (cached == memo_.memo_exact_probe_cache.end() &&
       session.memo_exact_reads < PvWorkBudget::Default(PvLimit::kFallbackShortenNodes)) {
     // 時間で打ち切ると結果が実行ごとに変わるので、読み数だけで打ち切る。
-    auto solver = MakeMemoExactSolver(PvWorkBudget::Default(PvLimit::kNarrowDefenseNodes), session.memo_exact_rule);
+    auto solver =
+        core_.MakeMemoExactSolver(PvWorkBudget::Default(PvLimit::kNarrowDefenseNodes), session.memo_exact_rule);
     const auto [memo_len, returned_len] = MemoShortestCapture(n, to, captured, upper, solver);
     session.memo_exact_reads += solver.TotalReads();
-    cached = interposition_memo_.memo_exact_probe_cache.emplace(cache_key, std::pair{memo_len, returned_len}).first;
+    cached = memo_.memo_exact_probe_cache.emplace(cache_key, std::pair{memo_len, returned_len}).first;
   }
-  if (cached == interposition_memo_.memo_exact_probe_cache.end() || cached->second.first < 0 ||
-      cached->second.second == -2) {
+  if (cached == memo_.memo_exact_probe_cache.end() || cached->second.first < 0 || cached->second.second == -2) {
     return {};
   }
   const auto [memo_len, returned_len] = cached->second;
@@ -1410,9 +1408,9 @@ SearchCore::MemoDropJudgment SearchCore::JudgeDropByMemoDefinition(Node& n,
   return {false, true};
 }
 
-std::optional<int> SearchCore::MemoNonDropReplyLen(Node& n,
-                                                   const std::vector<ResolveCandidate>& candidates,
-                                                   PvConstructionSession& session) {
+std::optional<int> InterpositionStage::MemoNonDropReplyLen(Node& n,
+                                                           const std::vector<ResolveCandidate>& candidates,
+                                                           PvConstructionSession& session) {
   int longest = -1;
   for (const auto& candidate : candidates) {
     if ((is_drop(candidate.move) && IsInterposition(n, candidate.move)) || candidate.lookup.pn != 0) {
@@ -1422,7 +1420,8 @@ std::optional<int> SearchCore::MemoNonDropReplyLen(Node& n,
       break;
     }
     const auto scope = n.DoMoveScoped(candidate.move);
-    auto solver = MakeMemoExactSolver(PvWorkBudget::Default(PvLimit::kNarrowDefenseNodes), session.memo_exact_rule);
+    auto solver =
+        core_.MakeMemoExactSolver(PvWorkBudget::Default(PvLimit::kNarrowDefenseNodes), session.memo_exact_rule);
     const int len = solver.Shortest(n, static_cast<int>(candidate.lookup.len.Len()));
     session.memo_exact_reads += solver.TotalReads();
     // 返却局面の入れ子を打ち切った読みは短い詰みを見落とし、手数を長く見積もるので下界に使わない。
@@ -1433,48 +1432,48 @@ std::optional<int> SearchCore::MemoNonDropReplyLen(Node& n,
   return longest >= 0 ? std::optional{longest} : std::nullopt;
 }
 
-std::optional<int> SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kMemoLen>,
-                                                  Node& n,
-                                                  Move capture,
-                                                  PieceType captured,
-                                                  int cap,
-                                                  PvConstructionSession& session) {
+std::optional<int> InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kMemoLen>,
+                                                          Node& n,
+                                                          Move capture,
+                                                          PieceType captured,
+                                                          int cap,
+                                                          PvConstructionSession& session) {
   if (session.memo_exact_reads >= PvWorkBudget::Default(PvLimit::kFallbackShortenNodes)) {
     return std::nullopt;
   }
   const auto capture_scope = n.DoMoveScoped(capture);
-  auto solver = MakeMemoExactSolver(PvWorkBudget::Default(PvLimit::kNarrowDefenseNodes), session.memo_exact_rule);
+  auto solver = core_.MakeMemoExactSolver(PvWorkBudget::Default(PvLimit::kNarrowDefenseNodes), session.memo_exact_rule);
   memo_exact::ReturnPosition returned{n, captured};
   const int len = solver.Shortest(*returned.node, cap, /*ret_depth=*/1);
-  monitor_.AddRolledBack(returned.nodes.load(std::memory_order_relaxed));
+  core_.Monitor().AddRolledBack(returned.nodes.load(std::memory_order_relaxed));
   session.memo_exact_reads += solver.TotalReads();
   return len >= 0 ? std::optional{len} : std::nullopt;
 }
 
-bool SearchCore::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kMemoExceeds>,
-                                    Node& n,
-                                    Move capture,
-                                    PieceType captured,
-                                    int len,
-                                    PvConstructionSession& session) {
+bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kMemoExceeds>,
+                                            Node& n,
+                                            Move capture,
+                                            PieceType captured,
+                                            int len,
+                                            PvConstructionSession& session) {
   if (session.memo_exact_reads >= PvWorkBudget::Default(PvLimit::kFallbackShortenNodes)) {
     return false;
   }
   const auto capture_scope = n.DoMoveScoped(capture);
-  auto solver = MakeMemoExactSolver(kPvProbeLimit, session.memo_exact_rule);
+  auto solver = core_.MakeMemoExactSolver(kPvProbeLimit, session.memo_exact_rule);
   memo_exact::ReturnPosition returned{n, captured};
   const int returned_len = solver.Shortest(*returned.node, len, /*ret_depth=*/1);
-  monitor_.AddRolledBack(returned.nodes.load(std::memory_order_relaxed));
+  core_.Monitor().AddRolledBack(returned.nodes.load(std::memory_order_relaxed));
   session.memo_exact_reads += solver.TotalReads();
   return returned_len == -1 && !solver.Exhausted() && solver.Cutoffs() == 0;
 }
 
-bool SearchCore::ProbeCaptureDependentDrops(Node& n,
-                                            const std::vector<ResolveCandidate>& all_candidates,
-                                            bool on_pv,
-                                            PvConstructionSession& session,
-                                            bool include_merged) {
-  if (!on_pv || IsShortenStoppedOrMemoryLimitHit(session)) {
+bool InterpositionStage::ProbeCaptureDependentDrops(Node& n,
+                                                    const std::vector<ResolveCandidate>& all_candidates,
+                                                    bool on_pv,
+                                                    PvConstructionSession& session,
+                                                    bool include_merged) {
+  if (!on_pv || core_.IsShortenStoppedOrMemoryLimitHit(session)) {
     return false;
   }
   // 除去済みの打合も調べるため、全応手を分類し直した複製を見る。
@@ -1497,7 +1496,7 @@ bool SearchCore::ProbeCaptureDependentDrops(Node& n,
     const std::uint64_t key = CaptureDependenceKey(n, drop, capture);
     const MateLen max_len = candidate.fixed_capture->branch_upper - 2;
     const std::uint64_t probe_key = key ^ (static_cast<std::uint64_t>(max_len.Len()) * 0xff51afd7ed558ccdULL);
-    if (interposition_memo_.capture_dependent_drops.count(key) != 0 || session.memo_valid_capture_len.count(key) != 0 ||
+    if (memo_.capture_dependent_drops.count(key) != 0 || session.memo_valid_capture_len.count(key) != 0 ||
         !session.capture_dependence_probes.insert(probe_key).second) {
       continue;
     }
@@ -1508,12 +1507,12 @@ bool SearchCore::ProbeCaptureDependentDrops(Node& n,
     // 全応手で数えた手数はメモ定義の手数の上界、合駒を全て省いた手数は下界になる。
     // 捕獲後の上界より、取り駒を返した局面の下界が長いときだけ取った駒が詰みを短くすると言える。
     // この全幅探索の局面数は短縮の予算から戻す。戻さないと、打合が見つからなくても短縮が早く打ち切られる。
-    auto* const thread_nodes = monitor_.ThreadCounter(thread_id_);
+    auto* const thread_nodes = core_.Monitor().ThreadCounter(core_.ThreadId());
     const auto started_nodes = thread_nodes->load(std::memory_order_relaxed);
     const auto rollback_nodes = Defer([&] {
       const auto spent_nodes = thread_nodes->load(std::memory_order_relaxed) - started_nodes;
       thread_nodes->fetch_sub(spent_nodes, std::memory_order_relaxed);
-      monitor_.AddRolledBack(spent_nodes);
+      core_.Monitor().AddRolledBack(spent_nodes);
     });
     if (session.memo_exact_probe_active && NonDropReplyLen(n, classified) && !memo_non_drop_len) {
       memo_non_drop_len = MemoNonDropReplyLen(n, classified, session).value_or(-1);
@@ -1572,13 +1571,13 @@ bool SearchCore::ProbeCaptureDependentDrops(Node& n,
     }
     if (session.memo_exact_probe_active && !dependent && upper >= 2) {
       // メモ定義で有効合とした打合は、この構築の memo_valid_capture_len だけに残す。
-      // interposition_memo_.capture_dependent_drops は構築をまたいで残り、他の構築で手数を持たない有効合になる。
+      // memo_.capture_dependent_drops は構築をまたいで残り、他の構築で手数を持たない有効合になる。
       const int memo_upper = captured_len ? upper : upper + kMemoExactProbeBeyondTtPlies;
       const auto memo = JudgeDropByMemoDefinition(n, key, to_sq(drop), captured, memo_upper, session);
       found_any |= memo.valid || memo.invalid_len_shortened;
     }
     if (dependent) {
-      interposition_memo_.capture_dependent_drops.insert(key);
+      memo_.capture_dependent_drops.insert(key);
       found_any = true;
     }
   }
@@ -1592,7 +1591,7 @@ bool SearchCore::ProbeCaptureDependentDrops(Node& n,
   return found_any;
 }
 
-bool SearchCore::JudgeVirtualValidDropByMemoDefinition(Node& n, Move drop, PvConstructionSession& session) {
+bool InterpositionStage::JudgeVirtualValidDropByMemoDefinition(Node& n, Move drop, PvConstructionSession& session) {
   const int horizon = session.memo_capture_mate_horizon;
   const int upper = horizon - static_cast<int>(n.GetDepth()) - 2;
   const std::uint64_t key = CaptureDependenceKey(n, drop, MOVE_NONE);
@@ -1602,15 +1601,15 @@ bool SearchCore::JudgeVirtualValidDropByMemoDefinition(Node& n, Move drop, PvCon
     return false;
   }
   // 局面数は短縮の予算から戻す(ProbeCaptureDependentDrops と同じ)。
-  auto* const thread_nodes = monitor_.ThreadCounter(thread_id_);
+  auto* const thread_nodes = core_.Monitor().ThreadCounter(core_.ThreadId());
   const auto started_nodes = thread_nodes->load(std::memory_order_relaxed);
   const auto rollback_nodes = Defer([&] {
     const auto spent_nodes = thread_nodes->load(std::memory_order_relaxed) - started_nodes;
     thread_nodes->fetch_sub(spent_nodes, std::memory_order_relaxed);
-    monitor_.AddRolledBack(spent_nodes);
+    core_.Monitor().AddRolledBack(spent_nodes);
   });
   const auto drop_scope = n.DoMoveScoped(drop);
-  auto solver = MakeMemoExactSolver(PvWorkBudget::Default(PvLimit::kNarrowDefenseNodes), session.memo_exact_rule);
+  auto solver = core_.MakeMemoExactSolver(PvWorkBudget::Default(PvLimit::kNarrowDefenseNodes), session.memo_exact_rule);
   solver.SetCaptureMateHorizon(horizon);
   Move capture = MOVE_NONE;
   const auto [memo_len, returned_len] =
@@ -1623,13 +1622,13 @@ bool SearchCore::JudgeVirtualValidDropByMemoDefinition(Node& n, Move drop, PvCon
   return true;
 }
 
-bool SearchCore::ProbeInterpositionDrops(Node& n,
-                                         const std::vector<ResolveCandidate>& candidates,
-                                         const std::vector<ResolveCandidate>& all_candidates,
-                                         bool on_pv,
-                                         PvConstructionSession& session) {
+bool InterpositionStage::ProbeInterpositionDrops(Node& n,
+                                                 const std::vector<ResolveCandidate>& candidates,
+                                                 const std::vector<ResolveCandidate>& all_candidates,
+                                                 bool on_pv,
+                                                 PvConstructionSession& session) {
   // 後の確認は all_candidates の写しを分類し直すので、前の確認の後に呼出側で分類し直さなくてよい。
-  const bool virtual_capture_mate = ProbeVirtualCaptureDrops(n, candidates, on_pv, session);
+  const bool virtual_capture_mate = core_.ProbeVirtualCaptureDrops(n, candidates, on_pv, session);
   const bool capture_dependent = ProbeCaptureDependentDrops(n, all_candidates, on_pv, session);
   return virtual_capture_mate || capture_dependent;
 }
@@ -1641,8 +1640,8 @@ using StateSet = std::unordered_set<PvValidationState, PvValidationStateHash>;
 /// 子を写し終えた局面だけを書くので、通常TTに書いた詰みは通常TTの中で辿れる。
 class DetourProofExporter {
  public:
-  DetourProofExporter(SearchCore& main_core,
-                      SearchCore& private_core,
+  DetourProofExporter(PvCorePort& main_core,
+                      PvCorePort& private_core,
                       tt::TranspositionTable& private_tt,
                       Node& n,
                       std::uint64_t max_states,
@@ -1729,8 +1728,8 @@ class DetourProofExporter {
     return true;
   }
 
-  SearchCore& main_core_;
-  SearchCore& private_core_;
+  PvCorePort& main_core_;
+  PvCorePort& private_core_;
   tt::TranspositionTable& private_tt_;
   Node& n_;
   std::uint64_t max_states_;
@@ -1742,7 +1741,7 @@ class DetourProofExporter {
 };
 
 /// OR `n` の通常TTの証明で、経路へ戻らない最も短い子。無ければ MOVE_NONE。
-Move ShortestProofChild(SearchCore& core, Node& n) {
+Move ShortestProofChild(PvCorePort& core, Node& n) {
   const auto children = detail::CollectProofChildren(core, n);
   if (children.broken) {
     return MOVE_NONE;
@@ -1764,9 +1763,9 @@ struct ProvenDefenses {
 };
 
 /// AND `n` の通常TTで証明済みの応手のうち最長のものと次点。
-ProvenDefenses LongestProvenDefense(SearchCore& core, Node& n) {
+ProvenDefenses LongestProvenDefense(PvCorePort& core, Node& n) {
   ProvenDefenses out;
-  const ScopedExpansion scope{core, n, VisitState::kRevisited, MateLen::MaxLen(), ExactLenTag{}};
+  const ScopedPortExpansion scope{core, n, VisitState::kRevisited, MateLen::MaxLen()};
   const auto view = core.GetTopExpansion().GetView();
   for (std::uint32_t i = 0; i < view.Size(); ++i) {
     const auto result = view.GetResult(i);
@@ -1794,10 +1793,10 @@ MateLen ProvenLen(tt::TranspositionTable& tt, const Node& n) {
 }
 }  // namespace
 
-DetourResolveStats SearchCore::ResolveInterpositionDetours(Node& n) {
+DetourResolveStats InterpositionStage::ResolveInterpositionDetours(Node& n) {
   DetourResolveStats stats;
   // 64手差の応手を持てない短い詰みでは辿らない。辿るだけでも1手詰めの判定で node を使う。
-  if (ProvenLen(tt_, n) <= MateLen{kWideDefenseMinGap}) {
+  if (ProvenLen(core_.Tt(), n) <= MateLen{kWideDefenseMinGap}) {
     return stats;
   }
   auto budget = PvWorkBudget::Share::PerRun(PvWorkBudget::Get(PvLimit::kDetourNodes),
@@ -1843,7 +1842,7 @@ DetourResolveStats SearchCore::ResolveInterpositionDetours(Node& n) {
   StateSet solved;
   // AND の次の手。迂回を解き直したときは、写した証明で応手の手数が変わるので同じ AND を引き直す(nullopt)。
   const auto next_of_and = [&]() -> std::optional<Move> {
-    const auto [longest, longest_len, second, second_len, proven] = LongestProvenDefense(*this, n);
+    const auto [longest, longest_len, second, second_len, proven] = LongestProvenDefense(core_, n);
     if (longest == MOVE_NONE || n.RepetitionStartOrInferiorAfter(longest)) {
       return MOVE_NONE;
     }
@@ -1852,7 +1851,7 @@ DetourResolveStats SearchCore::ResolveInterpositionDetours(Node& n) {
       return longest;
     }
     n.DoMove(longest);
-    const Move capture = ShortestProofChild(*this, n);
+    const Move capture = ShortestProofChild(core_, n);
     n.UndoMove();
     if (IsInterpositionDetour(n, longest, longest_len, second_len, capture)) {
       solved.insert(after);
@@ -1870,12 +1869,12 @@ DetourResolveStats SearchCore::ResolveInterpositionDetours(Node& n) {
     return longest;
   };
   for (;;) {
-    if (budget.NextNodeLimit() == 0 || n.GetDepth() + 1 >= kMaxDepthFromRoot || ShouldStop()) {
+    if (budget.NextNodeLimit() == 0 || n.GetDepth() + 1 >= kMaxDepthFromRoot || core_.ShouldStop()) {
       break;
     }
     Move next = MOVE_NONE;
     if (n.GetNodeType() == NodeType::kOrNode) {
-      next = ShortestProofChild(*this, n);
+      next = ShortestProofChild(core_, n);
     } else if (const auto move = next_of_and()) {
       next = *move;
     } else {
@@ -1888,16 +1887,16 @@ DetourResolveStats SearchCore::ResolveInterpositionDetours(Node& n) {
   return stats;
 }
 
-void SearchCore::ResolveDetourAfterInterposition(Node& n, PvWorkBudget::Share& budget, DetourResolveStats& stats) {
+void InterpositionStage::ResolveDetourAfterInterposition(Node& n,
+                                                         PvWorkBudget::Share& budget,
+                                                         DetourResolveStats& stats) {
   const std::uint64_t node_limit = budget.NextNodeLimit();
-  const MateLen main_len = ProvenLen(tt_, n);
+  const MateLen main_len = ProvenLen(core_.Tt(), n);
   auto private_tt = std::make_unique<tt::TranspositionTable>();
   private_tt->Resize(kDetourResolveHashMb);
   private_tt->NewSearch();
   RootMoves private_moves;
-  auto private_core = std::make_unique<SearchCore>(monitor_, *private_tt, private_moves, thread_id_, false, false,
-                                                   pv_construction_iteration_, enable_pv_redundant_interposition_);
-  private_core->InheritPvSettings(*this);
+  const auto private_core = core_.MakePrivateCore(*private_tt, private_moves);
   std::uint64_t spent = 0;
   const auto proof = private_core->SearchWithinNodes(n, node_limit, &spent, MateLen::MaxLen());
   budget.start_nodes += spent;
@@ -1911,7 +1910,7 @@ void SearchCore::ResolveDetourAfterInterposition(Node& n, PvWorkBudget::Share& b
   if (shorter) {
     ++stats.proven;
     private_tt->Store(n, *proof);
-    DetourProofExporter exporter{*this, *private_core, *private_tt, n, node_limit};
+    DetourProofExporter exporter{core_, *private_core, *private_tt, n, node_limit};
     exported = exporter.Run();
     stored = exporter.Stored();
     stats.exported += exported ? 1 : 0;

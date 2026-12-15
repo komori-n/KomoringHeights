@@ -8,8 +8,8 @@
 #include <gtest/gtest.h>
 
 #include "komori/common/defer.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
 #include "komori/search/core/search_core.hpp"
-#include "komori/search/core/search_core_internal.hpp"
 #include "komori/search/pv/certificate/interposition_certificate.hpp"
 #include "komori/search/pv/certificate/proof_certificate_reader.hpp"
 #include "komori/search/pv/certificate/selection_compare.hpp"
@@ -106,7 +106,7 @@ class SearchCorePvLookupTest : public testing::Test {
     request.hash_mb = 1;
     request.node_limit = 100000;
     request.unseeded_node_limit = unseeded_nodes;
-    return core_.ProbeCertifiedRepair(n, request, consume);
+    return core_.certified_.ProbeCertifiedRepair(n, request, consume);
   }
 
   CertifiedRepairProbe ProbeWithTable(Node& n, MateLen max_len, std::unique_ptr<tt::TranspositionTable> table) {
@@ -115,7 +115,7 @@ class SearchCorePvLookupTest : public testing::Test {
     request.hash_mb = 1;
     request.node_limit = 100000;
     request.certificate_node_limit = 65536;
-    return core_.ProbeCertifiedRepair(n, request, kAlwaysTrue, std::move(table));
+    return core_.certified_.ProbeCertifiedRepair(n, request, kAlwaysTrue, std::move(table));
   }
 
   CertifiedRepairProbe ProbeExistingGuides(Node& n,
@@ -132,7 +132,7 @@ class SearchCorePvLookupTest : public testing::Test {
     request.guide_table = &tt_;
     request.guide_actual_cap = max_len;
     request.independent_leaf = true;
-    return core_.ProbeCertifiedRepair(n, request, consume);
+    return core_.certified_.ProbeCertifiedRepair(n, request, consume);
   }
 
   CertifiedRepairProbe ProbeNormalGuides(Node& n, MateLen max_len, const std::function<bool()>& consume) {
@@ -145,7 +145,7 @@ class SearchCorePvLookupTest : public testing::Test {
     request.guide_table = &tt_;
     request.guide_actual_cap = max_len;
     request.independent_leaf = true;
-    return core_.ProbeCertifiedRepair(n, request, consume);
+    return core_.certified_.ProbeCertifiedRepair(n, request, consume);
   }
 
   void KeepDescendantHints(Node& n,

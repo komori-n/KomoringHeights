@@ -1,4 +1,4 @@
-#include "komori/search/core/narrow_defense_failure_log.hpp"
+#include "komori/search/construct/port/narrow_defense_failure_log.hpp"
 
 #include <gtest/gtest.h>
 

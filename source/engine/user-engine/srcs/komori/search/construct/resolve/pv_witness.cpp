@@ -7,9 +7,9 @@
 #include <utility>
 #include <vector>
 
-#include "komori/search/core/search_core.hpp"
-#include "komori/search/core/search_core_diagnostics.hpp"
-#include "komori/search/core/search_core_internal.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
+#include "komori/search/construct/port/pv_diagnostics.hpp"
+#include "komori/search/construct/resolve/resolve_stage.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/search/pv/certificate/selection_compare.hpp"
 #include "komori/search/pv/resolve/resolve_mate_candidates.hpp"
@@ -61,7 +61,7 @@ bool PvConstructionSession::Consume() {
 
 bool PvConstructionSession::ShouldStop() {
   // post_adoption_extra_shorten到達後は新しい延期より保持witnessの再構築を優先する。
-  if (shorten_budget_active && PvWorkBudget::ExtraShorten::Stopped(core.monitor_.NodeCount())) {
+  if (shorten_budget_active && PvWorkBudget::ExtraShorten::Stopped(core.Monitor().NodeCount())) {
     witness_reconstruct_due = true;
     shorten_limit_hit = true;
     return true;
@@ -93,13 +93,13 @@ bool PvConstructionSession::ShouldStop() {
     return true;
   }
   if (shorten_budget_active && refinement.shorten_reconstruct_node_end &&
-      core.monitor_.NodeCount() >= *refinement.shorten_reconstruct_node_end) {
+      core.Monitor().NodeCount() >= *refinement.shorten_reconstruct_node_end) {
     refinement.certified_frontier_reconstruct_due = true;
     shorten_limit_hit = true;
     return true;
   }
   // pendingは上限に達するまで通常の証拠取得を妨げない。
-  if (shorten_pending_slice && shorten_pending_slice->Reached(core.monitor_.NodeCount(), stats.shorten_search_calls)) {
+  if (shorten_pending_slice && shorten_pending_slice->Reached(core.Monitor().NodeCount(), stats.shorten_search_calls)) {
     shorten_slice_limit_hit = true;
     return true;
   }
@@ -107,7 +107,7 @@ bool PvConstructionSession::ShouldStop() {
   if (shorten_slice_limit_hit) {
     return true;
   }
-  if (shorten_slice && shorten_slice->Reached(core.monitor_.NodeCount(), stats.shorten_search_calls)) {
+  if (shorten_slice && shorten_slice->Reached(core.Monitor().NodeCount(), stats.shorten_search_calls)) {
     shorten_slice_limit_hit = true;
     return true;
   }
@@ -257,15 +257,15 @@ bool VisitExactParentEntry(const Node& n,
 }
 }  // namespace
 
-RedundantInterpositionRemovalResult SearchCore::OrderAndCandidates(Node& n,
-                                                                   const std::vector<ResolveCandidate>& source,
-                                                                   std::vector<ResolveCandidate>& ordered,
-                                                                   PvConstructionSession& session,
-                                                                   bool restore_materialized) {
+RedundantInterpositionRemovalResult ResolveStage::OrderAndCandidates(Node& n,
+                                                                     const std::vector<ResolveCandidate>& source,
+                                                                     std::vector<ResolveCandidate>& ordered,
+                                                                     PvConstructionSession& session,
+                                                                     bool restore_materialized) {
   ordered = source;
-  const std::uint64_t virtual_search_start_nodes = monitor_.NodeCount();
-  MarkInvalidInterpositions(n, ordered, session);
-  if (monitor_.NodeCount() != virtual_search_start_nodes) {
+  const std::uint64_t virtual_search_start_nodes = core_.Monitor().NodeCount();
+  interposition_.MarkInvalidInterpositions(n, ordered, session);
+  if (core_.Monitor().NodeCount() != virtual_search_start_nodes) {
     AdvanceTtWitnessEpoch(session);
   }
   if (restore_materialized) {
@@ -275,10 +275,10 @@ RedundantInterpositionRemovalResult SearchCore::OrderAndCandidates(Node& n,
   return RemoveRedundantInterpositions(ordered, &session.stats);
 }
 
-std::optional<MateResolution> SearchCore::ReadCompletePvChainCached(Node& n,
-                                                                    const LookupEntry& expected_lookup,
-                                                                    PvConstructionSession& session) {
-  if (strict_display_.reconstruct) {
+std::optional<MateResolution> ResolveStage::ReadCompletePvChainCached(Node& n,
+                                                                      const LookupEntry& expected_lookup,
+                                                                      PvConstructionSession& session) {
+  if (core_.StrictDisplayReconstructing()) {
     return std::nullopt;  // 局所max_lenの短い省略chainで、元上界内のstrict seedを隠さない。
   }
   const CompleteChainReadKey key{n.BoardKey(), n.OrHand(), expected_lookup.hand, expected_lookup.len,
@@ -289,7 +289,7 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChainCached(Node& n,
 
   auto result = ReadCompletePvChain(n, expected_lookup, session);
   if (result) {
-  } else if (!ShouldStop() && !session.complete_chain_rejected &&
+  } else if (!core_.ShouldStop() && !session.complete_chain_rejected &&
              (session.complete_chain_failures.size() < kPvTableCapacity ||
               session.complete_chain_failures.find(key) != session.complete_chain_failures.end())) {
     session.complete_chain_failures.insert(key);
@@ -299,9 +299,9 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChainCached(Node& n,
 
 // p99 しきい値導入時点で超過している既存関数 (複雑度=142, lines=290, statements=239, nest=6)。分割は行わない。
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
-std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
-                                                              const LookupEntry& expected_lookup,
-                                                              PvConstructionSession& session) {
+std::optional<MateResolution> ResolveStage::ReadCompletePvChain(Node& n,
+                                                                const LookupEntry& expected_lookup,
+                                                                PvConstructionSession& session) {
   // 修復再帰中の監査抑制を、復帰後の別contextへ持ち越さない。
   const bool previous_audit_suspended = session.complete_chain_selection_audit_suspended;
   const auto audit_context = WitnessContext(n);
@@ -311,10 +311,10 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
                 audit_context) != session.witness.active_complete_chain_selection_repairs.end();
   const auto restore_audit =
       Defer([&] { session.complete_chain_selection_audit_suspended = previous_audit_suspended; });
-  if (ShouldStop()) {
+  if (core_.ShouldStop()) {
     return std::nullopt;
   }
-  if (const auto proof = LookupCertifiedRepairSeed(n, expected_lookup.len)) {
+  if (const auto proof = core_.LookupCertifiedRepairSeed(n, expected_lookup.len)) {
     return proof;
   }
   if (n.GetDepth() >= kMaxDepthFromRoot || expected_lookup.pn != 0 || !expected_lookup.resolved ||
@@ -324,7 +324,7 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
 
   if (expected_lookup.len == MateLen::Zero()) {
     bool found_complete_terminal = false;
-    tt_.ForEachEntry(n, [&](const tt::Context&, const tt::EntrySnapshot& entry, std::size_t) {
+    core_.Tt().ForEachEntry(n, [&](const tt::Context&, const tt::EntrySnapshot& entry, std::size_t) {
       if (entry.IsProven() && entry.GetHand() == expected_lookup.hand && entry.ProvenLen() == MateLen::Zero() &&
           entry.Unused() == expected_lookup.unused && entry.IsPvChainComplete()) {
         found_complete_terminal = true;
@@ -342,10 +342,10 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
   }
 
   const auto invalidate_stale_complete_chain = [&] {
-    if (ShouldStop() || session.resolve_mate_limit_hit || session.tt_witness_limit_hit) {
+    if (core_.ShouldStop() || session.resolve_mate_limit_hit || session.tt_witness_limit_hit) {
       return;
     }
-    if (tt_.ClearPvChainComplete(n, expected_lookup.hand, expected_lookup.len, expected_lookup.unused)) {
+    if (core_.Tt().ClearPvChainComplete(n, expected_lookup.hand, expected_lookup.len, expected_lookup.unused)) {
       session.complete_chain_invalidated = true;
       AdvanceTtWitnessEpoch(session);
     }
@@ -357,7 +357,7 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
     if (refreshed_candidates.empty()) {
       return std::nullopt;
     }
-    LookupResolveCandidatesFromTt(n, refreshed_candidates, session);
+    core_.LookupResolveCandidatesFromTt(n, refreshed_candidates, session);
     const auto repaired = std::find_if(refreshed_candidates.begin(), refreshed_candidates.end(),
                                        [&](const ResolveCandidate& candidate) { return candidate.move == move; });
     if (repaired == refreshed_candidates.end()) {
@@ -407,13 +407,13 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
       return std::nullopt;
     }
     if (expected_lookup.hand != parent_update.hand &&
-        tt_.ClearPvChainComplete(n, expected_lookup.hand, expected_lookup.len, expected_lookup.unused)) {
+        core_.Tt().ClearPvChainComplete(n, expected_lookup.hand, expected_lookup.len, expected_lookup.unused)) {
       session.complete_chain_invalidated = true;
     }
-    StoreNodeValue(n, move, parent_update, /*pv_chain_complete=*/true,
-                   /*replace_complete=*/true);
+    core_.StoreNodeValue(n, move, parent_update, /*pv_chain_complete=*/true,
+                         /*replace_complete=*/true);
     AdvanceTtWitnessEpoch(session);
-    TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+    TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
     return resolution;
   };
 
@@ -426,7 +426,7 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
       session.complete_chain_rejected = true;
       return std::nullopt;
     }
-    LookupResolveCandidatesFromTt(n, candidates, session);
+    core_.LookupResolveCandidatesFromTt(n, candidates, session);
 
     std::optional<Move> selected_move;
     if (n.GetNodeType() == NodeType::kOrNode) {
@@ -471,8 +471,8 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
           if (repaired) {
             repaired_parent = reconstruct_parent(selected->move, selected->lookup, selected->witness);
           }
-          if (!repaired_parent && !ShouldStop() && !session.resolve_mate_limit_hit && !session.tt_witness_limit_hit &&
-              !session.complete_chain_rejected) {
+          if (!repaired_parent && !core_.ShouldStop() && !session.resolve_mate_limit_hit &&
+              !session.tt_witness_limit_hit && !session.complete_chain_rejected) {
             // 選択監査で食い違った古い完成鎖の印を落としてから再構築し、新しい完成鎖で置換できるようにする。
             invalidate_stale_complete_chain();
             repaired_parent = n.GetNodeType() == NodeType::kOrNode
@@ -485,8 +485,8 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
           if (selected_move && n.GetNodeType() == NodeType::kAndNode && session.repair_scope &&
               repaired_parent->has_witness && repaired_parent->witness &&
               repaired_parent->witness->GetMove() == *selected_move &&
-              SamePvProof(old_update, repaired_parent->update) && !ShouldStop() && !session.resolve_mate_limit_hit &&
-              !session.tt_witness_limit_hit) {
+              SamePvProof(old_update, repaired_parent->update) && !core_.ShouldStop() &&
+              !session.resolve_mate_limit_hit && !session.tt_witness_limit_hit) {
             auto witness = MakePvMemoryOwned<PvWitnessNode>(sizeof(PvWitnessNode) + 96, *repaired_parent->witness);
             if (!witness) {
               return std::nullopt;
@@ -505,7 +505,7 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
           if (repaired_parent->update.len < old_update.len) {
             ++session.shortened_complete_proofs;
           }
-          TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+          TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
           return repaired_parent;
         }
         invalidate_stale_complete_chain();
@@ -521,11 +521,11 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
   bool child_repair_failed = false;
   {
     const auto move_scope = n.DoMoveScoped(parent_record->move);
-    child_lookup = LookupCompletePvEntry(n, expected_lookup.len - 1);
+    child_lookup = core_.LookupCompletePvEntry(n, expected_lookup.len - 1);
     if (child_lookup) {
       child_result = ReadCompletePvChain(n, *child_lookup, session);
     }
-    if (!child_result && !session.complete_chain_rejected && !ShouldStop()) {
+    if (!child_result && !session.complete_chain_rejected && !core_.ShouldStop()) {
       child_result = n.GetNodeType() == NodeType::kOrNode ? ResolveMateOr(n, expected_lookup.len - 1, session, true)
                                                           : ResolveMateAnd(n, expected_lookup.len - 1, session, true);
       if (!child_result) {
@@ -544,7 +544,7 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
   if (!child_lookup || !IsSameNodeValue(child_result->update, *child_lookup)) {
     if (const auto reconstructed =
             reconstruct_parent(parent_record->move, child_result->update, child_result->witness)) {
-      TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+      TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
       return reconstructed;
     }
     std::optional<MateResolution> reconstructed;
@@ -559,14 +559,14 @@ std::optional<MateResolution> SearchCore::ReadCompletePvChain(Node& n,
       ++session.stats.complete_chain_local_repair_failures;
       session.complete_chain_rejected = true;
     }
-    TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+    TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
     return reconstructed;
   }
-  TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+  TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
   return PrependPvWitness(n, expected_lookup, parent_record->move, child_result->witness);
 }
 
-bool SearchCore::ReadPvWitnessThroughCandidate(Node& n, ResolveCandidate& candidate, PvConstructionSession& session) {
+bool ResolveStage::ReadPvWitnessThroughCandidate(Node& n, ResolveCandidate& candidate, PvConstructionSession& session) {
   if (candidate.has_witness) {
     return true;
   }
@@ -594,7 +594,7 @@ bool SearchCore::ReadPvWitnessThroughCandidate(Node& n, ResolveCandidate& candid
     const auto move_scope = n.DoMoveScoped(candidate.move);
     const std::size_t repetition_mark = n.BeginRepetitionScope();
     child_result = ReadPvWitnessFromTtImpl(n, candidate.lookup.len, session);
-    if (!child_result && !ShouldStop() && !session.resolve_mate_limit_hit && !session.tt_witness_limit_hit) {
+    if (!child_result && !core_.ShouldStop() && !session.resolve_mate_limit_hit && !session.tt_witness_limit_hit) {
       fallback_ran = true;
       child_result = parent_type == NodeType::kOrNode ? ResolveMateAnd(n, candidate.lookup.len, session, true)
                                                       : ResolveMateOr(n, candidate.lookup.len, session, true);
@@ -603,7 +603,7 @@ bool SearchCore::ReadPvWitnessThroughCandidate(Node& n, ResolveCandidate& candid
   }
   if (!child_result || !child_result->has_witness) {
     // 停止や予算切れ、子より浅い祖先との千日手による失敗は子の性質ではないので記録しない。
-    if (fallback_ran && !ShouldStop() && !session.resolve_mate_limit_hit && !session.tt_witness_limit_hit &&
+    if (fallback_ran && !core_.ShouldStop() && !session.resolve_mate_limit_hit && !session.tt_witness_limit_hit &&
         !depends_on_ancestors) {
       session.tt_witness_through_failures.insert(through_key);
     }
@@ -623,26 +623,26 @@ bool SearchCore::ReadPvWitnessThroughCandidate(Node& n, ResolveCandidate& candid
   return true;
 }
 
-std::optional<MateResolution> SearchCore::ReadPvWitnessFromTt(Node& n, MateLen len, PvConstructionSession& session) {
+std::optional<MateResolution> ResolveStage::ReadPvWitnessFromTt(Node& n, MateLen len, PvConstructionSession& session) {
   session.tt_witness_materialized_lookups.clear();
   return ReadPvWitnessFromTtImpl(n, len, session);
 }
 
 // p99 しきい値導入時点で超過している既存関数 (lines=222, statements=200)。分割は行わない。
 // NOLINTNEXTLINE(readability-function-size)
-std::optional<MateResolution> SearchCore::ReadPvWitnessFromTtImpl(Node& n,
-                                                                  MateLen len,
-                                                                  PvConstructionSession& session) {
+std::optional<MateResolution> ResolveStage::ReadPvWitnessFromTtImpl(Node& n,
+                                                                    MateLen len,
+                                                                    PvConstructionSession& session) {
   if (session.TtWitnessReadsExhausted()) {
     session.tt_witness_limit_hit = true;
     return std::nullopt;
   }
   ++session.stats.tt_witness_read_calls;
-  if (ShouldStop() || n.GetDepth() >= kMaxDepthFromRoot || len < MateLen::Zero()) {
+  if (core_.ShouldStop() || n.GetDepth() >= kMaxDepthFromRoot || len < MateLen::Zero()) {
     return std::nullopt;
   }
 
-  if (const auto proof = LookupCertifiedRepairSeed(n, len)) {
+  if (const auto proof = core_.LookupCertifiedRepairSeed(n, len)) {
     return proof;
   }
 
@@ -657,10 +657,10 @@ std::optional<MateResolution> SearchCore::ReadPvWitnessFromTtImpl(Node& n,
   }
   TtWitnessReadScope read_scope{session, key};
 
-  if (const auto complete_lookup = LookupCompletePvEntry(n, len, /*exact_len=*/false)) {
+  if (const auto complete_lookup = core_.LookupCompletePvEntry(n, len, /*exact_len=*/false)) {
     if (const auto complete = ReadCompletePvChainCached(n, *complete_lookup, session)) {
       read_scope.Succeed();
-      TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+      TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
       return complete;
     }
     if (session.complete_chain_rejected) {
@@ -671,10 +671,10 @@ std::optional<MateResolution> SearchCore::ReadPvWitnessFromTtImpl(Node& n,
 
   if (len == MateLen::Zero() && IsTerminalMateNode(n)) {
     const NodeValue update = MakeTerminalEntry(n, /*proof_by_invalid_drop=*/false);
-    StoreNodeValue(n, MOVE_NONE, update, /*pv_chain_complete=*/true);
+    core_.StoreNodeValue(n, MOVE_NONE, update, /*pv_chain_complete=*/true);
     AdvanceTtWitnessEpoch(session);
     read_scope.Succeed();
-    TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+    TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
     return MakeTerminalResolution(update);
   }
 
@@ -682,11 +682,11 @@ std::optional<MateResolution> SearchCore::ReadPvWitnessFromTtImpl(Node& n,
   if (candidates.empty()) {
     return std::nullopt;
   }
-  LookupResolveCandidatesFromTt(n, candidates, session);
+  core_.LookupResolveCandidatesFromTt(n, candidates, session);
 
   if (n.GetNodeType() == NodeType::kOrNode) {
     Move previous_selected_move = MOVE_NONE;
-    while (!ShouldStop()) {
+    while (!core_.ShouldStop()) {
       SortResolveCandidates(candidates, PreferTtPvOrCandidate);
       const auto selected = std::find_if(candidates.begin(), candidates.end(), [&](const ResolveCandidate& candidate) {
         return !candidate.witness_missing && candidate.lookup.pn == 0 &&
@@ -727,37 +727,37 @@ std::optional<MateResolution> SearchCore::ReadPvWitnessFromTtImpl(Node& n,
       if (!resolution.has_witness) {
         return std::nullopt;
       }
-      StoreNodeValue(n, selected->move, update, /*pv_chain_complete=*/true);
+      core_.StoreNodeValue(n, selected->move, update, /*pv_chain_complete=*/true);
       AdvanceTtWitnessEpoch(session);
       read_scope.Succeed();
-      TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+      TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
       return resolution;
     }
     return std::nullopt;
   }
 
   const MateLen child_max_len = len > MateLen::Zero() ? len - 1 : MateLen::Zero();
-  const std::uint64_t search_start_nodes = monitor_.NodeCount();
-  if (!SearchAndUpdateCandidates(n, candidates, child_max_len, session)) {
-    if (monitor_.NodeCount() != search_start_nodes) {
+  const std::uint64_t search_start_nodes = core_.Monitor().NodeCount();
+  if (!core_.SearchAndUpdateCandidates(n, candidates, child_max_len, session)) {
+    if (core_.Monitor().NodeCount() != search_start_nodes) {
       AdvanceTtWitnessEpoch(session);
     }
     return std::nullopt;
   }
-  if (monitor_.NodeCount() != search_start_nodes) {
+  if (core_.Monitor().NodeCount() != search_start_nodes) {
     AdvanceTtWitnessEpoch(session);
   }
 
   Move previous_selected_move = MOVE_NONE;
-  while (!ShouldStop()) {
+  while (!core_.ShouldStop()) {
     std::vector<ResolveCandidate> ordered_candidates;
     auto removal = OrderAndCandidates(n, candidates, ordered_candidates, session, /*restore_materialized=*/true);
     if (ordered_candidates.empty()) {
       const NodeValue update = MakeTerminalEntry(n, removal.invalid_drop_removed);
-      StoreNodeValue(n, MOVE_NONE, update, /*pv_chain_complete=*/true);
+      core_.StoreNodeValue(n, MOVE_NONE, update, /*pv_chain_complete=*/true);
       AdvanceTtWitnessEpoch(session);
       read_scope.Succeed();
-      TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+      TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
       return MakeTerminalResolution(update);
     }
 
@@ -798,10 +798,10 @@ std::optional<MateResolution> SearchCore::ReadPvWitnessFromTtImpl(Node& n,
       removal = refreshed_removal;
       if (ordered_candidates.empty()) {
         const NodeValue update = MakeTerminalEntry(n, refreshed_removal.invalid_drop_removed);
-        StoreNodeValue(n, MOVE_NONE, update, /*pv_chain_complete=*/true);
+        core_.StoreNodeValue(n, MOVE_NONE, update, /*pv_chain_complete=*/true);
         AdvanceTtWitnessEpoch(session);
         read_scope.Succeed();
-        TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+        TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
         return MakeTerminalResolution(update);
       }
       const auto refreshed_selected =
@@ -827,21 +827,21 @@ std::optional<MateResolution> SearchCore::ReadPvWitnessFromTtImpl(Node& n,
     if (!resolution.has_witness) {
       return std::nullopt;
     }
-    StoreNodeValue(n, selected->move, update, /*pv_chain_complete=*/true);
+    core_.StoreNodeValue(n, selected->move, update, /*pv_chain_complete=*/true);
     AdvanceTtWitnessEpoch(session);
     read_scope.Succeed();
-    TracePvRootReturn(reporter_, pv_env_, n, __func__, __LINE__);
+    TracePvRootReturn(core_.Reporter(), core_.Env(), n, __func__, __LINE__);
     return resolution;
   }
   return std::nullopt;
 }
 
-std::optional<SearchCore::ExactParentRecord> SearchCore::LookupCompleteExactParentRecord(
+std::optional<ResolveStage::ExactParentRecord> ResolveStage::LookupCompleteExactParentRecord(
     const Node& n,
     const LookupEntry& expected_lookup) const {
   std::optional<Move> parent_move;
   bool ambiguous_move = false;
-  tt_.ForEachEntry(n, [&](const tt::Context& context, const tt::EntrySnapshot& entry, std::size_t) {
+  core_.Tt().ForEachEntry(n, [&](const tt::Context& context, const tt::EntrySnapshot& entry, std::size_t) {
     return VisitExactParentEntry(n, expected_lookup, context, entry, parent_move, ambiguous_move,
                                  /*require_complete=*/true);
   });
@@ -851,15 +851,16 @@ std::optional<SearchCore::ExactParentRecord> SearchCore::LookupCompleteExactPare
   return ExactParentRecord{expected_lookup, *parent_move};
 }
 
-std::optional<SearchCore::ExactParentRecord> SearchCore::LookupExactParentRecord(const Node& n, MateLen max_len) const {
-  const auto parent_lookup = LookupBestEntry(n);
+std::optional<ResolveStage::ExactParentRecord> ResolveStage::LookupExactParentRecord(const Node& n,
+                                                                                     MateLen max_len) const {
+  const auto parent_lookup = core_.LookupBestEntry(n);
   if (!parent_lookup || parent_lookup->pn != 0 || parent_lookup->len != max_len) {
     return std::nullopt;
   }
 
   std::optional<Move> parent_move;
   bool ambiguous_move = false;
-  tt_.ForEachEntry(n, [&](const tt::Context& context, const tt::EntrySnapshot& entry, std::size_t) {
+  core_.Tt().ForEachEntry(n, [&](const tt::Context& context, const tt::EntrySnapshot& entry, std::size_t) {
     return VisitExactParentEntry(n, *parent_lookup, context, entry, parent_move, ambiguous_move,
                                  /*require_complete=*/false);
   });

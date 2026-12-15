@@ -247,7 +247,7 @@ ifneq (,$(findstring clang++,$(COMPILER)))
 			OPENMP = -fopenmp=libgomp
 			OPENMP_LDFLAGS =
 		else
-			# Other (normal clang++/libomp env)
+			# Other (normal clang++/libomp env; MSYS2 CLANG64 もここを使う)
 			OPENMP = -fopenmp
 			OPENMP_LDFLAGS = -lomp
 		endif
@@ -261,6 +261,8 @@ ifneq (,$(findstring YANEURAOU_ENGINE_NNUE,$(YANEURAOU_EDITION)))
 		BLAS_LDFLAGS = -lopenblas
 		ifeq ($(MSYSTEM),MINGW64)
 			BLAS_CPPFLAGS += -I$(shell cygpath -aw /mingw64/include/OpenBLAS)
+		else ifeq ($(MSYSTEM),CLANG64)
+			BLAS_CPPFLAGS += -I$(shell cygpath -aw /clang64/include/OpenBLAS)
 		endif
 	endif
 
@@ -460,12 +462,12 @@ ifeq ($(YANEURAOU_EDITION),USER_ENGINE)
                engine/user-engine/srcs/komori/search/engine/komoring_heights_fixture.cpp \
                engine/user-engine/srcs/komori/search/core/search_core.cpp \
                engine/user-engine/srcs/komori/search/core/search_core_diagnostics.cpp \
-               engine/user-engine/srcs/komori/search/core/search_core_interposition.cpp \
-               engine/user-engine/srcs/komori/search/core/search_core_certified_probe.cpp \
-               engine/user-engine/srcs/komori/search/core/search_core_certified_repair.cpp \
-               engine/user-engine/srcs/komori/search/core/search_core_shorten.cpp \
-               engine/user-engine/srcs/komori/search/core/search_core_resolve_mate.cpp \
-               engine/user-engine/srcs/komori/search/core/search_core_pv_witness.cpp \
+               engine/user-engine/srcs/komori/search/construct/interposition/interposition_stage.cpp \
+               engine/user-engine/srcs/komori/search/construct/certified/certified_probe.cpp \
+               engine/user-engine/srcs/komori/search/construct/certified/certified_repair.cpp \
+               engine/user-engine/srcs/komori/search/construct/shorten/shorten_stage.cpp \
+               engine/user-engine/srcs/komori/search/construct/resolve/resolve_mate.cpp \
+               engine/user-engine/srcs/komori/search/construct/resolve/pv_witness.cpp \
                engine/user-engine/srcs/komori/search/pv/resolve/resolve_mate_lookup.cpp \
                engine/user-engine/srcs/komori/search/pv/resolve/resolve_mate_candidates.cpp \
                engine/user-engine/srcs/komori/search/pv/certificate/canonical_pool.cpp \

@@ -178,6 +178,13 @@ class ExactSolver {
   }
   ExactSolver(ExactSolver&&) = default;
   ExactSolver& operator=(ExactSolver&&) = default;
+  // 表が数百万件になると解放だけで秒単位かかるので、1件ずつ消して進捗表示を止めない。
+  ~ExactSolver() {
+    if (progress_) {
+      EraseWithProgress(tt_);
+      EraseWithProgress(inv_tt_);
+    }
+  }
 
   /// 規則を変えて読み直す。TT と捕獲の詰みの地平は規則ごとに違うので捨て、読みの上限も最初から数える。
   void SwitchRule(Rule rule) {
@@ -1385,6 +1392,14 @@ class ExactSolver {
       }
       e.min_yes = cap;
       e.best_move = m;
+    }
+  }
+
+  template <class Map>
+  void EraseWithProgress(Map& map) {
+    while (!map.empty()) {
+      map.erase(map.begin());
+      progress_();
     }
   }
 

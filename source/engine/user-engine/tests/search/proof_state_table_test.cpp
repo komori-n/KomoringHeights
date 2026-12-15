@@ -1,4 +1,4 @@
-#include "komori/search/core/proof_state_table.hpp"
+#include "komori/search/construct/port/proof_state_table.hpp"
 
 #include <cstdint>
 #include <map>

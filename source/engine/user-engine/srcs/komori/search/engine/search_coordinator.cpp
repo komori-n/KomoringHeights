@@ -1,5 +1,6 @@
 #include "komori/search/engine/search_coordinator.hpp"
 
+#include <chrono>
 #include <mutex>
 
 #include "komori/common/barrier.hpp"
@@ -9,6 +10,10 @@
 #include "komori/shogi/node.hpp"
 
 namespace komori::search {
+namespace {
+/// 合流待ちで表示の時刻を確認する間隔。
+constexpr std::chrono::milliseconds kProgressPollInterval{50};
+}  // namespace
 
 void SearchCoordinator::SearchSubThread(Node& n, SearchCore& search_core, std::uint32_t /*thread_id*/) {
   task_queue_.Work(n, search_core);
@@ -61,7 +66,11 @@ tt::SearchResult SearchCoordinator::DispatchAll(Node& n, SearchCore& main_core, 
       main_core.SignalSolutionFound();
     }
 
-    barrier.Await();
+    barrier.AwaitPolling(kProgressPollInterval, [&] {
+      // 表示は `main_exp` を読むので、sub thread の `MergeFinal` と排他する。
+      const std::lock_guard lock{merge_mutex};
+      main_core.TickBlockingProgress();
+    });
   }
   main_core.ResetSolutionFound();
   return Accumulate(main_exp.GetView(), n);

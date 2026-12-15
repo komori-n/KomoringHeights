@@ -22,6 +22,20 @@ TEST(MemoExactSolverTest, ReportsProgressOncePerRead) {
   EXPECT_EQ(calls, solver.TotalReads());
 }
 
+// 大きな表の解放は秒単位かかるので、解放中も進捗表示を呼ぶ。
+TEST(MemoExactSolverTest, ReportsProgressWhileReleasingTables) {
+  ::TestNode n{"8k/4R1g2/7L1/7N1/9/9/9/9/K8 b - 1", NodeType::kOrNode};
+  std::uint64_t calls = 0;
+  std::uint64_t reads = 0;
+  {
+    memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
+    solver.SetProgress([&calls] { ++calls; });
+    solver.Shortest(*n, 5);
+    reads = solver.TotalReads();
+  }
+  EXPECT_GT(calls, reads);
+}
+
 TEST(MemoExactSolverTest, StopsAtTableByteLimit) {
   ::TestNode n{"8k/4R1g2/7L1/7N1/9/9/9/9/K8 b - 1", NodeType::kOrNode};
   memo_exact::ExactSolver unlimited{1000000, memo_exact::ExactSolver::Clock::time_point::max()};

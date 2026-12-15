@@ -21,7 +21,7 @@
 #include <usi.h>
 
 #include "komori/common/defer.hpp"
-#include "komori/search/core/search_core_internal.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
 #include "komori/search/engine/pv_fixture.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/search/pv/certificate/completed_owner.hpp"
@@ -166,7 +166,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
       request.certificate_node_limit = 256;
       request.guide_table = &tt_;
       request.guide_actual_cap = MateLen{8};
-      const auto probe = core_->ProbeCertifiedRepair(*n, request, consume);
+      const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, consume);
       EXPECT_TRUE(PvWorkBudget::ExtraShorten::LimitHit(monitor_.NodeCount()));
       EXPECT_TRUE(probe.context_restored);
       EXPECT_EQ(n.Pos().sfen(), before);
@@ -204,7 +204,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.node_limit = 250000;
     request.unseeded_node_limit = 250000;
     request.certificate_node_limit = 256;
-    const auto probe = core_->ProbeCertifiedRepair(
+    const auto probe = core_->certified_.ProbeCertifiedRepair(
         *n, request,
         [&] {
           ++calls;
@@ -616,7 +616,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
   }
 
   bool ReadPvWitnessThroughCandidate(Node& n, ResolveCandidate& candidate, PvConstructionSession& session) {
-    return core_->ReadPvWitnessThroughCandidate(n, candidate, session);
+    return core_->resolve_.ReadPvWitnessThroughCandidate(n, candidate, session);
   }
 
   void CheckCompletedOwnerProbeUsesOnlyTheNewParent() {
@@ -646,7 +646,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.guide_table = &tt_;
     request.guide_actual_cap = MateLen{8};
     request.forced_root_move = move;
-    const auto probe = core_->ProbeCertifiedRepair(*n, request, [&] { return ++calls < 100000; });
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, [&] { return ++calls < 100000; });
     ASSERT_TRUE(probe.completed_owner) << probe.certificate_reason;
     ASSERT_TRUE(probe.certificate);
     EXPECT_TRUE(probe.context_restored);
@@ -688,7 +688,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.guide_table = &tt_;
     request.guide_actual_cap = MateLen{8};
     request.forced_root_move = expected->root->Selected();
-    const auto probe = core_->ProbeCertifiedRepair(*n, request, kAlwaysTrue);
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, kAlwaysTrue);
     ASSERT_TRUE(probe.rule_certificate) << probe.certificate_reason;
     ASSERT_TRUE(probe.completed_owner) << "kind=" << static_cast<int>(probe.rule_certificate->kind)
                                        << " restored=" << probe.context_restored
@@ -762,8 +762,8 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.certificate_node_limit = logical_node_limit;
     request.guide_table = &tt_;
     request.guide_actual_cap = scenario == 1 ? MateLen{31} : MateLen{8};
-    const auto probe =
-        core_->ProbeCertifiedRepair(*n, request, [&] { return scenario != 2 || !PvRuleReplayActivity::Active(); });
+    const auto probe = core_->certified_.ProbeCertifiedRepair(
+        *n, request, [&] { return scenario != 2 || !PvRuleReplayActivity::Active(); });
     EXPECT_TRUE(probe.context_restored);
     EXPECT_EQ(n->Pos().sfen(), before);
     EXPECT_GT(probe.certificate_owner_fresh_nodes, 0U);
@@ -833,7 +833,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     native_request.unseeded_node_limit = 250000;
     native_request.certificate_node_limit = 131072;
     native_request.actual_cap_override = MateLen{6};
-    const auto native = core_->ProbeCertifiedRepair(n, native_request, consume);
+    const auto native = core_->certified_.ProbeCertifiedRepair(n, native_request, consume);
     ASSERT_TRUE(native.certificate) << native.certificate_reason;
     PvActualHandAdjustedStatus hand_adjusted_status;
     const auto hand_adjusted = RecordPvHandAdjustedActualProof(n, native.certificate->root, BISHOP, MateLen{6}, consume,
@@ -858,7 +858,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
       n.Pos().steal_hand(BISHOP);
       const auto restore_hand = Defer([&] { n.Pos().give_hand(BISHOP); });
       const auto adjusted_sfen = n.Pos().sfen();
-      const auto adjusted = core_->ProbeCertifiedRepair(n, native_request, consume);
+      const auto adjusted = core_->certified_.ProbeCertifiedRepair(n, native_request, consume);
       ASSERT_TRUE(adjusted.certificate) << adjusted.certificate_reason;
       EXPECT_LE(adjusted.certificate->resolution.update.len, MateLen{6});
       EXPECT_TRUE(adjusted.context_restored);
@@ -881,7 +881,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
       base_request.unseeded_node_limit = 250000;
       base_request.certificate_node_limit = 131072;
       base_request.actual_cap_override = expected_h;
-      const auto base = core_->ProbeCertifiedRepair(n, base_request, consume);
+      const auto base = core_->certified_.ProbeCertifiedRepair(n, base_request, consume);
       ASSERT_TRUE(base.certificate) << base.certificate_reason;
       const auto drop = USI::to_move(n.Pos(), drop_text);
       PvWitnessContext after_drop;
@@ -962,7 +962,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
       request.unseeded_node_limit = 1000;
       request.certificate_node_limit = 128;
       request.forced_root_move = forced;
-      const auto probe = core_->ProbeCertifiedRepair(*n, request, kAlwaysTrue);
+      const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, kAlwaysTrue);
       ASSERT_EQ(probe.result.Pn(), 0U);
       EXPECT_EQ(probe.result.GetProvenData().pv_move, forced);
       ASSERT_TRUE(probe.certificate);
@@ -998,7 +998,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.unseeded_node_limit = 1000;
     request.certificate_node_limit = 128;
     request.forced_root_move = forced;
-    const auto probe = core_->ProbeCertifiedRepair(n, request, kAlwaysTrue);
+    const auto probe = core_->certified_.ProbeCertifiedRepair(n, request, kAlwaysTrue);
     ASSERT_TRUE(probe.certificate);
     EXPECT_TRUE(probe.context_restored);
     EXPECT_EQ(pos.sfen(), before);
@@ -1024,7 +1024,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.unseeded_node_limit = 1000;
     request.certificate_node_limit = 128;
     request.forced_root_move = make_move(SQ_51, SQ_41, W_KING);
-    const auto probe = core_->ProbeCertifiedRepair(*n, request, kAlwaysTrue);
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, kAlwaysTrue);
     EXPECT_NE(probe.result.Pn(), 0U);
     EXPECT_FALSE(probe.certificate);
     EXPECT_STREQ(probe.search_reason, "invalid_forced_or_move");
@@ -1042,7 +1042,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.unseeded_node_limit = 1000;
     request.certificate_node_limit = 128;
     request.forced_root_move = forced;
-    const auto probe = core_->ProbeCertifiedRepair(*n, request, kAlwaysTrue);
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, kAlwaysTrue);
     ASSERT_TRUE(probe.certificate);
     unsigned calls = 0;
     // verifierはstd::functionを借用する。lambda変換の一時値ではなく実体を生存させる。
@@ -1962,7 +1962,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.node_limit = 1000000;
     request.unseeded_node_limit = 1000000;
     request.certificate_node_limit = capacity;
-    const auto probe = core_->ProbeCertifiedRepair(*n, request, [&] {
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, [&] {
       ++calls;
       return kind != 4;
     });
@@ -2018,7 +2018,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.guide_table = &tt_;
     request.guide_actual_cap = MateLen{3};
     request.forced_root_move = terminal ? std::nullopt : std::optional{(*line)[0]};
-    const auto probe = core_->ProbeCertifiedRepair(*n, request, kAlwaysTrue);
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, kAlwaysTrue);
     ASSERT_TRUE(probe.certificate) << probe.certificate_reason;
     EXPECT_EQ(probe.certificate->root->NodeCount(), terminal ? 1U : 2U);
     EXPECT_EQ(probe.certificate->resolution.update.len, terminal ? MateLen::Zero() : MateLen{1});
@@ -2357,7 +2357,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.comparison_child_dependency = true;
     request.refinement_max_len = MateLen{2};
     request.native_capture_dependency = native_dependency;
-    const auto probe = core_->ProbeCertifiedRepair(*n, request, [&] { return !core_->ShouldStop(); });
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, [&] { return !core_->ShouldStop(); });
     EXPECT_TRUE(probe.context_restored);
     EXPECT_FALSE(probe.certificate);
     EXPECT_FALSE(probe.rule_certificate);
@@ -2426,7 +2426,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.unseeded_node_limit = 1000;
     request.certificate_node_limit = 128;
     request.forced_root_move = attack;
-    const auto probe = core_->ProbeCertifiedRepair(*original, request, kAlwaysTrue);
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*original, request, kAlwaysTrue);
     ASSERT_TRUE(probe.certificate);
     ASSERT_EQ(original->GetDepth(), 5);
     PvRuleCompositionCoverage coverage;
@@ -2489,7 +2489,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     request.unseeded_node_limit = 1000;
     request.certificate_node_limit = 128;
     request.forced_root_move = move;
-    const auto probe = core_->ProbeCertifiedRepair(*n, request, kAlwaysTrue);
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, kAlwaysTrue);
     ASSERT_TRUE(probe.certificate);
     PvRuleCompositionCoverage coverage;
     PvInterpositionVerificationStatus status;
@@ -2532,7 +2532,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     other_request.unseeded_node_limit = 1000;
     other_request.certificate_node_limit = 128;
     other_request.forced_root_move = USI::to_move(n.Pos(), "G*1b");
-    const auto other = core_->ProbeCertifiedRepair(*n, other_request, kAlwaysTrue);
+    const auto other = core_->certified_.ProbeCertifiedRepair(*n, other_request, kAlwaysTrue);
     ASSERT_TRUE(other.certificate);
     const auto shorter = ReadComposedPvRuleProof(*n, other.certificate->root, kAlwaysTrue, coverage, status, 128);
     ASSERT_TRUE(shorter) << status.reason;

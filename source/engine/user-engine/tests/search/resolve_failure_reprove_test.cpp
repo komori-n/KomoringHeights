@@ -7,9 +7,9 @@
 
 #include <gtest/gtest.h>
 
-#include "komori/search/core/proof_cycle_repair.hpp"
+#include "komori/search/construct/port/proof_cycle_repair.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
 #include "komori/search/core/search_core.hpp"
-#include "komori/search/core/search_core_internal.hpp"
 #include "test_lib.hpp"
 
 namespace komori::search {
@@ -58,13 +58,13 @@ class ResolveFailureReproveTest : public testing::Test {
                                                    MateLen max_len,
                                                    PvConstructionSession& session,
                                                    bool require_witness) {
-    return core_.ResolveMateOrRecompare(*n, max_len, session, require_witness);
+    return core_.resolve_.ResolveMateOrRecompare(*n, max_len, session, require_witness);
   }
   std::optional<MateResolution> ResolveOr(::TestNode& n,
                                           MateLen max_len,
                                           PvConstructionSession& session,
                                           bool require_witness) {
-    return core_.ResolveMateOr(*n, max_len, session, require_witness);
+    return core_.resolve_.ResolveMateOr(*n, max_len, session, require_witness);
   }
   std::optional<MateLen> ProvenLen(::TestNode& n, const std::vector<Move>& moves) {
     for (const Move move : moves) {
@@ -77,13 +77,13 @@ class ResolveFailureReproveTest : public testing::Test {
     return entry && entry->pn == 0 ? std::optional{entry->len} : std::nullopt;
   }
   void StoreShortOwnProof(::TestNode& n, MateLen max_len, PvConstructionSession& session) {
-    core_.StoreShortOwnProof(*n, max_len, session);
+    core_.resolve_.StoreShortOwnProof(*n, max_len, session);
   }
   void StoreShortAndChildProofs(::TestNode& n,
                                 MateLen max_len,
                                 std::vector<ResolveCandidate>& candidates,
                                 PvConstructionSession& session) {
-    core_.StoreShortAndChildProofs(*n, max_len, candidates, session);
+    core_.resolve_.StoreShortAndChildProofs(*n, max_len, candidates, session);
   }
   std::optional<LookupEntry> EntryAfter(::TestNode& n, Move move) {
     return core_.LookupBestEntryAfter(*n, move, false);

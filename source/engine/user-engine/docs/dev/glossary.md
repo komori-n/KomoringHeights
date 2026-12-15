@@ -69,7 +69,7 @@
 | 完成木 / 実長木 | actual proof tree | `actual_tree` | `完成実長木`（記号 `H`、`PvProofCertificate`）を指す略称。TT 上の証明だけを指す一般の `証明木`（`search_core.hpp` の迂回探索）や、`H` に無駄合除外を合成した `規則証拠`（コードコメントの `規則証明`、`PvRuleProofNode`）とは区別する | `証明木`、`規則証明` との混同 |
 | 規則証拠 | rule proof | `rule_proof` | 記号 `R`。完成した子の規則証拠を合成した証明構造（`PvRuleProofNode`）。コメントでは `規則証明` とも書く | `完成木`、`実長木`、`証明木` との混同 |
 | witness | witness | `witness` | 記号 `W`。実履歴に結び付いた線形の手順鎖（`PvWitnessNode`） | `証人`、局面識別キーの用途での `Witness`（`PvWitnessContext`） |
-| 完成鎖 | complete PV chain | `pv_chain_complete` / `complete_chain` | 手順構築で終端まで組み上がり、TT 上で `pv_chain_complete` の印と PV 保護が付いた手順の連鎖。未保護の短い証明では上書きされないが、全合法 AND 応手を独立検証した `完成実長木`（`H`）とは別である（`srcs/komori/tt/entry.hpp`、`search_core_pv_witness.cpp` の `ReadCompletePvChain`） | `完成実長木`（`H`）との混同 |
+| 完成鎖 | complete PV chain | `pv_chain_complete` / `complete_chain` | 手順構築で終端まで組み上がり、TT 上で `pv_chain_complete` の印と PV 保護が付いた手順の連鎖。未保護の短い証明では上書きされないが、全合法 AND 応手を独立検証した `完成実長木`（`H`）とは別である（`srcs/komori/tt/entry.hpp`、`srcs/komori/search/construct/resolve/pv_witness.cpp` の `ReadCompletePvChain`） | `完成実長木`（`H`）との混同 |
 | `certified` | certified | `certified` | 実履歴、全合法 AND 応手、終端条件を独立検証して証拠として確定した状態や、その追加修復経路（`CertifiedRepairState`、`pv_certified_repair`） | TT 上の未検証な数値や線形手順との混同 |
 | `canonical` | canonical | `canonical` | PV session 内の共有 pool で不変かつ一意に管理される正規の証明と witness の表現（`canonical PV pool`、`PvCanonicalPoolScope`、`MakePvCanonicalWitness`）、または環境に依らない正規化表現（`FixtureWriter::CanonicalHash`） | — |
 | `frontier` | frontier | `frontier` | 手順構築の改善反復や追加修復で、現在の修復と探索の対象としている選択手順や未解決点の境界（`PvSelectedRepairFrontier`、`search_core.cpp` の `repeated_frontier`） | — |
@@ -99,7 +99,7 @@
 | 固定捕獲 | fixed capture | `fixed_capture` | 即時捕獲などで基準上界として固定した捕獲手順 | — |
 | メモ定義 | memo definition | `memo_definition` | 最短値に基づく無効合と無駄合の定義（製品規則とは別） | 製品規則との混同 |
 | `airsqv` | AirSqValid | `airsqv` / `kAirSqValid` | メモ定義に「同じ升のそろえ」と「空中の合」を加えた独自規則 `AirSqValid` の略称（`memo_exact::ExactSolver::Rule::kAirSqValid`、`exact_memo_probe --rule airsqv`） | `メモ定義` との混同 |
-| 同じ升のそろえ | same-square alignment | `square_align` | `airsqv` で同じ升への打合に無効合が1つでもあれば、その升の有効合をすべてその升の無効合の最小 `L` へそろえてみなす規則。無効合自身の `L` は保つ（`search_core_interposition.cpp`） | — |
+| 同じ升のそろえ | same-square alignment | `square_align` | `airsqv` で同じ升への打合に無効合が1つでもあれば、その升の有効合をすべてその升の無効合の最小 `L` へそろえてみなす規則。無効合自身の `L` は保つ（`srcs/komori/search/construct/interposition/interposition_stage.cpp`） | — |
 | 空中の合 | air interposition | `air_drop` / `IsAirDrop` | 玉から2升以上離れ（チェビシェフ距離 `δ >= 2`）、ピンされていない玉方の駒の利きが無い升への打合。`airsqv` では基準条件により有効と無効を問わず無駄合となりうる（`memo_exact_solver.hpp` の `IsAirDrop`） | — |
 | 地平 | horizon | `horizon` / `capture_mate_horizon` | 無効合の判定や捕獲後の詰み探索で `T(P)` を探す手数上限（`memo_exact_solver.hpp` の `capture_mate_horizon_`） | — |
 | メモ定義の厳密解 | memo-definition exact solution | `memo_exact` | メモ定義で求めた最短手数（`memo_plies`）と手順。`short1000` の主基準 | DB 手数との混同 |

@@ -1,4 +1,4 @@
-#include "komori/search/core/proof_cycle_repair.hpp"
+#include "komori/search/construct/port/proof_cycle_repair.hpp"
 
 #include <algorithm>
 #include <atomic>

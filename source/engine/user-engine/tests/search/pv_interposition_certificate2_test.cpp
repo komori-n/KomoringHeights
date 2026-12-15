@@ -445,7 +445,8 @@ TEST_F(PvInterpositionCertificateTest, SparePieceCannotEnterRuleLookupOrReplaceZ
   nodes_ = 0;
   spare.Pos().set_nodes(&nodes_);
   CertifiedRepairProbe finite;
-  const auto actual = core_.ReadFinitePvVirtualProof(*spare, MateLen{5}, kAlwaysTrue, 250, 50000, 128, finite);
+  const auto actual =
+      core_.Certified().ReadFinitePvVirtualProof(*spare, MateLen{5}, kAlwaysTrue, 250, 50000, 128, finite);
   ASSERT_TRUE(actual) << finite.certificate_reason;
   PvRuleCompositionCoverage coverage;
   PvInterpositionVerificationStatus status;
@@ -795,7 +796,8 @@ TEST_F(PvInterpositionCertificateTest, IndependentFiniteNativeAndAdjustedProofsV
   const auto before = n.Pos().sfen();
   const auto path = n->GetPathKey();
   CertifiedRepairProbe root_status;
-  const auto actual = core_.ReadFinitePvVirtualProof(*n, MateLen{15}, kAlwaysTrue, 250, 50000, 128, root_status);
+  const auto actual =
+      core_.Certified().ReadFinitePvVirtualProof(*n, MateLen{15}, kAlwaysTrue, 250, 50000, 128, root_status);
   ASSERT_TRUE(actual) << root_status.search_reason << "/" << root_status.certificate_reason
                       << " pn=" << root_status.result.Pn() << " dn=" << root_status.result.Dn()
                       << " len=" << root_status.search_len << " nodes=" << root_status.search_nodes;
@@ -819,7 +821,8 @@ TEST_F(PvInterpositionCertificateTest, IndependentFiniteNativeAndAdjustedProofsV
         const auto native_context = detail::InterpositionProofContext(*n);
         CertifiedRepairProbe native_status, adjusted_status;
         const MateLen cap = edge->second->Update().len + 1;  // 完成実子から導いた上界。参照手数は入力にしない。
-        const auto native = core_.ReadFinitePvVirtualProof(*n, cap, kAlwaysTrue, 250, 50000, 128, native_status);
+        const auto native =
+            core_.Certified().ReadFinitePvVirtualProof(*n, cap, kAlwaysTrue, 250, 50000, 128, native_status);
         if (!native) {
           return std::nullopt;
         }
@@ -833,7 +836,8 @@ TEST_F(PvInterpositionCertificateTest, IndependentFiniteNativeAndAdjustedProofsV
         const auto adjusted_context = detail::InterpositionProofContext(*n);
         EXPECT_NE(native_context[2], adjusted_context[2]);
         EXPECT_NE(native_context[3], adjusted_context[3]);
-        const auto adjusted = core_.ReadFinitePvVirtualProof(*n, cap, kAlwaysTrue, 250, 50000, 128, adjusted_status);
+        const auto adjusted =
+            core_.Certified().ReadFinitePvVirtualProof(*n, cap, kAlwaysTrue, 250, 50000, 128, adjusted_status);
         if (!adjusted) {
           return std::nullopt;
         }

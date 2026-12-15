@@ -1,5 +1,5 @@
-#ifndef KOMORI_SEARCH_CORE_PROOF_CYCLE_REPAIR_HPP_
-#define KOMORI_SEARCH_CORE_PROOF_CYCLE_REPAIR_HPP_
+#ifndef KOMORI_SEARCH_CONSTRUCT_PORT_PROOF_CYCLE_REPAIR_HPP_
+#define KOMORI_SEARCH_CONSTRUCT_PORT_PROOF_CYCLE_REPAIR_HPP_
 
 #include <algorithm>
 #include <chrono>
@@ -13,8 +13,8 @@
 #include <vector>
 
 #include "komori/common/defer.hpp"
-#include "komori/search/core/proof_state_table.hpp"
-#include "komori/search/core/search_core.hpp"
+#include "komori/search/construct/port/proof_state_table.hpp"
+#include "komori/search/construct/port/pv_core_port.hpp"
 #include "komori/search/pv/fail_safe_pv.hpp"
 #include "komori/search/pv/rule/validation.hpp"
 #include "komori/shogi/mate_len.hpp"
@@ -131,7 +131,7 @@ struct ProofChildren {
 /// 最上段の展開（AND）で、遅延展開が一覧に出していない合駒も含め全ての受けを一覧に出す。全ての手を走査済みでなければ
 /// false。一覧は先の合駒がTTで確定したときだけ次の合駒を出すので、先の合駒をTTに無い1手詰めで健全とみなすと、
 /// 後の合駒を調べずにANDを健全と判定してしまう。
-inline bool RevealAllReplies(SearchCore& core, const Node& n) {
+inline bool RevealAllReplies(PvCorePort& core, const Node& n) {
   return n.GetNodeType() != NodeType::kAndNode || core.GetTopExpansion().RevealAll();
 }
 
@@ -139,7 +139,7 @@ inline bool RevealAllReplies(SearchCore& core, const Node& n) {
 /// ORは証明を持つ子（pv_move はANDの証明が無ければ受けの後から組み立てる）を先に、証明の無い子を後に置く。
 /// 証明の無い子は、調べるときに受けの後の証明から判定する。1手詰めは先をTTに保存しないことがあるので数える。
 /// 上限1のORは、1手詰めの手だけを子にする。王手を1つずつ調べると、詰まない王手の数だけ局面を訪れる。
-inline ProofChildren CollectProofChildren(SearchCore& core, Node& n, MateLen bound) {
+inline ProofChildren CollectProofChildren(PvCorePort& core, Node& n, MateLen bound) {
   ProofChildren out;
   if (n.GetDepth() + 1 >= kMaxDepthFromRoot) {
     out.broken = true;
@@ -169,7 +169,7 @@ inline ProofChildren CollectProofChildren(SearchCore& core, Node& n, MateLen bou
   std::vector<std::pair<MateLen, Move>> proven;
   std::vector<Move> unknown;
   {
-    const ScopedExpansion scope{core, n, VisitState::kRevisited, MateLen::MaxLen(), ExactLenTag{}};
+    const ScopedPortExpansion scope{core, n, VisitState::kRevisited, MateLen::MaxLen()};
     if (!RevealAllReplies(core, n)) {
       out.broken = true;
       return out;
@@ -244,7 +244,7 @@ inline ProofChildren CollectProofChildren(SearchCore& core, Node& n, MateLen bou
 }
 
 /// 手数の上限なしで、証明を持つ子だけを集める。
-inline ProofChildren CollectProofChildren(SearchCore& core, Node& n) {
+inline ProofChildren CollectProofChildren(PvCorePort& core, Node& n) {
   ProofChildren out = CollectProofChildren(core, n, MateLen::MaxLen());
   out.moves.resize(out.proven);
   out.bounds.resize(out.proven);
@@ -269,7 +269,7 @@ inline ProofChildren CollectProofChildren(SearchCore& core, Node& n) {
  */
 class LazyProofWalker {
  public:
-  LazyProofWalker(SearchCore& core, Node& n, MateLen len, const ProofRepairLimits& limits, ProofRepairStats* stats)
+  LazyProofWalker(PvCorePort& core, Node& n, MateLen len, const ProofRepairLimits& limits, ProofRepairStats* stats)
       : core_{core}, n_{n}, len_{len}, limits_{limits}, stats_{*stats} {}
 
   /// 根（OR、呼出し前後で同状態）から手順を作る。作れないか、外部の停止要求で止まれば nullopt。
@@ -1013,7 +1013,7 @@ class LazyProofWalker {
   /// 16 byte 単位に切り上げる。
   static constexpr std::uint64_t kAttemptBytes = (sizeof(void*) + sizeof(AttemptMap::value_type) + 8 + 15) / 16 * 16;
 
-  SearchCore& core_;
+  PvCorePort& core_;
   Node& n_;
   const MateLen len_;
   const ProofRepairLimits& limits_;
@@ -1045,7 +1045,7 @@ class LazyProofWalker {
 /// `ConstructPv` の前に根局面 `n`（OR、呼出し前後で同状態）から TT の証明を直し、`walked_pv` へ証明をたどった
 /// 手順を書く（`LazyProofWalker`）。手順を作れないときは TT を呼出し前へ戻す（fallback が残存証明を使うため）。
 /// 他 thread が TT へ書き込む区間では呼べない。
-inline ProofRepairStats RepairUnsoundProofs(SearchCore& core,
+inline ProofRepairStats RepairUnsoundProofs(PvCorePort& core,
                                             Node& n,
                                             MateLen len,
                                             const ProofRepairLimits& limits = {},
@@ -1065,4 +1065,4 @@ inline ProofRepairStats RepairUnsoundProofs(SearchCore& core,
 
 }  // namespace komori::search
 
-#endif  // KOMORI_SEARCH_CORE_PROOF_CYCLE_REPAIR_HPP_
+#endif  // KOMORI_SEARCH_CONSTRUCT_PORT_PROOF_CYCLE_REPAIR_HPP_

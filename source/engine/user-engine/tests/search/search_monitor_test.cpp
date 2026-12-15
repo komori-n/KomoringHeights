@@ -58,6 +58,73 @@ struct NpmsecScope {
 
 }  // namespace
 
+// 証明の修復は `ConstructPv` の予算 scope の外で読むので、手順構築の区間だけでも表示する。
+TEST(SearchMonitorTest, PvPhaseScopeEnablesProgressOutsidePvBudgetScope) {
+  std::atomic_uint64_t nodes{0};
+  NodeCounters counters{&nodes};
+  std::uint64_t now = 0;
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},
+                        nullptr,
+                        1,
+                        100,
+                        std::numeric_limits<TimePoint>::max(),
+                        std::numeric_limits<std::uint64_t>::max(),
+                        1,
+                        [&now] { return now; }};
+  int printed = 0;
+  bool walk_allowed = true;
+  monitor.SetPvProgress([&] {
+    ++printed;
+    walk_allowed = monitor.CanWalkTt();
+  });
+  const auto tick = [&] {
+    now += 100;
+    for (int i = 0; i < 4096; ++i) {
+      monitor.TickPvProgress(0);
+    }
+  };
+
+  tick();
+  EXPECT_EQ(printed, 0);
+  {
+    const SearchMonitor::PvPhaseScope pv_phase{monitor};
+    tick();
+    EXPECT_GT(printed, 0);
+    EXPECT_FALSE(walk_allowed);
+  }
+  const int printed_in_phase = printed;
+  tick();
+  EXPECT_EQ(printed, printed_in_phase);
+}
+
+TEST(SearchMonitorTest, BlockingProgressPrintsOnFirstCallAfterIntervalWithoutTtWalk) {
+  std::atomic_uint64_t nodes{0};
+  NodeCounters counters{&nodes};
+  std::uint64_t now = 0;
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},
+                        nullptr,
+                        1,
+                        100,
+                        std::numeric_limits<TimePoint>::max(),
+                        std::numeric_limits<std::uint64_t>::max(),
+                        1,
+                        [&now] { return now; }};
+  int printed = 0;
+  bool walk_allowed = true;
+  monitor.SetPvProgress([&] {
+    ++printed;
+    walk_allowed = monitor.CanWalkTt();
+  });
+
+  now = 100;
+  monitor.TickBlockingProgress(1);
+  EXPECT_EQ(printed, 0);
+  monitor.TickBlockingProgress(0);
+  EXPECT_EQ(printed, 1);
+  EXPECT_FALSE(walk_allowed);
+  EXPECT_TRUE(monitor.CanWalkTt());
+}
+
 TEST(SearchMonitorTest, ReportsExplicitNodeLimit) {
   std::atomic_uint64_t nodes{0};
   NodeCounters counters{&nodes};

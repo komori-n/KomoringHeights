@@ -18,7 +18,7 @@
 
 #include "komori/common/span.hpp"
 #include "komori/diagnostic/fixture_history.hpp"
-#include "komori/search/core/proof_cycle_repair.hpp"
+#include "komori/search/construct/port/proof_cycle_repair.hpp"
 #include "komori/search/engine/crash_context.hpp"
 #include "komori/search/engine/final_pv_validation.hpp"
 #include "komori/search/engine/komoring_heights_fixture.hpp"
@@ -472,10 +472,59 @@ std::optional<tt::SearchResult> KomoringHeights::ShowConstructedPv(Node& n,
   return shown;
 }
 
+void KomoringHeights::PreparePvConstruction(SearchCore& core,
+                                            Node& n,
+                                            PvConstructionFlow& flow,
+                                            const PvValidator& accept_fail_safe,
+                                            bool requested_repair_report) {
+  const MateLen max_len = flow.request.max_len;
+  if (IsPvFailSafeEnabled(option_)) {
+    reporter_->TracePvEvent("fail_safe_start");
+    flow.fail_safe_before_construction =
+        ConstructFailSafePv(MakeStrictExpander(core), MakeLocalSearcher(core), n, max_len);
+    if (flow.fail_safe_before_construction && !accept_fail_safe(*flow.fail_safe_before_construction)) {
+      flow.fail_safe_before_construction.reset();
+    }
+    reporter_->TracePvEvent("fail_safe_end");
+  }
+  // TT の証明が循環していたり、子の証明が欠けていたりすると、ConstructPv の ResolveMate がその先で失敗する。
+  // fallback の手順を作った後（fallback は循環を避けて手順を選ぶ）、ConstructPv の前に証明を検証して直す。
+  if (IsPvProofCycleRepairEnabled(option_)) {
+    reporter_->TracePvEvent("proof_repair_start");
+    const auto repair = RepairUnsoundProofs(core, n, max_len, {}, &flow.repair_walk_pv);
+    reporter_->TracePvEvent("proof_repair_end");
+    if (requested_repair_report) {
+      reporter_->RequestedStream() << FormatProofRepairStats(repair);
+    } else {
+      reporter_->DiagStream() << FormatProofRepairStats(repair);
+    }
+  }
+  flow.request.resolve_interposition_detours = true;
+  // 初回の ResolveMate が完成手順を作れなければ、ConstructPv は fallback の手順を初期の完成 PV として改善する。
+  flow.request.fallback_pv = flow.fail_safe_before_construction ? &*flow.fail_safe_before_construction : nullptr;
+  flow.request.repair_walk_pv = flow.repair_walk_pv ? &*flow.repair_walk_pv : nullptr;
+  flow.outputs.selected_unused = &flow.unused;
+  flow.outputs.fallback_pv_seeded = &flow.fallback_pv_seeded;
+  flow.outputs.repair_walk_pv_seeded = &flow.repair_walk_pv_seeded;
+}
+
+std::optional<MovesFromRoot> KomoringHeights::ConstructPvInFlow(SearchCore& core, Node& n, PvConstructionFlow& flow) {
+  return core.ConstructPv(n, flow.request, flow.outputs);
+}
+
+std::optional<MovesFromRoot> KomoringHeights::ConstructLastResortFailSafePv(SearchCore& core,
+                                                                            Node& n,
+                                                                            MateLen max_len,
+                                                                            std::uint64_t* spent_nodes) {
+  return ConstructFailSafePv(MakeStrictExpander(core), MakeLocalSearcher(core), n, max_len,
+                             kFailSafeLastResortRepairNodes, kPvStageLimit, spent_nodes);
+}
+
 void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   if (monitor_->ShouldStop(thread_id, true)) {
     return;
   }
+  const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
   const auto old_index = root_moves_.GetIndex(best_move_.move);
   if (!old_index) {
     return;
@@ -567,10 +616,8 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
     pv_quality_.repair_budget_hit = prior_budget_hit;
   }
   const bool stopped = monitor_->ShouldStop(thread_id, true);
-  // 置き換えた表示は、根の構築の手順が airsqv の規則に合わないと厳密探索が読み切ったときだけ返る。
-  const bool lengthened = memo_rewritten && candidate && candidate->size() > old_size;
-  const bool valid_candidate = !stopped && candidate && !candidate->empty() &&
-                               (candidate->size() <= old_size || lengthened) && validator(*candidate);
+  const bool valid_candidate =
+      !stopped && candidate && !candidate->empty() && candidate->size() <= old_size && validator(*candidate);
   if (!valid_candidate) {
     return;
   }
@@ -583,7 +630,7 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
     return;
   }
   const bool audit_allows =
-      (memo_rewritten && candidate->size() >= old_size && strict_candidate) ||
+      (memo_rewritten && candidate->size() == old_size && strict_candidate) ||
       RootPvAuditAllows(*candidate, old_size, strict_candidate, length_first_valid, audited_root_pv);
   const bool replaces_baseline = !audit_allows && strict_candidate && candidate->size() == old_size &&
                                  ReplacesUnverifiedBaseline(n, root_baseline, *candidate);
@@ -732,6 +779,7 @@ bool KomoringHeights::RootMemoMateMoveDiffers(Node& n,
                                               std::uint32_t thread_id,
                                               Move selected_move,
                                               MateLen initial_len) {
+  const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
   const auto memo = search_cores_[thread_id].FindMemoShortestRootMate(n, static_cast<int>(initial_len.Len()) + 1);
   return memo && memo->second != selected_move;
 }
@@ -897,6 +945,7 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
         // 手順構築(修復・短縮・ConstructPv・fallback)の間は、GC が手順上の証明を消さないようにする。
         search_cores_[thread_id].SetKeepProvenOnGc(true);
         const auto restore_gc_policy = Defer{[this, thread_id] { search_cores_[thread_id].SetKeepProvenOnGc(false); }};
+        const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
         // 短い証明の修復探索も go の時間では打ち切らない。手数が時間と機械の速さで変わらないようにする。
         // 短い証明の修復探索も go の時間では打ち切らない。手数が時間と機械の速さで変わらないようにする。
         IgnorePvClock();
@@ -929,7 +978,8 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
         reporter_->UpdateHashRate(hash_rate);
         if (hash_rate >= kExecuteGcHashRate) {
           tt_.AdvanceProtectionGeneration();
-          const auto gc_stats = tt_.CollectGarbage(kGcRemovalRatio, n.OrColor(), /*keep_proven=*/true);
+          const auto gc_stats = tt_.CollectGarbage(kGcRemovalRatio, n.OrColor(), /*keep_proven=*/true,
+                                                   [this, thread_id] { monitor_->TickBlockingProgress(thread_id); });
           reporter_->DiagStream() << "pv gc: used_before=" << gc_stats.UsedBefore()
                                   << " used_after=" << gc_stats.UsedAfter()
                                   << " target=" << gc_stats.target_removed_entries
@@ -964,7 +1014,6 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
         MovesFromRoot progress_pv;
         bool pv_constructed = false;
         std::string pv_validation_error;
-        PieceCount pv_unused{};
         const auto validate_pv_candidate = [&](const MovesFromRoot& candidate) {
           std::string error;
           const bool valid = ValidatePvSuffix(n, candidate, &error);
@@ -998,53 +1047,26 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
         const bool capture_stop_pv = Search::Limits.mate != 0 && option_.multi_pv == 1 &&
                                      option_.node_limit != std::numeric_limits<std::uint64_t>::max() &&
                                      can_certify_root_move;
-        PvConstructionRequest request{max_len, validate_pv_candidate};
-        request.final_restoring_loop_display =
+        PvConstructionFlow flow{max_len, validate_pv_candidate};
+        flow.request.final_restoring_loop_display =
             Search::Limits.mate != 0 && option_.node_limit == std::numeric_limits<std::uint64_t>::max();
-        request.completed_pv_work_cap = PvWorkCapEnabled(option_);
-        request.shared_completed_node_end = &completed_pv_node_end_;
-        PvConstructionOutputs outputs;
+        flow.request.completed_pv_work_cap = PvWorkCapEnabled(option_);
+        flow.request.shared_completed_node_end = &completed_pv_node_end_;
         // 反復ごとに採用された有効なPVを、この根の手だけの暫定表示へ反映する。確定済みの他行は変えない。
-        request.on_progress = [&](const MovesFromRoot& candidate) {
+        flow.request.on_progress = [&](const MovesFromRoot& candidate) {
           if (const auto shown = ShowConstructedPv(n, move, *root_index, candidate, progress_pv)) {
             update_provisional_score(*shown);
             reporter_->OutputNodeState(root_node_type);
           }
         };
-        outputs.selected_unused = &pv_unused;
-        outputs.completed_on_stop = capture_stop_pv ? &completed_suffix : nullptr;
-        // ConstructPv 中の GC で TT の証明が消え、後から fallback が手順を作れなくなることがある。
-        // fallback の手順は ConstructPv の前に作り、検証済みのものだけ持っておく。
-        std::optional<MovesFromRoot> fail_safe_before_construction;
-        if (IsPvFailSafeEnabled(option_)) {
-          reporter_->TracePvEvent("fail_safe_start");
-          fail_safe_before_construction = ConstructFailSafePv(MakeStrictExpander(search_cores_[thread_id]),
-                                                              MakeLocalSearcher(search_cores_[thread_id]), n, max_len);
-          if (fail_safe_before_construction && VerifyUsiMatePv(n, *fail_safe_before_construction, [] {
-                                                 return true;
-                                               }) == diagnostic::FinalPvTerminal::kInvalid) {
-            fail_safe_before_construction.reset();
-          }
-          reporter_->TracePvEvent("fail_safe_end");
-        }
-        // TT の証明が循環していたり、子の証明が欠けていたりすると、ConstructPv の ResolveMate がその先で失敗する。
-        // fallback の手順を作った後（fallback は循環を避けて手順を選ぶ）、ConstructPv の前に証明を検証して直す。
-        std::optional<MovesFromRoot> repair_walk_pv;
-        if (IsPvProofCycleRepairEnabled(option_)) {
-          reporter_->TracePvEvent("proof_repair_start");
-          const auto repair = RepairUnsoundProofs(search_cores_[thread_id], n, max_len, {}, &repair_walk_pv);
-          reporter_->TracePvEvent("proof_repair_end");
-          reporter_->DiagStream() << FormatProofRepairStats(repair);
-        }
-        request.resolve_interposition_detours = true;
-        // 初回の ResolveMate が完成手順を作れなければ、ConstructPv は fallback の手順を初期の完成 PV として改善する。
-        request.fallback_pv = fail_safe_before_construction ? &*fail_safe_before_construction : nullptr;
-        request.repair_walk_pv = repair_walk_pv ? &*repair_walk_pv : nullptr;
-        bool fallback_pv_seeded = false;
-        bool repair_walk_pv_seeded = false;
-        outputs.fallback_pv_seeded = &fallback_pv_seeded;
-        outputs.repair_walk_pv_seeded = &repair_walk_pv_seeded;
-        suffix = search_cores_[thread_id].ConstructPv(n, request, outputs);
+        flow.outputs.completed_on_stop = capture_stop_pv ? &completed_suffix : nullptr;
+        PreparePvConstruction(
+            search_cores_[thread_id], n, flow,
+            [&n](const MovesFromRoot& pv) {
+              return VerifyUsiMatePv(n, pv, [] { return true; }) != diagnostic::FinalPvTerminal::kInvalid;
+            },
+            false);
+        suffix = ConstructPvInFlow(search_cores_[thread_id], n, flow);
         if (completed_suffix) {
           completed_stop_pv_.emplace();
           completed_stop_pv_->Push(move);
@@ -1060,8 +1082,8 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
               (capture_version != diagnostic::PvFixture::kHistoryVersion || diagnostic::HistorySafePv(n, *suffix));
           const bool fixture_strict = suffix && fixture_valid && IsStrictPvTerminal(n, *suffix);
           reporter_->RequestedStream() << FormatFixtureResult(
-              *this, n, suffix, pv_unused, fixture_valid, fixture_strict,
-              suffix ? PvOriginName(fallback_pv_seeded, repair_walk_pv_seeded) : "none",
+              *this, n, suffix, flow.unused, fixture_valid, fixture_strict,
+              suffix ? PvOriginName(flow.fallback_pv_seeded, flow.repair_walk_pv_seeded) : "none",
               diagnostic::PvFixture::MaxBytes(capture_version), {}, nullptr,
               capture_version == diagnostic::PvFixture::kHistoryVersion);
         }
@@ -1086,9 +1108,9 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
                                     << " to=" << repaired_result.GetProvenData().len;
             max_len = repaired_result.GetProvenData().len;
             reporter_->TracePvEvent("resolve_mate_start");
-            request.max_len = max_len;
-            outputs.completed_on_stop = nullptr;
-            suffix = search_cores_[thread_id].ConstructPv(n, request, outputs);
+            flow.request.max_len = max_len;
+            flow.outputs.completed_on_stop = nullptr;
+            suffix = ConstructPvInFlow(search_cores_[thread_id], n, flow);
             reporter_->TracePvEvent("resolve_mate_end");
             pv_validation_error.clear();
             pv_constructed = suffix.has_value();
@@ -1114,16 +1136,14 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
           result_stream << "pv construction result: success=" << pv_constructed << " len=" << pv_moves.size()
                         << " expected_child=" << max_len;
           if (pv_constructed) {
-            result_stream << " pv_num_not_used=" << static_cast<unsigned>(pv_unused);
+            result_stream << " pv_num_not_used=" << static_cast<unsigned>(flow.unused);
           }
           result_stream << " pv_elapsed=" << monitor_->ElapsedMs() - pv_construction_start_time
                         << " pv_nodes=" << monitor_->NodeCount() - pv_construction_start_nodes
                         << " elapsed=" << monitor_->ElapsedMs() << " nodes=" << monitor_->NodeCount();
         }
         bool fail_safe_used = false;
-        if (pv_constructed && fallback_pv_seeded && fail_safe_before_construction &&
-            std::equal(suffix->begin(), suffix->end(), fail_safe_before_construction->begin(),
-                       fail_safe_before_construction->end())) {
+        if (pv_constructed && flow.ReturnedFallbackSeed(*suffix)) {
           // 改善段で縮まらず、fallback の手順がそのまま返った。玉方が最長の応手を選んだ保証のない手順なので、
           // 通常の fallback と同じく `fail_safe` として扱う(TT へ保存せず、根の PV 改善もしない)。
           reporter_->DiagStream() << "pv fail-safe fallback: root_move=" << move << " constructed=1 valid=1"
@@ -1132,15 +1152,13 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
           pv_fallback_moves_.insert(move);
         }
         if (!pv_constructed && IsPvFailSafeAfterConstructionEnabled(option_)) {
-          const bool before_construction = fail_safe_before_construction.has_value();
-          auto fail_safe = std::move(fail_safe_before_construction);
+          const bool before_construction = flow.fail_safe_before_construction.has_value();
+          auto fail_safe = std::move(flow.fail_safe_before_construction);
           bool fail_safe_valid = before_construction;
           std::uint64_t fail_safe_spent_nodes = 0;
           if (!before_construction) {
             reporter_->TracePvEvent("fail_safe_start");
-            fail_safe = ConstructFailSafePv(MakeStrictExpander(search_cores_[thread_id]),
-                                            MakeLocalSearcher(search_cores_[thread_id]), n, max_len,
-                                            kFailSafeLastResortRepairNodes, kPvStageLimit, &fail_safe_spent_nodes);
+            fail_safe = ConstructLastResortFailSafePv(search_cores_[thread_id], n, max_len, &fail_safe_spent_nodes);
             fail_safe_valid = fail_safe && VerifyUsiMatePv(n, *fail_safe, [] { return true; }) !=
                                                diagnostic::FinalPvTerminal::kInvalid;
             reporter_->TracePvEvent("fail_safe_end");

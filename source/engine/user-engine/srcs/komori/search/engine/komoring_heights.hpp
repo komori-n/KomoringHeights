@@ -1,7 +1,9 @@
 #ifndef KOMORI_SEARCH_ENGINE_KOMORING_HEIGHTS_HPP_
 #define KOMORI_SEARCH_ENGINE_KOMORING_HEIGHTS_HPP_
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <optional>
 #include <unordered_set>
@@ -158,6 +160,46 @@ class KomoringHeights {
 
   /// 完成済みの PV を保持しながら OR 根の別の初手も改善対象とする。
   void ImproveRootPv(Node& n, std::uint32_t thread_id);
+  /// 通常の探索と保存状態の再生が共有する手順構築の流れの状態。`request` と `outputs` はこの中の値を指すので、
+  /// 作った場所から動かさない。
+  struct PvConstructionFlow {
+    PvConstructionFlow(MateLen max_len, PvValidator validator) : request{max_len, std::move(validator)} {}
+    PvConstructionFlow(const PvConstructionFlow&) = delete;
+    PvConstructionFlow(PvConstructionFlow&&) = delete;
+    PvConstructionFlow& operator=(const PvConstructionFlow&) = delete;
+    PvConstructionFlow& operator=(PvConstructionFlow&&) = delete;
+    ~PvConstructionFlow() = default;
+
+    /// 返った手順が、初期の完成 PV として渡した fallback の手順のままか。
+    bool ReturnedFallbackSeed(const MovesFromRoot& suffix) const {
+      return fallback_pv_seeded && fail_safe_before_construction &&
+             std::equal(suffix.begin(), suffix.end(), fail_safe_before_construction->begin(),
+                        fail_safe_before_construction->end());
+    }
+
+    PvConstructionRequest request;
+    PvConstructionOutputs outputs;
+    /// `ConstructPv` 中の GC で TT の証明が消えても使えるよう、構築の前に作って検証した fallback の手順。
+    std::optional<MovesFromRoot> fail_safe_before_construction;
+    std::optional<MovesFromRoot> repair_walk_pv;
+    PieceCount unused{};
+    bool fallback_pv_seeded{false};
+    bool repair_walk_pv_seeded{false};
+  };
+  /// 構築の前に fallback の手順を作り(`accept_fail_safe` が偽なら捨てる)、TT の証明を修復して `flow` の要求へ渡す。
+  /// `requested_repair_report` なら修復の集計を診断の設定によらず出力する。
+  void PreparePvConstruction(SearchCore& core,
+                             Node& n,
+                             PvConstructionFlow& flow,
+                             const PvValidator& accept_fail_safe,
+                             bool requested_repair_report);
+  /// `flow` の要求で手順を作る。`PreparePvConstruction` の後に呼ぶ。
+  static std::optional<MovesFromRoot> ConstructPvInFlow(SearchCore& core, Node& n, PvConstructionFlow& flow);
+  /// 構築が失敗し、構築の前の fallback の手順も無いときに、有限の探索で fallback の手順を作り直す。
+  static std::optional<MovesFromRoot> ConstructLastResortFailSafePv(SearchCore& core,
+                                                                    Node& n,
+                                                                    MateLen max_len,
+                                                                    std::uint64_t* spent_nodes);
   /// 完成した PV を根の手の表示へ反映する。探索中の経路は出さない。表示を更新したときだけ、その結果を返す。
   std::optional<tt::SearchResult> ShowConstructedPv(Node& n,
                                                     Move move,

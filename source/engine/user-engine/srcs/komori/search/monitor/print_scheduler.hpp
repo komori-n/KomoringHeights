@@ -34,6 +34,8 @@ class PrintScheduler {
   }
 
   bool ShouldPrint() { return enabled_ && alarm_.Tick(); }
+  /// 呼び出しの間引きをしない `ShouldPrint()`。
+  bool ShouldPrintNow() { return enabled_ && alarm_.Poll(); }
 
  private:
   PeriodicAlarm alarm_;

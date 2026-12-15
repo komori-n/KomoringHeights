@@ -108,12 +108,13 @@ def ensure_binary_not_older_than_inputs(worktree: Path) -> None:
 
     stampだけを書き直した(buildせずに--writeした)場合に、古いbinaryを写さないための検査。
     """
-    newest = normal_engine.newest_build_input(worktree)
-    if newest is None:
-        return
-    for relative_path in ARTIFACTS[2:]:
+    newest_inputs = {
+        ENGINE: normal_engine.newest_engine_input(worktree),
+        KH_TEST: normal_engine.newest_build_input(worktree),
+    }
+    for relative_path, newest in newest_inputs.items():
         target = worktree / relative_path
-        if target.is_file() and target.stat().st_mtime < newest[0]:
+        if newest is not None and target.is_file() and target.stat().st_mtime < newest[0]:
             raise CopyError(f"コピー元のbuild成果物がbuild入力より古い(build後に{newest[1]}が更新された): {target}")
 
 

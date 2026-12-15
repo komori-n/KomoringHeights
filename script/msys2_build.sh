@@ -24,11 +24,16 @@ MAKE=mingw32-make
 if ! command -v "$MAKE" >/dev/null 2>&1; then
   echo "$MAKE not found. Installing..." >&2
   if command -v pacman >/dev/null 2>&1; then
-    if [ "$(uname -m)" = "x86_64" ]; then
-      pacman --needed --noconfirm -S mingw-w64-x86_64-make || true
+    if [ -n "${MINGW_PACKAGE_PREFIX:-}" ]; then
+      make_pkg="${MINGW_PACKAGE_PREFIX}-make"
+    elif [ "${MSYSTEM:-}" = "CLANG64" ]; then
+      make_pkg="mingw-w64-clang-x86_64-make"
+    elif [ "$(uname -m)" = "x86_64" ]; then
+      make_pkg="mingw-w64-x86_64-make"
     else
-      pacman --needed --noconfirm -S mingw-w64-i686-make || true
+      make_pkg="mingw-w64-i686-make"
     fi
+    pacman --needed --noconfirm -S "$make_pkg" || true
   fi
 fi
 MAKEFILE=Makefile

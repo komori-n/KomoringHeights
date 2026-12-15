@@ -78,7 +78,7 @@ class PvOneLevelProofTest : public testing::Test {
     scope_ = std::make_unique<PvMemoryBudgetScope>(owner_, PvMemoryBudget::kOuterAuxiliary);
     ASSERT_TRUE(scope_->Ready());
     CertifiedRepairProbe probe;
-    actual_ = core_->ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, 50000, 16384, probe);
+    actual_ = core_->Certified().ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, 50000, 16384, probe);
     ASSERT_TRUE(actual_) << probe.certificate_reason;
     PvRuleCompositionCoverage coverage;
     PvInterpositionVerificationStatus status;
@@ -149,8 +149,8 @@ TEST_F(PvOneLevelProofTest, ExactLookupRejectsDifferentOwnerHandsHistoryAndResto
   const auto capture_scope = n_->DoMoveScoped(request->capture);
   n_.Pos().steal_hand(move_dropped_piece(request->drop));
   CertifiedRepairProbe probe;
-  const auto adjusted = core_->ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, 50000, 16384, probe,
-                                                        nullptr, nullptr, std::nullopt, false, true);
+  const auto adjusted = core_->Certified().ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, 50000, 16384,
+                                                                    probe, nullptr, nullptr, std::nullopt, false, true);
   n_.Pos().give_hand(move_dropped_piece(request->drop));
   ASSERT_TRUE(adjusted) << probe.certificate_reason;
   request->cap = MateLen{15};
@@ -251,8 +251,8 @@ TEST_F(PvOneLevelProofTest, ReservedFailureAndForcedGlobalStopPreserveOldHAndR) 
     }
     PvWorkBudget::Scope work{nodes_.load()};  // 手順構築と同じく決定的work枠の中で読む。
     PvOneLevelStatus status;
-    const auto rule = core_->ReadOneLevelPvRule(*n_, root, baseline_, baseline_->rule_upper - 1, kAlwaysTrue, 250,
-                                                50000, failure == 0 ? 1 : 16384, status);
+    const auto rule = core_->Certified().ReadOneLevelPvRule(*n_, root, baseline_, baseline_->rule_upper - 1,
+                                                            kAlwaysTrue, 250, 50000, failure == 0 ? 1 : 16384, status);
     EXPECT_EQ(rule, baseline_);
     EXPECT_EQ(actual_->root, root);
     EXPECT_FALSE(status.improved);
@@ -299,8 +299,9 @@ TEST_F(PvOneLevelProofTest, IndependentLeafUsesPrivateTableAndSharedPhysicalToke
   CertifiedRepairProbe status;
   {
     const PvWorkBudget::ReadScope scope{token};
-    const auto proof = core_->ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, 50000, 16384, status, &tt_,
-                                                       nullptr, actual_->root->Update().len, false, true);
+    const auto proof =
+        core_->Certified().ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, 50000, 16384, status, &tt_,
+                                                    nullptr, actual_->root->Update().len, false, true);
     EXPECT_FALSE(proof);
   }
   EXPECT_EQ(status.search_seed_hits, 0U);
@@ -856,8 +857,8 @@ TEST_F(PvOneLevelProofTest, FourFreshPrivateLeafApiUsesSharedLimitsAndNoSiblingS
   const auto initial_nodes = nodes_.load();
   PvWorkBudget::Scope work{initial_nodes};  // 手順構築と同じく決定的work枠の中で読む。
   PvOneLevelStatus status;
-  const auto result =
-      core_->ReadOneLevelPvRule(*fixed, actual->root, previous, MateLen{2}, kAlwaysTrue, 250, 50000, 16384, status, 4);
+  const auto result = core_->Certified().ReadOneLevelPvRule(*fixed, actual->root, previous, MateLen{2}, kAlwaysTrue,
+                                                            250, 50000, 16384, status, 4);
   ASSERT_EQ(status.requests, 4U) << status.reason;
   ASSERT_EQ(status.solver_calls, 4U) << status.reason;
   ASSERT_EQ(status.completed_count, 4U) << status.reason;
@@ -933,8 +934,8 @@ TEST_F(PvOneLevelProofTest, NormalFiniteVirtualPathAdmitsCompleteSiblingRule) {
   const auto start_nodes = nodes_.load();
   PvWorkBudget::Scope work{start_nodes};  // 手順構築と同じく決定的work枠の中で読む。
   CertifiedRepairProbe probe;
-  const auto actual = core_->ReadFinitePvVirtualProof(*fixed, MateLen{8}, kAlwaysTrue, 250, 50000, 16384, probe, &tt_,
-                                                      nullptr, MateLen{2});
+  const auto actual = core_->Certified().ReadFinitePvVirtualProof(*fixed, MateLen{8}, kAlwaysTrue, 250, 50000, 16384,
+                                                                  probe, &tt_, nullptr, MateLen{2});
   ASSERT_TRUE(actual) << probe.certificate_reason;
   ASSERT_TRUE(probe.rule_certificate) << probe.certificate_reason << ":" << probe.one_level_reason
                                       << ":calls=" << probe.one_level_calls;
@@ -979,8 +980,8 @@ TEST_F(PvOneLevelProofTest, FiniteNormalEntryHonorsUpstreamReadStopAndZeroRemain
   {
     const PvWorkBudget::ReadScope parent{[&] { return ++upstream != 2; }};
     CertifiedRepairProbe status;
-    EXPECT_FALSE(core_->ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, 50000, 16384, status, &tt_,
-                                                 nullptr, MateLen{2}));
+    EXPECT_FALSE(core_->Certified().ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, 50000, 16384, status,
+                                                             &tt_, nullptr, MateLen{2}));
     EXPECT_FALSE(status.rule_certificate);
     EXPECT_EQ(status.one_level_calls, 0U);
     EXPECT_LE(status.certificate_reads, 1U);
@@ -990,8 +991,8 @@ TEST_F(PvOneLevelProofTest, FiniteNormalEntryHonorsUpstreamReadStopAndZeroRemain
   // 時間枠は持たない。nodeとreadの残枠0だけを確認する。
   for (unsigned zero : {1U, 2U}) {
     CertifiedRepairProbe status;
-    EXPECT_FALSE(core_->ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, zero == 1 ? 0 : 50000,
-                                                 zero == 2 ? 0 : 16384, status, &tt_, nullptr, MateLen{2}));
+    EXPECT_FALSE(core_->Certified().ReadFinitePvVirtualProof(*n_, MateLen{15}, kAlwaysTrue, 250, zero == 1 ? 0 : 50000,
+                                                             zero == 2 ? 0 : 16384, status, &tt_, nullptr, MateLen{2}));
     EXPECT_FALSE(status.rule_certificate);
     EXPECT_EQ(status.one_level_calls, 0U);
   }

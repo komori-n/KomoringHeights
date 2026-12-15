@@ -534,11 +534,15 @@ inline bool HasActualCaptureTreeTerminal(Node& n,
       const auto drop = n.DoMoveScoped(evasion);
       bool found = false;
       for (const auto capture : MoveList<LEGAL_ALL>{n.Pos()}) {
+        // 合駒を取らない手は仕事量に数えない。数えると、攻方の持駒が多い局面では合駒の木と無関係な
+        // 打ち手の走査で上限を使い切り、正しい遠い王手の終端を落とす。
+        if (is_drop(capture) || to_sq(capture) != to_sq(evasion)) {
+          continue;
+        }
         if (!step()) {
           return false;
         }
-        if (is_drop(capture) || to_sq(capture) != to_sq(evasion) || !n.Pos().gives_check(capture) ||
-            n.RepetitionStartOrInferiorAfter(capture)) {
+        if (!n.Pos().gives_check(capture) || n.RepetitionStartOrInferiorAfter(capture)) {
           continue;
         }
         const auto take = n.DoMoveScoped(capture);

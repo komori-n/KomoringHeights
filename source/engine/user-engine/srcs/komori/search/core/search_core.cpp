@@ -19,9 +19,9 @@
 #include <vector>
 
 #include "komori/common/pv_candidate_order.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
+#include "komori/search/construct/port/pv_diagnostics.hpp"
 #include "komori/search/core/busy_table.hpp"
-#include "komori/search/core/search_core_diagnostics.hpp"
-#include "komori/search/core/search_core_internal.hpp"
 #include "komori/search/expansion/expansion_evaluator.hpp"
 #include "komori/search/expansion/local_expansion.hpp"
 #include "komori/search/expansion/search_thresholds.hpp"
@@ -137,14 +137,11 @@ SearchCore::SearchCore(SearchMonitor& monitor,
                        bool is_gc_thread,
                        std::uint32_t pv_construction_iteration,
                        bool enable_pv_redundant_interposition)
-    : monitor_{monitor},
-      tt_{tt},
+    : PvCorePort{monitor, tt, thread_id, enable_pv_redundant_interposition},
       root_moves_{root_moves},
-      thread_id_{thread_id},
       is_main_thread_{is_main_thread},
       is_gc_thread_{is_gc_thread},
-      pv_construction_iteration_{pv_construction_iteration},
-      enable_pv_redundant_interposition_{enable_pv_redundant_interposition} {}
+      pv_construction_iteration_{pv_construction_iteration} {}
 
 bool SearchCore::FilterRootRedundantInterpositions(Node& n) {
   if (!enable_pv_redundant_interposition_ || n.GetNodeType() != NodeType::kAndNode) {
@@ -201,8 +198,8 @@ bool SearchCore::FilterRootRedundantInterpositions(Node& n) {
   session.memo_exact_probe_active = true;
   // 仮想捕獲で有効合とした打合も、根の手順の手数+2の地平まで捕獲後の詰みを探してメモ定義で判定する。
   session.memo_capture_mate_horizon = static_cast<int>(root_pv->size()) + 2;
-  ProbeCaptureDependentDrops(n, candidates, /*on_pv=*/true, session);
-  MarkInvalidInterpositions(n, candidates, session);
+  interposition_.ProbeCaptureDependentDrops(n, candidates, /*on_pv=*/true, session);
+  interposition_.MarkInvalidInterpositions(n, candidates, session);
   SortResolveCandidates(candidates, PreferResolveMateAndCandidate);
   RemoveRedundantInterpositions(candidates, &session.stats);
 
@@ -806,6 +803,7 @@ bool SearchCore::FinalizeRestoringDisplay(bool final_restoring_loop_display,
         << " first_rule_failure=" << status.first_rule_failure;
   }
   if (accepted && display) {
+    const auto& line = *display;
     if (reporter_) {
       for (const auto& sample : status.selected) {
         reporter_->DiagStream() << "pv local restoring exclusion drop=" << sample.drop
@@ -815,9 +813,9 @@ bool SearchCore::FinalizeRestoringDisplay(bool final_restoring_loop_display,
                                 << " all_prefix_leaves_strict=1";
       }
     }
-    last_successful_pv = display->moves;
+    last_successful_pv = line.moves;
     if (selected_unused) {
-      *selected_unused = display->unused;
+      *selected_unused = line.unused;
     }
   }
   return accepted;
@@ -974,7 +972,7 @@ std::optional<MateResolution> SearchCore::ReconstructStrictDisplay(Node& n,
     session.tt_witness_materialized_lookups.clear();
     ++session.tt_witness_epoch;
   });
-  auto resolution = ResolveMate(n, max_len, session);
+  auto resolution = resolve_.ResolveMate(n, max_len, session);
   if (resolution && resolution->update.effective_unused == 0 &&
       HasStrictPvRuleDisplay(n, *resolution, [this] { return !ShouldStop(); })) {
     return resolution;
@@ -1223,7 +1221,8 @@ RefinementFlow SearchCore::RunRefinementShortenStage(ConstructPvFrame& f, Refine
         if (child->Context() != WitnessContext(n) || child->Update().len <= MateLen{1}) {
           return false;
         }
-        return static_cast<bool>(TryCertifiedAndRepair(n, child->Update().len - 1, session, child.get()).admitted_rule);
+        return static_cast<bool>(
+            certified_.TryCertifiedAndRepair(n, child->Update().len - 1, session, child.get()).admitted_rule);
       };
       VisitSelectedPvWitnessChildFirst(n, session.certified_frontier.selected.get(), stopped, capture);
     }
@@ -1231,18 +1230,19 @@ RefinementFlow SearchCore::RunRefinementShortenStage(ConstructPvFrame& f, Refine
   acquire_capture_dependencies();
   const bool deferred_proposal_repaired =
       !post_adoption_extra_shorten_finished &&
-      (RepairDeferredOrProposals(n, session) || RepairSelectedDeepOrNodes(n, session));
+      (certified_.RepairDeferredOrProposals(n, session) || certified_.RepairSelectedDeepOrNodes(n, session));
   const auto selected_or_repair = post_adoption_extra_shorten_finished || deferred_proposal_repaired
                                       ? std::nullopt
-                                      : RepairSelectedOrCandidates(n, session);
+                                      : certified_.RepairSelectedOrCandidates(n, session);
   session.refinement.certified_frontier_reconstruct_due = deferred_proposal_repaired;
   // 局所H/Rの完成だけでは根の品質改善を保証しない。通常比較を続け、既存総枠と予約で停止する。
   // 不採用の再構築だけで残り反復を使わず、保持した証明を通常ShortenMateと最終化の双方へ渡す。
-  std::optional<ShortenResult> shorten_result;
+  std::optional<ShortenStage::ShortenResult> shorten_result;
   session.root_tied_alternative = false;
   session.stopped_root_proposal.reset();
   if (selected_or_repair) {
-    shorten_result.emplace(ShortenResult{selected_or_repair->update, true, MateShorteningKind::kAdmittedRule});
+    shorten_result.emplace(
+        ShortenStage::ShortenResult{selected_or_repair->update, true, MateShorteningKind::kAdmittedRule});
   } else {
     // 完成PVを保持した最終段、または駒余りのあるrootが停滞した次段では表示検査の枠を残す。
     const auto old_shorten_limit = session.shorten_search_call_limit;
@@ -1264,7 +1264,8 @@ RefinementFlow SearchCore::RunRefinementShortenStage(ConstructPvFrame& f, Refine
     const auto old_shorten_active = completed_pv_shorten_active_;
     completed_pv_shorten_active_ = completed_pv_node_end_.has_value();
     session.shorten_root_depth = n.GetDepth();
-    shorten_result = ShortenMate(n, attempt_max_len, session, session.certified_frontier.Expected(iteration_witness));
+    shorten_result =
+        shorten_.ShortenMate(n, attempt_max_len, session, session.certified_frontier.Expected(iteration_witness));
     session.shorten_root_depth = -1;
     const bool completed_pv_node_exhausted =
         completed_pv_shorten_active_ && monitor_.NodeCount() >= *completed_pv_node_end_;
@@ -1432,7 +1433,7 @@ RefinementFlow SearchCore::ReconstructRefinementRoot(ConstructPvFrame& f, Refine
                                     selected_root_update->effective_unused == 0 && iteration + 1 == f.iteration_limit;
     next_root_result = strict_reconstruct ? ReconstructStrictDisplay(n, max_len, session, last_successful_pv,
                                                                      strict_display_reconstruct_attempted)
-                                          : ResolveMate(n, attempt_max_len, session);
+                                          : resolve_.ResolveMate(n, attempt_max_len, session);
     // 通常の再構築がshortenの根上界へ届かないときだけ、完成鎖に隠れた短い保護proofを子候補値へ戻して再構築する。
     // 入れ子の子手順構築では行わない。子PVだけが先に縮むと、根のshortenが根の別手へ届かなくなることがある。
     // 根の手を指した後の局面（深さ1）から始まる最上位の手順構築も根として扱う。
@@ -1448,7 +1449,7 @@ RefinementFlow SearchCore::ReconstructRefinementRoot(ConstructPvFrame& f, Refine
       {
         const auto old_use_hidden = std::exchange(shorten_store_.use_hidden, true);
         const auto restore_use_hidden = Defer([&] { shorten_store_.use_hidden = old_use_hidden; });
-        retried = ResolveMate(n, attempt_max_len, session);
+        retried = resolve_.ResolveMate(n, attempt_max_len, session);
       }
       const bool adopt_retry =
           retried && retried->has_witness &&
@@ -1464,7 +1465,7 @@ RefinementFlow SearchCore::ReconstructRefinementRoot(ConstructPvFrame& f, Refine
     if (!strict_reconstruct && it.stopped_root_proposal_query && !ShouldStop() &&
         (!next_root_result || !next_root_result->has_witness || it.input_len < next_root_result->update.len)) {
       attempt_max_len = it.input_len;
-      next_root_result = ResolveMate(n, attempt_max_len, session);
+      next_root_result = resolve_.ResolveMate(n, attempt_max_len, session);
     }
   }
   // 未完成Hによる祖先の延期は、一度の通常ShortenMate/ResolveMate伝播までとする。
@@ -1575,7 +1576,7 @@ RefinementCandidateVerdict SearchCore::EvaluateRefinementCandidate(ConstructPvFr
   // 同長の合法PVだけでは採用しない。旧応手の短縮が完成証明で確認できた場合だけ印を付ける。
   if (candidate_valid && PvWorkBudget::NormalEnabled() && selected_root_result &&
       !HasAuditedPvTie(*next_root_result, *selected_root_result)) {
-    AuditCertifiedReselection(n, *next_root_result, *selected_root_result, session);
+    certified_.AuditCertifiedReselection(n, *next_root_result, *selected_root_result, session);
   }
   if (candidate_valid) {
     iteration_witness = next_root_result->witness;
@@ -1841,7 +1842,9 @@ void SearchCore::MeasureAndSeedCertificates(ConstructPvFrame& f) {
     ++refinement_iterations;  // 失敗した取得も残り反復を消費し、補充しない。
     current_certificate_seeded = CompleteSamePvSelectedDefenses(
         n, *root_result, *selected_root_result,
-        [&](const Node& current, MateLen limit) { return LookupCompletedPvDefense(current, limit, session, true); },
+        [&](const Node& current, MateLen limit) {
+          return certified_.LookupCompletedPvDefense(current, limit, session, true);
+        },
         stopped);
     sync_nodes();
   }
@@ -1865,7 +1868,7 @@ void SearchCore::MeasureAndSeedCertificates(ConstructPvFrame& f) {
         return true;
       };
       const auto restore = Defer([&] { certified_seed_recompare_consume_ = std::move(old_consume); });
-      reconstructed = ResolveMate(n, selected_root_update->len, session);
+      reconstructed = resolve_.ResolveMate(n, selected_root_update->len, session);
     }
     bool accepted = false;
     if (reconstructed && reconstructed->has_witness) {
@@ -1874,7 +1877,7 @@ void SearchCore::MeasureAndSeedCertificates(ConstructPvFrame& f) {
                          (certified_repair_state_.rule_proofs.empty() ||
                           HasStrictPvRuleDisplay(n, *reconstructed, [this] { return !ShouldStop(); }));
       if (valid) {
-        AuditCertifiedReselection(n, *reconstructed, *selected_root_result, session);
+        certified_.AuditCertifiedReselection(n, *reconstructed, *selected_root_result, session);
       }
       const bool audit = valid && HasAuditedPvTie(*reconstructed, *selected_root_result) &&
                          ValidateAuditedPvTie(*reconstructed, *selected_root_result, validator);
@@ -1931,7 +1934,7 @@ PvNodePtr<const PvWitnessNode> SearchCore::FindEqualRootAlternative(Node& n,
     std::optional<MateResolution> child;
     {
       const auto move_scope = n.DoMoveScoped(move);
-      child = ResolveMateAnd(n, entry.len, session, /*require_witness=*/true);
+      child = resolve_.ResolveMateAnd(n, entry.len, session, /*require_witness=*/true);
     }
     if (!child || !child->has_witness || child->update.pn != 0 || child->update.repetition_start != kMaxDepthFromRoot ||
         child->update.len + 1 != selected.update.len) {
@@ -1948,6 +1951,10 @@ PvNodePtr<const PvWitnessNode> SearchCore::FindEqualRootAlternative(Node& n,
 
 // 予算切れや返却局面の入れ子の打切りがあれば読み切っていないので、短い詰みがありうるとみなす。
 // 読み切れなくても同じ手数では結果が変わらないので、手数ごとに1回だけ調べる。
+void SearchCore::TickBlockingProgress() {
+  monitor_.TickBlockingProgress(thread_id_);
+}
+
 memo_exact::ExactSolver SearchCore::MakeMemoExactSolver(std::uint64_t read_limit, memo_exact::Rule rule) {
   memo_exact::ExactSolver solver{read_limit, memo_exact::ExactSolver::Clock::time_point::max(), rule};
   solver.SetProgress([this] { monitor_.TickPvProgress(thread_id_); });
@@ -2039,17 +2046,12 @@ bool SearchCore::SearchMemoForcedRootDisplay(ConstructPvFrame& f, std::optional<
   if (!f.last_successful_pv) {
     return false;
   }
-  const bool longer = session.memo_root.longer_len > static_cast<int>(f.last_successful_pv->size());
-  const bool airsq = !longer && session.memo_root.root_move == MOVE_NONE && session.memo_root.airsq_len > 0;
-  const auto memo_len = static_cast<std::size_t>(longer  ? session.memo_root.longer_len
-                                                 : airsq ? session.memo_root.airsq_len
-                                                         : session.memo_root.root_len);
-  const Move root_move = longer  ? session.memo_root.longer_move
-                         : airsq ? session.memo_root.airsq_root_moves.front()
-                                 : session.memo_root.root_move;
+  const bool airsq = session.memo_root.root_move == MOVE_NONE && session.memo_root.airsq_len > 0;
+  const auto memo_len = static_cast<std::size_t>(airsq ? session.memo_root.airsq_len : session.memo_root.root_len);
+  const Move root_move = airsq ? session.memo_root.airsq_root_moves.front() : session.memo_root.root_move;
   if (!IsMemoConstructionRoot(f) || f.n.GetNodeType() != NodeType::kOrNode || !session.quality_config.requested ||
-      root_move == MOVE_NONE || (!longer && memo_len >= f.last_successful_pv->size()) ||
-      memo_len > kMaxMemoForcedDisplayLen || ShouldStop()) {
+      root_move == MOVE_NONE || memo_len >= f.last_successful_pv->size() || memo_len > kMaxMemoForcedDisplayLen ||
+      ShouldStop()) {
     return false;
   }
   // airsqv の手数の手順は、打合も airsqv で判定しないと作れない。表示できなければ規則を戻す。
@@ -2231,29 +2233,6 @@ bool SearchCore::NeedsMemoExactProbe(ConstructPvFrame& f) {
                                                                   : solver.Within(f.n, memo_len).best;
     }
   }
-  // 通常の構築は打合を旧メモ定義に近い規則で捨てるので、根の手順が airsqv の最短より短いことがある
-  // (short1000 rank 789 は 9 手、airsqv は 11 手)。縮める判定だけでは延ばせないので、表示できる長さに限り
-  // airsqv の最短手数を求め、根の手の強制表示でその手数の手順を作らせる。airsqv で手順の手数の詰みを示す読みは
-  // 重いので、旧メモ定義で手順より短く詰む根に限る。旧メモ定義と手数が同じ手順は、打合を正しく扱っていることが多い。
-  session.memo_root.longer_len = 0;
-  session.memo_root.longer_move = MOVE_NONE;
-  if (!fallback && memo_len == -1 && root_cutoffs == 0 && f.n.GetDepth() == 0 &&
-      f.n.GetNodeType() == NodeType::kOrNode && len < static_cast<int>(kMaxMemoForcedDisplayLen) &&
-      MakeMemoExactSolver(kPvProbeLimit, memo_exact::Rule::kMemo).Within(f.n, len - 2).ok) {
-    for (int cap = len; cap <= static_cast<int>(kMaxMemoForcedDisplayLen); cap += 2) {
-      const auto within = solver.Within(f.n, cap);
-      if (solver.Exhausted() || solver.Cutoffs() != 0) {
-        break;
-      }
-      if (within.ok) {
-        if (cap > len) {
-          session.memo_root.longer_len = cap;
-          session.memo_root.longer_move = within.best;
-        }
-        break;
-      }
-    }
-  }
   session.memo_root.airsq_len = 0;
   session.memo_root.airsq_root_moves.clear();
   if (fallback && memo_len == -1 && !exhausted && root_cutoffs == 0 && f.n.GetDepth() == 0 &&
@@ -2289,14 +2268,13 @@ bool SearchCore::StartMemoExactProbe(ConstructPvFrame& f,
   }
   // メモ定義の反復は、縮まなければ反復前の手順へ戻す。
   const bool needs_probe = NeedsMemoExactProbe(f);
-  if (!needs_probe && session.memo_root.longer_len == 0 && session.memo_root.airsq_len == 0) {
+  if (!needs_probe && session.memo_root.airsq_len == 0) {
     return false;
   }
   // 根の手を変える短い候補は、規則の証明があると反復で棄却され続ける。強制表示が見つければ反復を省く。
-  // 延ばす表示は反復では作れないので、見つからなければ同じ手数で探し直さない。
+  // airsqv だけで短く詰む表示は反復では作れないので、見つからなければ同じ手数で探し直さない。
   std::optional<MovesFromRoot> forced;
   const bool forced_found = SearchMemoForcedRootDisplay(f, forced);
-  session.memo_root.longer_len = 0;
   session.memo_root.airsq_len = 0;
   if (!forced_found && !needs_probe) {
     return false;
@@ -2313,7 +2291,7 @@ bool SearchCore::StartMemoExactProbe(ConstructPvFrame& f,
   snapshot.emplace(MemoExactProbeSnapshot{
       f.root_result, f.root_update, f.last_successful_pv, f.selected_root_update, f.selected_root_result,
       f.iteration_witness, f.selected_line_validated, f.selected_strict, f.selected_capture_terminal,
-      f.restored_display, interposition_memo_.capture_dependent_drops, session.capture_dependence_probes});
+      f.restored_display, interposition_.Memo().capture_dependent_drops, session.capture_dependence_probes});
   session.memo_exact_probe_active = true;
   memo_exact_probe_running_ = true;
   session.capture_dependence_probes.clear();
@@ -2353,7 +2331,7 @@ void SearchCore::RestoreUnshortenedMemoExactProbe(ConstructPvFrame& f,
   session.memo_returned_capture_len.clear();
   session.memo_beyond_invalid_drops.clear();
   session.memo_beyond_probes.clear();
-  interposition_memo_.capture_dependent_drops = std::move(snapshot->capture_dependent_drops);
+  interposition_.Memo().capture_dependent_drops = std::move(snapshot->capture_dependent_drops);
   session.capture_dependence_probes = std::move(snapshot->capture_dependence_probes);
 }
 
@@ -2627,7 +2605,7 @@ bool SearchCore::ComposePartialInterpositionDisplay(ConstructPvFrame& f, std::op
         const auto nodes = virtual_limit - std::min(virtual_limit, used);
         const auto reads = session.tt_witness_read_limit -
                            std::min(session.tt_witness_read_limit, session.stats.tt_witness_read_calls);
-        const auto adjusted = independent->ReadFinitePvVirtualProof(
+        const auto adjusted = independent->Certified().ReadFinitePvVirtualProof(
             native, CalcShortenSearchLen(cap), consume, 0,
             std::min<std::uint64_t>(nodes, PvWorkBudget::Get(PvLimit::kVirtualNodes)),
             std::min<std::uint64_t>(reads, 100000), status, nullptr, nullptr, cap, true, false);
@@ -2707,8 +2685,6 @@ bool SearchCore::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
       (avoid || last_successful_pv->size() >= 7) && n.HasReceiptSupportedHistory() && !n.RepetitionStartOrInferior() &&
       !ShouldStop() && !PvMemoryBudget::LimitHit() && RemainingPvWork() > 0) {
     const bool display_trace = trace_enabled;
-    // 根の手を固定して今の手順より長い手数を求めるのは、airsqv の最短に届かない手順を延ばすときだけである。
-    const bool longer = forced_root != MOVE_NONE && max_len > last_successful_pv->size();
     const PvDisplayProofContext display_context{n};
     std::uint64_t steps = 0;
     const std::uint64_t step_limit = forced_root != MOVE_NONE ? kPvStageLimit : 100000;
@@ -2874,7 +2850,7 @@ bool SearchCore::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
           return visit_memo_and(self, left, responses);
         }
         LookupResolveCandidatesFromTt(n, responses, session);
-        MarkInvalidInterpositions(n, responses, session);
+        interposition_.MarkInvalidInterpositions(n, responses, session);
         if (!consume() || session.tt_witness_limit_hit || ShouldStop()) {
           return std::nullopt;
         }
@@ -2987,7 +2963,7 @@ bool SearchCore::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
     for (std::size_t i = 0; i < root_passes * roots.size(); ++i) {
       const auto& c = roots[i % roots.size()];
       const int display_depth = forced_root != MOVE_NONE ? static_cast<int>(max_len) - 1 : i < roots.size() ? 4 : 6;
-      if ((!longer && !avoid && static_cast<std::size_t>(display_depth + 1) >= last_successful_pv->size()) ||
+      if ((!avoid && static_cast<std::size_t>(display_depth + 1) >= last_successful_pv->size()) ||
           static_cast<std::size_t>(display_depth + 1) > max_len) {
         break;
       }
@@ -3023,8 +2999,8 @@ bool SearchCore::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
           log << move << ",";
         }
       }
-      if ((line.size() < last_successful_pv->size() || ((longer || avoid) && line.size() == max_len)) &&
-          display_valid && display_same_context && !ShouldStop() && consume()) {
+      if ((line.size() < last_successful_pv->size() || (avoid && line.size() == max_len)) && display_valid &&
+          display_same_context && !ShouldStop() && consume()) {
         if (unknown_root_candidate) {
           // root_moves_ は深さ0の手なので、深さ1の構築では証明済みの手だけを返す。
           if (n.GetDepth() != 0) {
@@ -3156,10 +3132,6 @@ std::optional<MovesFromRoot> SearchCore::FinishPvConstruction(ConstructPvFrame& 
       if (selected_unused) {
         *selected_unused = session.memo_root.forced_display_unused;
       }
-      if (f.outputs.memo_rewritten) {
-        *f.outputs.memo_rewritten =
-            last_successful_pv && session.memo_root.forced_display->size() > last_successful_pv->size();
-      }
       return session.memo_root.forced_display;
     }
     std::optional<MovesFromRoot> result;
@@ -3279,7 +3251,7 @@ std::optional<MateResolution> SearchCore::RunInitialResolveMate(Node& n,
   const MateLen max_len = request.max_len;
   // 初回は既存の証明だけで最初の手順を構築する。
   session.probe_thpn_max = 0;
-  std::optional<MateResolution> root_result = ResolveMate(n, max_len, session);
+  std::optional<MateResolution> root_result = resolve_.ResolveMate(n, max_len, session);
   ReportPvConstructionStage("resolve_mate", 0, root_result.has_value(), root_result && root_result->has_witness,
                             root_result ? root_result->update.len : MateLen::Zero(), session, stage_start_time,
                             stage_start_nodes);
@@ -3423,7 +3395,7 @@ std::optional<MovesFromRoot> SearchCore::ConstructPv(Node& n,
   auto& work_scope = *scopes.work;
   // 構築が手順の entry を保護した後は、写した短い証明が採られない。
   if (request.resolve_interposition_detours && work_scope.Owner()) {
-    ResolveInterpositionDetours(n);
+    interposition_.ResolveInterpositionDetours(n);
   }
   const auto& quality_scope = *scopes.quality;
   if (work_scope.Owner()) {
@@ -3531,7 +3503,7 @@ std::optional<MovesFromRoot> SearchCore::ConstructPv(Node& n,
     }
   }
   if (seed_pv && work_scope.Owner()) {
-    if (auto seed_result = ResolveSeedLineWitness(n, *seed_pv, session)) {
+    if (auto seed_result = resolve_.ResolveSeedLineWitness(n, *seed_pv, session)) {
       root_result = std::move(seed_result);
       root_update = root_result->update;
       initial_witness = true;
@@ -4148,7 +4120,7 @@ bool SearchCore::SearchAndUpdateCandidates(Node& n,
                                            PvConstructionSession& session) {
   SortResolveCandidates(candidates, PreferResolveMateAndCandidate);
   while (!ShouldStop() && !candidates.empty()) {
-    const auto skips = FindInferredDropSkips(n, candidates, session);
+    const auto skips = interposition_.FindInferredDropSkips(n, candidates, session);
     if (ShouldStop()) {
       return false;
     }
@@ -4521,7 +4493,7 @@ tt::SearchResult SearchCore::SearchImplCore(Node& n,
     } else if (session == nullptr && std::is_same_v<BudgetPolicy, NoBudgetPolicy> &&
                static_cast<std::uint32_t>(n.GetDepth()) >= tca_reset_min_depth_) {
       // この局面自身が TCA を起こした場合も、延長が終わったら元のしきい値へ戻す。戻さないと、親より大きい
-      // しきい値のまま深い局面に留まり、根へ戻らない。
+      // しきい値のまま深い局面に留まり、根へ戻らない(回帰テスト: tests/search/tca_threshold_restore_test.cpp)。
       // 手順構築と予算つき probe は延長後のしきい値で深く潜ることに頼るので戻さない。
       thresholds = orig_thresholds;
     }
@@ -4582,6 +4554,7 @@ void SearchCore::MaybeCollectGarbage(Color or_color) {
     return;
   }
   const bool forced = !deferred && std::exchange(undo_gc_stop_, false);
+  const auto gc_progress = [this] { TickBlockingProgress(); };
   if (private_gc_next_nodes_) {
     const auto nodes = monitor_.NodeCount();
     if ((nodes < *private_gc_next_nodes_ && !forced) || private_gc_pressure_stop_) {
@@ -4600,7 +4573,7 @@ void SearchCore::MaybeCollectGarbage(Color or_color) {
     }
     const auto capacity = tt_.GetRegularTable().Capacity();
     private_gc_next_nodes_ = PvWorkBudget::End(nodes, std::max<std::uint64_t>(1, capacity / 8));
-    const auto stats = tt_.CollectGarbage(kGcRemovalRatio, or_color);
+    const auto stats = tt_.CollectGarbage(kGcRemovalRatio, or_color, /*keep_proven=*/false, gc_progress);
     ++private_gc_count_;
     // 保護済みfinal等で回収できない表を、全slot走査で使い続けない。
     private_gc_pressure_stop_ = stats.IsUnderPressure(capacity);
@@ -4616,10 +4589,17 @@ void SearchCore::MaybeCollectGarbage(Color or_color) {
       return;
     }
     if (forced || hash_rate >= kExecuteGcHashRate) {
-      tt_.CollectGarbage(kGcRemovalRatio, or_color, keep_proven_on_gc_);
+      tt_.CollectGarbage(kGcRemovalRatio, or_color, keep_proven_on_gc_, gc_progress);
     }
     monitor_.ResetNextHashfullCheck();
   }
+}
+
+tt::SearchResult SearchCore::SearchIsolatedProbe(Node& n,
+                                                 SearchThresholds thresholds,
+                                                 MateLen len,
+                                                 IsolatedProbeBudget& budget) {
+  return SearchImplCore(n, thresholds, len, budget, nullptr, std::nullopt, PvUpdateMode::kIncremental);
 }
 
 template LocalExpansion& SearchCore::PushExpansion<LookupMode::kRelaxed>(Node& n,

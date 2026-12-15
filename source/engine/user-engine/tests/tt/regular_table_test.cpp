@@ -181,6 +181,15 @@ TEST_F(RegularTableTest, CollectGarbage) {
   EXPECT_EQ(stats.RemovalDeficit(), 0);
 }
 
+TEST_F(RegularTableTest, CollectGarbageReportsProgress) {
+  auto p = table_.PointerOf(kKey1);
+  p->Init(kKey1, HAND_ZERO, 0);
+
+  int calls = 0;
+  table_.CollectGarbage(0.5, BLACK, /*keep_proven=*/false, [&calls] { ++calls; });
+  EXPECT_GT(calls, 0);
+}
+
 TEST(RegularTableGarbageCollectTest, CompactsAcrossCircularBoundary) {
   constexpr std::size_t kCapacity = 6;
   constexpr Depth kPayloadDepth = 23;

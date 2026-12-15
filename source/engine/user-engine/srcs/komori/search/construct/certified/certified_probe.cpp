@@ -10,9 +10,9 @@
 #include <utility>
 #include <vector>
 
-#include "komori/search/core/search_core.hpp"
-#include "komori/search/core/search_core_diagnostics.hpp"
-#include "komori/search/core/search_core_internal.hpp"
+#include "komori/search/construct/certified/certified_stage.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
+#include "komori/search/construct/port/pv_diagnostics.hpp"
 #include "komori/search/pv/budget/memory_budget.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/search/pv/certificate/completed_owner.hpp"
@@ -29,7 +29,7 @@ namespace komori::search {
 
 // p99 しきい値導入時点で超過している既存関数 (params=10)。分割は行わない。
 // NOLINTNEXTLINE(readability-function-size)
-std::shared_ptr<const PvRuleProofNode> SearchCore::ReadOneLevelPvRule(
+std::shared_ptr<const PvRuleProofNode> CertifiedStage::ReadOneLevelPvRule(
     Node& n,
     const PvNodePtr<const PvProofCertificateNode>& actual,
     const std::shared_ptr<const PvRuleProofNode>& previous,
@@ -40,12 +40,12 @@ std::shared_ptr<const PvRuleProofNode> SearchCore::ReadOneLevelPvRule(
     std::uint64_t read_limit,
     PvOneLevelStatus& status,
     std::size_t request_limit) {
-  const auto start_ms = monitor_.ElapsedMs();
-  const auto start_nodes = monitor_.NodeCount();
+  const auto start_ms = core_.Monitor().ElapsedMs();
+  const auto start_nodes = core_.Monitor().NodeCount();
   PvOneLevelBudget budget{
-      [&] { return !monitor_.ShouldStop(thread_id_, true) && !PvMemoryBudget::LimitHit() && consume(); },
-      [&] { return static_cast<std::uint64_t>(monitor_.ElapsedMs() - start_ms); },
-      [&] { return monitor_.NodeCount() - start_nodes; },
+      [&] { return !core_.Monitor().ShouldStop(core_.ThreadId(), true) && !PvMemoryBudget::LimitHit() && consume(); },
+      [&] { return static_cast<std::uint64_t>(core_.Monitor().ElapsedMs() - start_ms); },
+      [&] { return core_.Monitor().NodeCount() - start_nodes; },
       std::min<std::uint64_t>(time_ms, 250),
       std::min<std::uint64_t>(node_limit, PvWorkBudget::Get(PvLimit::kOneLevelNodes)),
       std::min<std::uint64_t>(read_limit, 16384)};
@@ -57,11 +57,9 @@ std::shared_ptr<const PvRuleProofNode> SearchCore::ReadOneLevelPvRule(
           return std::nullopt;
         }
         RootMoves local_moves;
-        auto independent = std::make_unique<SearchCore>(monitor_, tt_, local_moves, thread_id_, false, false,
-                                                        pv_construction_iteration_, false);
-        independent->InheritPvSettings(*this);
+        auto independent = core_.MakeProbeCore(core_.Tt(), local_moves, core_.ThreadId(), false, false);
         ++report.solver_calls;
-        const auto adjusted_h = independent->ReadFinitePvVirtualProof(
+        const auto adjusted_h = independent->Certified().ReadFinitePvVirtualProof(
             adjusted, actual->Update().len, [&] { return shared.Checkpoint(); }, shared.AcquireMs(),
             shared.AcquireNodes(), shared.AcquireReads(), report.leaf, nullptr, nullptr, request.cap, false, true);
         if (!adjusted_h || !report.leaf.context_restored || !shared.Checkpoint()) {
@@ -74,12 +72,12 @@ std::shared_ptr<const PvRuleProofNode> SearchCore::ReadOneLevelPvRule(
         }
         return PvVirtualCaptureEvidence{request.capture, request.native_proof, adjusted_h->root, upper, adjusted_r};
       },
-      sizeof(SearchCore), request_limit);
+      core_.CoreBytes(), request_limit);
 }
 
 // p99 しきい値導入時点で超過している既存関数 (params=12)。分割は行わない。
 // NOLINTNEXTLINE(readability-function-size)
-std::optional<PvProofCertificate> SearchCore::ReadFinitePvVirtualProof(
+std::optional<PvProofCertificate> CertifiedStage::ReadFinitePvVirtualProof(
     Node& n,
     MateLen actual_cap,
     const std::function<bool()>& consume,
@@ -101,11 +99,11 @@ std::optional<PvProofCertificate> SearchCore::ReadFinitePvVirtualProof(
                                                                 : PvWorkBudget::Get(PvLimit::kVirtualLeafNodes));
   const auto read_limit = std::min<std::uint64_t>(requested_read_limit, wide_budget ? 131072 : 16384);
   std::uint64_t combined_reads{};
-  const auto started_nodes = monitor_.NodeCount();
+  const auto started_nodes = core_.Monitor().NodeCount();
   bool stopped = false;
-  const auto spent_nodes = [&] { return monitor_.NodeCount() - started_nodes; };
+  const auto spent_nodes = [&] { return core_.Monitor().NodeCount() - started_nodes; };
   const std::function<bool()> bounded = [&] {
-    stopped = stopped || spent_nodes() >= node_limit || monitor_.ShouldStop(thread_id_, true) ||
+    stopped = stopped || spent_nodes() >= node_limit || core_.Monitor().ShouldStop(core_.ThreadId(), true) ||
               PvMemoryBudget::LimitHit() || PvWorkBudget::ReadScope::Stopped() || !consume();
     return !stopped;
   };
@@ -167,8 +165,8 @@ std::optional<PvProofCertificate> SearchCore::ReadFinitePvVirtualProof(
   // 広いHをC以内の完成Rへ縮約できた場合だけ、同じ有限枠で全再認証して保持する。
   // V内の非終端取得を再帰させず、まず既存の完全Hからterminal-only Rを構築する。
   if (rule_max_len && status.certificate && status.certificate->root->Update().len > *rule_max_len && bounded()) {
-    const auto before_rule_nodes = monitor_.NodeCount();
-    const auto before_rule_ms = monitor_.ElapsedMs();
+    const auto before_rule_nodes = core_.Monitor().NodeCount();
+    const auto before_rule_ms = core_.Monitor().ElapsedMs();
     const auto remaining_reads = [&] { return read_limit - std::min(read_limit, spent_reads()); };
     const Depth rule_depth = std::min<Depth>(kMaxDepthFromRoot - n.GetDepth(), actual_cap.Len() + 3);
     PvRuleCompositionCoverage coverage;
@@ -207,8 +205,8 @@ std::optional<PvProofCertificate> SearchCore::ReadFinitePvVirtualProof(
         }
       }
     }
-    status.validation_nodes += monitor_.NodeCount() - before_rule_nodes;
-    status.validation_ms += monitor_.ElapsedMs() - before_rule_ms;
+    status.validation_nodes += core_.Monitor().NodeCount() - before_rule_nodes;
+    status.validation_ms += core_.Monitor().ElapsedMs() - before_rule_ms;
     status.rule_pool_remaining = remaining_reads();
     if (!status.rule_certificate) {
       status.certificate_stop_hit =
@@ -231,7 +229,7 @@ std::optional<PvProofCertificate> SearchCore::ReadFinitePvVirtualProof(
   return result;
 }
 
-std::shared_ptr<const PvRuleProofNode> SearchCore::ReadVirtualNativeRule(
+std::shared_ptr<const PvRuleProofNode> CertifiedStage::ReadVirtualNativeRule(
     Node& n,
     const PvNodePtr<const PvProofCertificateNode>& native,
     MateLen max_len,
@@ -251,11 +249,12 @@ std::shared_ptr<const PvRuleProofNode> SearchCore::ReadVirtualNativeRule(
     reason = "native_within_goal";
     return nullptr;
   }
-  const auto start_nodes = monitor_.NodeCount();
+  const auto start_nodes = core_.Monitor().NodeCount();
   bool stopped = false;
   const std::function<bool()> bounded = [&] {
-    stopped = stopped || monitor_.NodeCount() - start_nodes >= node_limit || monitor_.ShouldStop(thread_id_, true) ||
-              PvMemoryBudget::LimitHit() || PvWorkBudget::ReadScope::Stopped() || !consume();
+    stopped = stopped || core_.Monitor().NodeCount() - start_nodes >= node_limit ||
+              core_.Monitor().ShouldStop(core_.ThreadId(), true) || PvMemoryBudget::LimitHit() ||
+              PvWorkBudget::ReadScope::Stopped() || !consume();
     return !stopped;
   };
   // 構成・一段取得・再認証の全readはこのscopeから同じ有限枠へ課金される。
@@ -284,12 +283,11 @@ std::shared_ptr<const PvRuleProofNode> SearchCore::ReadVirtualNativeRule(
   const auto read_leaf = [&](Node& leaf_node, MateLen cap, CertifiedRepairProbe& leaf) {
     ++virtual_calls;
     RootMoves moves;
-    auto independent =
-        std::make_unique<SearchCore>(monitor_, tt_, moves, thread_id_, false, false, pv_construction_iteration_, false);
-    independent->InheritPvSettings(*this);
-    return independent->ReadFinitePvVirtualProof(leaf_node, CalcShortenSearchLen(cap), bounded, 0,
-                                                 node_limit - std::min(node_limit, monitor_.NodeCount() - start_nodes),
-                                                 remaining_reads(), leaf, nullptr, leaf_table, cap, false, true);
+    auto independent = core_.MakeProbeCore(core_.Tt(), moves, core_.ThreadId(), false, false);
+    return independent->Certified().ReadFinitePvVirtualProof(
+        leaf_node, CalcShortenSearchLen(cap), bounded, 0,
+        node_limit - std::min(node_limit, core_.Monitor().NodeCount() - start_nodes), remaining_reads(), leaf, nullptr,
+        leaf_table, cap, false, true);
   };
   const PvVirtualProofProvider provider = [&](Node& inner, Move drop, Move capture, const auto& completed,
                                               MateLen cap) -> std::optional<PvVirtualCaptureEvidence> {
@@ -309,11 +307,12 @@ std::shared_ptr<const PvRuleProofNode> SearchCore::ReadVirtualNativeRule(
     const auto nested_rule = [&](const PvNodePtr<const PvProofCertificateNode>& root, MateLen nested_max_len) {
       std::uint64_t nested_reads = 0;
       const char* nested_reason = "not_attempted";
-      return nesting > 0 ? ReadVirtualNativeRule(inner, root, nested_max_len, bounded,
-                                                 {node_limit - std::min(node_limit, monitor_.NodeCount() - start_nodes),
-                                                  virtual_call_limit, remaining_reads()},
-                                                 nested_reads, nested_reason, nesting - 1, leaf_table)
-                         : nullptr;
+      return nesting > 0
+                 ? ReadVirtualNativeRule(inner, root, nested_max_len, bounded,
+                                         {node_limit - std::min(node_limit, core_.Monitor().NodeCount() - start_nodes),
+                                          virtual_call_limit, remaining_reads()},
+                                         nested_reads, nested_reason, nesting - 1, leaf_table)
+                 : nullptr;
     };
     const auto inner_rule = nested_rule(inner_native, std::min(cap, inner_native->Update().len) - 1);
     const auto piece = move_dropped_piece(drop);
@@ -362,10 +361,10 @@ std::shared_ptr<const PvRuleProofNode> SearchCore::ReadVirtualNativeRule(
 
 // p99 しきい値導入時点で超過している既存関数 (複雑度=205, lines=421, statements=314)。分割は行わない。
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
-CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
-                                                      const CertifiedRepairProbeContext& request,
-                                                      const std::function<bool()>& consume_input,
-                                                      std::unique_ptr<tt::TranspositionTable> private_table) {
+CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
+                                                          const CertifiedRepairProbeContext& request,
+                                                          const std::function<bool()>& consume_input,
+                                                          std::unique_ptr<tt::TranspositionTable> private_table) {
   CertifiedRepairProbeContext ctx = request;
   const auto max_len = ctx.max_len;
   const auto certificate_node_limit = ctx.certificate_node_limit;
@@ -400,7 +399,7 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
   ctx.normal_rule = !actual_cap_override && PvWorkBudget::NormalEnabled();
   const auto& native_history = n.MovesFromStart();
   ctx.native_capture_rule = ctx.native_capture_dependency && ctx.normal_rule && !independent_leaf &&
-                            comparison_child_dependency && is_main_thread_ && thread_id_ == 0 &&
+                            comparison_child_dependency && core_.IsMainThread() && core_.ThreadId() == 0 &&
                             native_history.size() >= 2 && is_drop(native_history[native_history.size() - 2]) &&
                             to_sq(native_history.back()) == to_sq(native_history[native_history.size() - 2]);
   bool ordinary_without_h_capacity = false;
@@ -421,7 +420,7 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
   const Depth read_depth_limit = ctx.read_depth_limit;
   CertifiedRepairProbe probe;
   // 親の開始済み取得を完了中でも、post_adoption_extra_shorten到達後の新しい私有取得は始めない。
-  if (PvWorkBudget::ExtraShorten::LimitHit(monitor_.NodeCount())) {
+  if (PvWorkBudget::ExtraShorten::LimitHit(core_.Monitor().NodeCount())) {
     probe.table = std::move(private_table);
     probe.search_reason = "post_adoption_extra_shorten";
     probe.certificate_stop_hit = true;
@@ -450,7 +449,7 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
   probe.node_stop_limit = node_limit - node_reserve;
   if (normal_rule) {
     const auto minimum = MinimumActualPvProofNodes(n);
-    if (!consume() || ShouldStop() || PvMemoryBudget::LimitHit()) {
+    if (!consume() || core_.ShouldStop() || PvMemoryBudget::LimitHit()) {
       probe.search_reason = "stage_budget";
       probe.context_restored = true;
       return probe;
@@ -485,23 +484,22 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
   probe.table->NewSearch();
   probe.tt_init_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - init_start).count();
-  ctx.shared_start_nodes = monitor_.NodeCount();
-  ctx.shared_start_ms = monitor_.ElapsedMs();
+  ctx.shared_start_nodes = core_.Monitor().NodeCount();
+  ctx.shared_start_ms = core_.Monitor().ElapsedMs();
   RootMoves local_moves;
   const bool private_gc = PvWorkBudget::Active() && !guide_table;
-  auto local_core = std::make_unique<SearchCore>(monitor_, *probe.table, local_moves, 0, false, private_gc,
-                                                 pv_construction_iteration_, enable_pv_redundant_interposition_);
-  local_core->InheritPvSettings(*this);
+  auto local_core =
+      core_.MakeProbeCore(*probe.table, local_moves, 0, private_gc, core_.RedundantInterpositionEnabled());
   // 短い通常guideを先に探す。最後の有限枠だけ、保持根による救済へ切り替える。
   const auto unseeded_node_stop_limit = std::min(ctx.unseeded_node_limit, probe.node_stop_limit);
   ctx.unseeded_node_stop_limit = unseeded_node_stop_limit;
-  local_core->pv_node_end_ = PvWorkBudget::End(ctx.shared_start_nodes, unseeded_node_stop_limit);
+  local_core->SetPvNodeEnd(PvWorkBudget::End(ctx.shared_start_nodes, unseeded_node_stop_limit));
   if (!independent_leaf && unseeded_node_stop_limit == 0) {
-    local_core->pv_node_end_ = PvWorkBudget::End(ctx.shared_start_nodes, probe.node_stop_limit);
-    local_core->isolated_seeds_.source = &certified_repair_state_;
+    local_core->SetPvNodeEnd(PvWorkBudget::End(ctx.shared_start_nodes, probe.node_stop_limit));
+    local_core->SetIsolatedSeedSource(&core_.CertifiedRepair());
   }
   if (private_gc) {
-    local_core->private_gc_next_nodes_ = monitor_.NodeCount();
+    local_core->SetPrivateGcNextNodes(core_.Monitor().NodeCount());
     local_core->MaybeCollectGarbage(n);
   }
   if (ProbePrivatePressureStopped(n, ctx, *local_core, probe)) {
@@ -559,7 +557,7 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
     PvProofCertificateReadStatus status;
     PvProofCertificateReadDiagnostics diagnostics;
     // この索引はログの計数専用。通常proofの順序/認証/予算には使わない。
-    diagnostics.collect_duplicate_context_reads = pv_env_.trace;
+    diagnostics.collect_duplicate_context_reads = core_.Env().trace;
     // ORの任意短縮には1/4枠、選択済み合駒と全AND比較依存には親予約控除後の残容量を渡す。
     // 累計proof予約・read/logical cap・live memory上限は維持し、失敗した予約も返さない。
     if (normal_rule && !independent_leaf) {
@@ -587,7 +585,7 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
         }
         const auto relative = node.GetDepth() - before[4];
         const auto node_max_len = relative >= max_len.Len() ? MateLen::Zero() : max_len - relative;
-        const auto owned = certified_repair_state_.FindRule(node, node_max_len);
+        const auto owned = core_.CertifiedRepair().FindRule(node, node_max_len);
         return owned && owned->strict && owned->actual_unused == 0 ? owned : nullptr;
       };
       diagnostics.certified_reuse = [this, completed_rule](const Node& node, MateLen remaining) {
@@ -596,7 +594,7 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
         if (owned && owned->root->actual_root->Update().len <= remaining) {
           return owned->root->actual_root;
         }
-        return certified_repair_state_.FindActualRoot(WitnessContext(node), remaining);
+        return core_.CertifiedRepair().FindActualRoot(WitnessContext(node), remaining);
       };
       diagnostics.prefer_certified_rule = [completed_rule](const Node& node, const auto& retained) {
         const auto owned = completed_rule(node);
@@ -653,10 +651,10 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
       };
     }
     if (compose_rule) {
-      if (!virtual_proof_ledger_) {
-        virtual_proof_ledger_ = MakePvMemoryOwned<PvVirtualProofLedger>(sizeof(PvVirtualProofLedger) + 96);
+      if (!core_.VirtualProofLedger()) {
+        core_.VirtualProofLedger() = MakePvMemoryOwned<PvVirtualProofLedger>(sizeof(PvVirtualProofLedger) + 96);
       }
-      if (!virtual_proof_ledger_) {
+      if (!core_.VirtualProofLedger()) {
         probe.certificate_reason = "memory_cap";
         probe.certificate_capacity_reason = "memory_cap";
         probe.context_restored = true;
@@ -669,7 +667,7 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
         if (normal_rule && completed->Update().len <= node_max_len) {
           return consume();
         }
-        return virtual_proof_ledger_->Observe(current, completed, consume, ctx.consume_many);
+        return core_.VirtualProofLedger()->Observe(current, completed, consume, ctx.consume_many);
       };
     }
     probe.actual_certificate_cap = actual_read_max_len.value_or(max_len);
@@ -716,12 +714,12 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
     if (frozen && ctx.before.Matches(n) &&
         HasCompletedPvProofRootContract(n, *probe.certificate, probe.actual_certificate_cap, forced_root_move,
                                         certificate_node_limit)) {
-      PvCompletedOwnerReceipt value{n, certified_repair_state_.receipt_session, *probe.certificate, frozen};
+      PvCompletedOwnerReceipt value{n, core_.CertifiedRepair().receipt_session, *probe.certificate, frozen};
       const auto bytes = value.EstimatedBytes();
       const auto owner = MakePvMemoryOwned<const PvCompletedOwnerReceipt>(bytes, std::move(value));
       if (owner && !PvWorkBudget::ReadScope::Stopped() && consume() &&
-          owner->Matches(n, certified_repair_state_.receipt_session) &&
-          certified_repair_state_.RetainCompletedOwner(n, owner, consume)) {
+          owner->Matches(n, core_.CertifiedRepair().receipt_session) &&
+          core_.CertifiedRepair().RetainCompletedOwner(n, owner, consume)) {
         probe.rule_certificate = owner->Rule();
         probe.completed_owner = owner;
       }
@@ -735,11 +733,11 @@ CertifiedRepairProbe SearchCore::ProbeCertifiedRepair(Node& n,
 
 // 親が保持する完成ownerと子の完成Hから、全AND応手を比較して親の完成ownerを合成する。
 // probeをそのまま返すべきときtrueを返す。
-bool SearchCore::CompareAllAndDefenses(Node& n,
-                                       const CertifiedRepairProbeContext& ctx,
-                                       const std::function<std::optional<Move>(const Node&)>& local_guide,
-                                       CertifiedRepairProbe& probe,
-                                       std::uint64_t& owner_pool_reads) {
+bool CertifiedStage::CompareAllAndDefenses(Node& n,
+                                           const CertifiedRepairProbeContext& ctx,
+                                           const std::function<std::optional<Move>(const Node&)>& local_guide,
+                                           CertifiedRepairProbe& probe,
+                                           std::uint64_t& owner_pool_reads) {
   const auto& consume = *ctx.consume;
   const auto& before = ctx.before.context;
   const auto max_len = ctx.max_len;
@@ -748,7 +746,7 @@ bool SearchCore::CompareAllAndDefenses(Node& n,
   const auto& forced_root_move = ctx.forced_root_move;
   if (ctx.normal_rule && ctx.compose_rule && ctx.guide_table && !ctx.independent_leaf &&
       !ctx.comparison_child_dependency && !PvRuleReplayActivity::Active() && n.HasReceiptSupportedHistory() &&
-      std::any_of(certified_repair_state_.rule_proofs.begin(), certified_repair_state_.rule_proofs.end(),
+      std::any_of(core_.CertifiedRepair().rule_proofs.begin(), core_.CertifiedRepair().rule_proofs.end(),
                   [](const auto& owned) { return static_cast<bool>(owned.completed_owner); })) {
     const auto owner_pool_limit = PvWorkBudget::ReadCapacity();
     PvWorkBudget::ReadScope owner_pool{[&] {
@@ -765,7 +763,7 @@ bool SearchCore::CompareAllAndDefenses(Node& n,
       }
       const auto scope = n.DoMoveScoped(move);
       exact_child = exact_child ||
-                    static_cast<bool>(certified_repair_state_.FindCompletedOwner(n, probe.actual_certificate_cap - 1));
+                    static_cast<bool>(core_.CertifiedRepair().FindCompletedOwner(n, probe.actual_certificate_cap - 1));
     };
     if (n.GetNodeType() == NodeType::kOrNode) {
       const auto selected = forced_root_move ? forced_root_move : local_guide(n);
@@ -784,33 +782,33 @@ bool SearchCore::CompareAllAndDefenses(Node& n,
       PvCompletedOwnerStatus owner_status;
       std::uint64_t acquired_reads = 0, missing = 0;
       const auto provider = [&](Node& child, MateLen cap) {
-        auto owned = certified_repair_state_.FindCompletedOwner(child, cap);
+        auto owned = core_.CertifiedRepair().FindCompletedOwner(child, cap);
         if (owned) {
           return owned;
         }
         ++missing;
         PvCompletedOwnerStatus acquisition;
-        const auto fresh = ReadCompletedOwnerProof(child, certified_repair_state_.receipt_session, cap, local_guide,
+        const auto fresh = ReadCompletedOwnerProof(child, core_.CertifiedRepair().receipt_session, cap, local_guide,
                                                    consume, acquisition, certificate_node_limit, read_depth_limit - 1);
         acquired_reads += acquisition.fresh_child_reads;
         probe.certificate_owner_fresh_nodes += acquisition.fresh_h_nodes;
         if (!fresh && acquisition.completed_h) {
-          certified_repair_state_.Retain(*acquisition.completed_h);
+          core_.CertifiedRepair().Retain(*acquisition.completed_h);
         }
         if (fresh) {
-          certified_repair_state_.RetainCompletedOwner(child, fresh, consume);
+          core_.CertifiedRepair().RetainCompletedOwner(child, fresh, consume);
         }
         return fresh;
       };
       const auto owner = ComposeCompletedOwnerOneStep(
-          n, certified_repair_state_.receipt_session, probe.actual_certificate_cap, local_guide, provider, consume,
+          n, core_.CertifiedRepair().receipt_session, probe.actual_certificate_cap, local_guide, provider, consume,
           owner_status, certificate_node_limit, read_depth_limit, forced_root_move);
       probe.certificate_owner_fresh_nodes += owner_status.fresh_h_nodes;
       if (owner_status.completed_h) {
-        certified_repair_state_.Retain(*owner_status.completed_h);
+        core_.CertifiedRepair().Retain(*owner_status.completed_h);
       }
       if (owner && owner->Rule()->rule_upper <= max_len && consume() && !PvWorkBudget::ReadScope::Stopped() &&
-          ctx.before.Matches(n) && certified_repair_state_.RetainCompletedOwner(n, owner, consume)) {
+          ctx.before.Matches(n) && core_.CertifiedRepair().RetainCompletedOwner(n, owner, consume)) {
         probe.certificate = owner->Actual();
         probe.rule_certificate = owner->Rule();
         probe.completed_owner = owner;
@@ -819,7 +817,7 @@ bool SearchCore::CompareAllAndDefenses(Node& n,
         probe.certificate_reused_nodes = owner_status.reused_logical_nodes;
         probe.certificate_reason = "certified";
         probe.certificate_capacity_reason = "none";
-        probe.context_restored = owner->Matches(n, certified_repair_state_.receipt_session);
+        probe.context_restored = owner->Matches(n, core_.CertifiedRepair().receipt_session);
         probe.validation_nodes = ProbeCountedNodes(ctx) - probe.search_nodes;
         probe.validation_ms = ProbeElapsed(ctx) - probe.search_ms;
         probe.rule_pool_remaining = owner_pool_limit - std::min(owner_pool_limit, owner_pool_reads);
@@ -838,11 +836,11 @@ bool SearchCore::CompareAllAndDefenses(Node& n,
   return false;
 }
 
-bool SearchCore::ProbePrivatePressureStopped(Node& n,
-                                             const CertifiedRepairProbeContext& ctx,
-                                             const SearchCore& local_core,
-                                             CertifiedRepairProbe& probe) {
-  if (!local_core.private_gc_pressure_stop_) {
+bool CertifiedStage::ProbePrivatePressureStopped(Node& n,
+                                                 const CertifiedRepairProbeContext& ctx,
+                                                 const PvCorePort& local_core,
+                                                 CertifiedRepairProbe& probe) {
+  if (!local_core.PrivateGcPressureStopped()) {
     return false;
   }
   probe.result = tt::SearchResult::MakeFirstVisit(1, 1);
@@ -855,21 +853,21 @@ bool SearchCore::ProbePrivatePressureStopped(Node& n,
   return true;
 }
 
-std::uint64_t SearchCore::ProbeCountedNodes(const CertifiedRepairProbeContext& ctx) const {
-  return monitor_.NodeCount() - ctx.shared_start_nodes;
+std::uint64_t CertifiedStage::ProbeCountedNodes(const CertifiedRepairProbeContext& ctx) const {
+  return core_.Monitor().NodeCount() - ctx.shared_start_nodes;
 }
 
-TimePoint SearchCore::ProbeElapsed(const CertifiedRepairProbeContext& ctx) const {
-  return monitor_.ElapsedMs() - ctx.shared_start_ms;
+TimePoint CertifiedStage::ProbeElapsed(const CertifiedRepairProbeContext& ctx) const {
+  return core_.Monitor().ElapsedMs() - ctx.shared_start_ms;
 }
 
 // ProbeCertifiedRepair の専有TTでの探索。probeをそのまま返すべきときtrueを返す。
 // p99 しきい値導入時点で超過している既存関数 (複雑度=156, lines=228, statements=190, nest=6)。分割は行わない。
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
-bool SearchCore::RunProbeIsolatedSearch(Node& n,
-                                        const CertifiedRepairProbeContext& ctx,
-                                        CertifiedRepairProbe& probe,
-                                        std::unique_ptr<SearchCore>& local_core) {
+bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
+                                            const CertifiedRepairProbeContext& ctx,
+                                            CertifiedRepairProbe& probe,
+                                            std::unique_ptr<PvCorePort>& local_core) {
   const auto max_len = ctx.max_len;
   const auto& consume = *ctx.consume;
   const auto& actual_cap_override = ctx.actual_cap_override;
@@ -885,7 +883,7 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
     probe.context_restored = true;
     return true;
   }
-  local_core->PushExpansion(n, VisitState::kFirstVisit, probe.search_len, ExactLenTag{});
+  local_core->PushExactLenExpansion(n, VisitState::kFirstVisit, probe.search_len);
   if (forced_root_move) {
     // ORの取得候補をreaderと一致させる。遅延候補を開いてからOR根だけを限定する。
     // 子の全合法AND応手は除外しない。
@@ -896,16 +894,14 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
       }
     }
   }
-  probe.result = local_core->SearchImplCore(n, {kInfinitePnDn, kInfinitePnDn}, probe.search_len, budget, nullptr,
-                                            std::nullopt, PvUpdateMode::kIncremental);
+  probe.result = local_core->SearchIsolatedProbe(n, {kInfinitePnDn, kInfinitePnDn}, probe.search_len, budget);
   if (!independent_leaf && ctx.unseeded_node_stop_limit > 0 && ctx.unseeded_node_stop_limit < probe.node_stop_limit &&
       ProbeCountedNodes(ctx) >= ctx.unseeded_node_stop_limit && !budget.ShouldStop() && consume()) {
     // counter/TT/残時間を保持し、元の3M上限までだけ再開する。全体stopは解除しない。
-    local_core->pv_node_end_ = PvWorkBudget::End(ctx.shared_start_nodes, probe.node_stop_limit);
+    local_core->SetPvNodeEnd(PvWorkBudget::End(ctx.shared_start_nodes, probe.node_stop_limit));
     if (!local_core->ShouldStop()) {
-      local_core->isolated_seeds_.source = &certified_repair_state_;
-      probe.result = local_core->SearchImplCore(n, {kInfinitePnDn, kInfinitePnDn}, probe.search_len, budget, nullptr,
-                                                std::nullopt, PvUpdateMode::kIncremental);
+      local_core->SetIsolatedSeedSource(&core_.CertifiedRepair());
+      probe.result = local_core->SearchIsolatedProbe(n, {kInfinitePnDn, kInfinitePnDn}, probe.search_len, budget);
     }
   }
   local_core->PopExpansion();
@@ -916,7 +912,8 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
   const auto& history = n.MovesFromStart();
   const auto upper = probe.result.SearchedLen();
   if (native_capture_rule && probe.result.Pn() == 0 && upper < MateLen::MaxLen() && !budget.ShouldStop() &&
-      !local_core->ShouldStop() && !local_core->private_gc_pressure_stop_ && !ShouldStop() && before.Matches(n)) {
+      !local_core->ShouldStop() && !local_core->PrivateGcPressureStopped() && !core_.ShouldStop() &&
+      before.Matches(n)) {
     const auto depth = n.GetDepth();
     std::size_t pushed = 0, published = 0;
     const auto restore = Defer([&] {
@@ -933,11 +930,11 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
       if (result.SearchedLen() > remaining || !hand_is_equal_or_superior(n.OrHand(), data.proof_hand) ||
           (data.pv_move != MOVE_NONE &&
            (!IsUsablePvMove(n, data.pv_move) || n.RepetitionStartOrInferiorAfter(data.pv_move))) ||
-          !consume() || ShouldStop() || local_core->ShouldStop()) {
+          !consume() || core_.ShouldStop() || local_core->ShouldStop()) {
         break;
       }
       // 詰み探索の選択鎖だけを各現在contextへ戻す。完成H/Rや完成鎖を作らない。
-      tt_.Store(n, result);
+      core_.Tt().Store(n, result);
       ++published;
       if (result.SearchedLen() == MateLen::Zero() || data.pv_move == MOVE_NONE || !IsUsablePvMove(n, data.pv_move) ||
           n.RepetitionStartOrInferiorAfter(data.pv_move)) {
@@ -963,7 +960,7 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
     // より厳しい有限max_lenへのrefinementで、親の改善目標を満たした合法手順まで使い切らない。
     // 線形手順で探索だけを止め、採用は同じ残予算の全AND証明とR検証に委ねる。
     if (normal_rule && refinement_max_len) {
-      local_core->optional_pv_refinement_max_len_ = forced_root_move ? *refinement_max_len - 1 : *refinement_max_len;
+      local_core->SetOptionalPvRefinementMaxLen(forced_root_move ? *refinement_max_len - 1 : *refinement_max_len);
     }
     std::optional<MovesFromRoot> refined;
     if (forced_root_move) {
@@ -976,7 +973,7 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
             {probe.result.SearchedLen() - 1,
              [&](const MovesFromRoot& pv) { return ValidatePvSuffix(n, pv, nullptr) && IsStrictPvTerminal(n, pv); }},
             {&unused});
-        if (child_pv && !local_core->private_gc_pressure_stop_) {
+        if (child_pv && !local_core->PrivateGcPressureStopped()) {
           refined = MovesFromRoot{};
           refined->Push(*forced_root_move);
           for (const Move move : *child_pv) {
@@ -1009,7 +1006,7 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
           std::equal(ordinary->modes_.begin(), ordinary->modes_.end(), n.RepetitionModesFromStart().begin(),
                      n.RepetitionModesFromStart().end()) &&
           ordinary->update_.len <= refinement_max_len.value_or(max_len) && !budget.ShouldStop() &&
-          !local_core->ShouldStop() && !ShouldStop()) {
+          !local_core->ShouldStop() && !core_.ShouldStop()) {
         std::size_t pushed = 0, stores = 0;
         bool complete = true;
         {
@@ -1021,8 +1018,8 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
           });
           auto item = ordinary->witness_;
           while (item) {
-            if (!consume() || ShouldStop() || local_core->ShouldStop() || item->Repair() || item->Update().pn != 0 ||
-                item->Update().dn != kInfinitePnDn || item->Update().len <= MateLen::Zero() ||
+            if (!consume() || core_.ShouldStop() || local_core->ShouldStop() || item->Repair() ||
+                item->Update().pn != 0 || item->Update().dn != kInfinitePnDn || item->Update().len <= MateLen::Zero() ||
                 item->Update().len >= MateLen::MaxLen() || item->Update().repetition_start != kMaxDepthFromRoot ||
                 pushed > ordinary->update_.len.Len() ||
                 item->Update().len.Len() != ordinary->update_.len.Len() - pushed ||
@@ -1038,7 +1035,7 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
             LookupEntry entry;
             static_cast<NodeValue&>(entry) = item->Update();
             // 通常の entry としてだけ保存する。通常Storeは既存protected/complete tupleを変更しない。
-            tt_.Store(n, MakeSearchResult(entry, move));
+            core_.Tt().Store(n, MakeSearchResult(entry, move));
             ++stores;
             if (move == MOVE_NONE) {
               complete = false;
@@ -1060,12 +1057,12 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
         }
         const bool restored = before.Matches(n);
         probe.native_capture_tt_store_attempted = probe.native_capture_tt_store_attempted || stores > 0;
-        if (reporter_) {
-          DiagStream() << "pv ordinary rule transfer R=" << ordinary->update_.len << " store_calls=" << stores
-                       << " complete=" << complete << " restored=" << restored;
+        if (core_.Reporter()) {
+          core_.DiagStream() << "pv ordinary rule transfer R=" << ordinary->update_.len << " store_calls=" << stores
+                             << " complete=" << complete << " restored=" << restored;
         }
         if (complete && restored && !budget.ShouldStop() && !local_core->ShouldStop() &&
-            !local_core->private_gc_pressure_stop_ && !ShouldStop()) {
+            !local_core->PrivateGcPressureStopped() && !core_.ShouldStop()) {
           probe.search_nodes = ProbeCountedNodes(ctx);
           probe.search_ms = ProbeElapsed(ctx);
           probe.context_restored = true;
@@ -1073,7 +1070,7 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
           return true;  // Hは未知のまま。主側の通常ShortenMate/ResolveMateへ候補を戻す。
         }
       }
-      if (!local_core->private_gc_pressure_stop_ && refined &&
+      if (!local_core->PrivateGcPressureStopped() && refined &&
           refined->size() <= static_cast<std::size_t>(max_len.Len()) && ValidatePvSuffix(n, *refined, nullptr) &&
           IsStrictPvTerminal(n, *refined)) {
         const auto value = probe.table->Retrieve<LookupMode::kExactLen>(n, max_len).result;
@@ -1086,11 +1083,11 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
   if (ProbePrivatePressureStopped(n, ctx, *local_core, probe)) {
     return true;
   }
-  probe.local_node_limit_hit = local_core->pv_node_end_ && monitor_.NodeCount() >= *local_core->pv_node_end_;
+  probe.local_node_limit_hit = local_core->PvNodeEnd() && core_.Monitor().NodeCount() >= *local_core->PvNodeEnd();
   probe.search_nodes = ProbeCountedNodes(ctx);
-  probe.search_seed_hits = local_core->isolated_seeds_.hits;
+  probe.search_seed_hits = local_core->IsolatedSeedHits();
   probe.search_ms = ProbeElapsed(ctx);
-  probe.stop_reason = monitor_.StopReason();
+  probe.stop_reason = core_.Monitor().StopReason();
   if (ProbeCountedNodes(ctx) >= probe.node_stop_limit) {
     probe.stop_reason |= kNodeLimit;
   }
@@ -1110,12 +1107,12 @@ bool SearchCore::RunProbeIsolatedSearch(Node& n,
 // 完成Hと独立Bから輸送したnative Hを集め、完成R（規則証明）をprobeへ載せる。
 // p99 しきい値導入時点で超過している既存関数 (複雑度=320, lines=589, statements=447, nest=6)。分割は行わない。
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
-void SearchCore::ComposeProbeVirtualRule(Node& n,
-                                         const CertifiedRepairProbeContext& ctx,
-                                         CertifiedRepairProbe& probe,
-                                         std::unique_ptr<SearchCore>& local_core,
-                                         PvProofCertificateReadStatus& status,
-                                         std::uint64_t& rule_diagnostic_reads) {
+void CertifiedStage::ComposeProbeVirtualRule(Node& n,
+                                             const CertifiedRepairProbeContext& ctx,
+                                             CertifiedRepairProbe& probe,
+                                             std::unique_ptr<PvCorePort>& local_core,
+                                             PvProofCertificateReadStatus& status,
+                                             std::uint64_t& rule_diagnostic_reads) {
   const auto& consume = *ctx.consume;
   const auto max_len = ctx.max_len;
   const auto guide_table = ctx.guide_table;
@@ -1124,7 +1121,7 @@ void SearchCore::ComposeProbeVirtualRule(Node& n,
   const Depth read_depth_limit = ctx.read_depth_limit;
   const auto& before = ctx.before.context;
   const auto pool_limit = PvWorkBudget::ReadCapacity();
-  auto& ledger = *virtual_proof_ledger_;
+  auto& ledger = *core_.VirtualProofLedger();
   const auto virtual_reads_before = ledger.physical_reads;
   const auto outer_root_depth = n.GetDepth();
   PvInterpositionVerificationStatus rule_status;
@@ -1150,7 +1147,7 @@ void SearchCore::ComposeProbeVirtualRule(Node& n,
         continue;
       }
       request.printed = true;
-      auto stream = DiagStream();
+      auto stream = core_.DiagStream();
       stream << "pv virtual context parent=";
       for (const auto value : request.parent.ToArray()) {
         stream << value << ",";
@@ -1189,12 +1186,12 @@ void SearchCore::ComposeProbeVirtualRule(Node& n,
       request.reason = ledger.bytes >= PvVirtualProofLedger::kByteLimit ? "memory_cap" : "read_reserve";
       return;
     }
-    const auto start_nodes = monitor_.NodeCount();
+    const auto start_nodes = core_.Monitor().NodeCount();
     const auto started = std::chrono::steady_clock::now();
     const auto node_limit = ledger.NextNodeLimit();
     bool stopped = false;
     const auto bounded = [&] {
-      stopped = stopped || !shared_consume() || monitor_.NodeCount() - start_nodes >= node_limit;
+      stopped = stopped || !shared_consume() || core_.Monitor().NodeCount() - start_nodes >= node_limit;
       return !stopped;
     };
     ++ledger.calls;
@@ -1208,10 +1205,10 @@ void SearchCore::ComposeProbeVirtualRule(Node& n,
       virtual_search_table.reset();
     }
     virtual_private_query = private_query;
-    const auto proof = local_core->ReadFinitePvVirtualProof(n, actual_cap, bounded, 0, node_limit, read_limit,
-                                                            virtual_status, guide_table, &virtual_search_table,
-                                                            adjusted ? std::optional{cap} : std::nullopt, true);
-    ledger.nodes += monitor_.NodeCount() - start_nodes;
+    const auto proof = local_core->Certified().ReadFinitePvVirtualProof(
+        n, actual_cap, bounded, 0, node_limit, read_limit, virtual_status, guide_table, &virtual_search_table,
+        adjusted ? std::optional{cap} : std::nullopt, true);
+    ledger.nodes += core_.Monitor().NodeCount() - start_nodes;
     ledger.ms +=
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
     ledger.physical_reads += virtual_status.certificate_reads;
@@ -1242,15 +1239,15 @@ void SearchCore::ComposeProbeVirtualRule(Node& n,
       return nullptr;
     }
     const auto started = std::chrono::steady_clock::now();
-    const auto start_nodes = monitor_.NodeCount();
+    const auto start_nodes = core_.Monitor().NodeCount();
     const auto node_limit = ledger.NextNodeLimit();
     const auto read_limit = ledger.AvailableReads(available_reads());
     const char* reason = "not_attempted";
-    const auto rule = read_limit ? local_core->ReadVirtualNativeRule(
+    const auto rule = read_limit ? local_core->Certified().ReadVirtualNativeRule(
                                        native, request.native_proof, rule_max_len, shared_consume,
                                        {node_limit, virtual_calls, read_limit}, reads, reason, nesting, leaf_table)
                                  : nullptr;
-    ledger.nodes += monitor_.NodeCount() - start_nodes;
+    ledger.nodes += core_.Monitor().NodeCount() - start_nodes;
     ledger.physical_reads += reads;
     ledger.ms +=
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
@@ -1557,8 +1554,9 @@ void SearchCore::ComposeProbeVirtualRule(Node& n,
       normal_rule, false, far_capture_provider);
   if (normal_rule && guide_table && rule && coverage.complete && rule->projection &&
       rule->projection->update.effective_unused == 0 && rule->rule_upper <= max_len && rule->rule_upper > MateLen{2} &&
-      PvWorkBudget::Remaining(monitor_.NodeCount()) > PvWorkBudget::End(PvWorkBudget::Get(PvLimit::kFinalizationNodes),
-                                                                        PvWorkBudget::Get(PvLimit::kOneLevelNodes))) {
+      PvWorkBudget::Remaining(core_.Monitor().NodeCount()) >
+          PvWorkBudget::End(PvWorkBudget::Get(PvLimit::kFinalizationNodes),
+                            PvWorkBudget::Get(PvLimit::kOneLevelNodes))) {
     // 完成Rを保全したまま、その実上界から次のmax_lenを一度だけ試す。新たな詰み探索は行わない。
     const auto finer_read_limit = std::min<std::uint64_t>(50000, available_reads());
     // 同じprobeの完成Hと完成Rからだけadmissionする。既完成Rは保全し、unknownを否定へ変えない。
@@ -1632,7 +1630,7 @@ void SearchCore::ComposeProbeVirtualRule(Node& n,
     probe.rule_certificate = rule;  // 元H/全比較/全子参照をこのprobeとcallerで所有する。
     probe.rule_pool_remaining = available_reads();
   }
-  if (DiagnosticOutputEnabled()) {
+  if (core_.DiagnosticOutputEnabled()) {
     // 診断出力時は削除した集計が台帳1件ごとに読取り枠を消費していた。出力の有無で探索を変えないため、消費だけを残す。
     for (std::size_t pass = 0; pass < 2; ++pass) {
       for (std::size_t i = 0; i < ledger.requests.size(); ++i) {

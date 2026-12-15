@@ -71,6 +71,11 @@ class PeriodicAlarm {
     }
 
     check_skip_remain_ = kCheckSkip;
+    return Poll();
+  }
+
+  /// 間引かずに時計を確認する。呼び出しがまばらな長い処理が使う。
+  bool Poll() {
     const auto now = now_();
     if (now < next_notify_tp_) {
       return false;

@@ -54,7 +54,7 @@ class PvCompletedOwnerReceipt {
   bool Matches(const Node& n, const PvCompletedOwnerSession& session) const;
 
  private:
-  friend class SearchCore;
+  friend class CertifiedStage;
   friend std::shared_ptr<const PvCompletedOwnerReceipt> ReadCompletedOwnerProof(
       Node&,
       const PvCompletedOwnerSession&,

@@ -17,7 +17,7 @@
 
 #include "komori/common/span.hpp"
 #include "komori/diagnostic/fixture_history.hpp"
-#include "komori/search/core/proof_cycle_repair.hpp"
+#include "komori/search/construct/port/proof_cycle_repair.hpp"
 #include "komori/search/engine/crash_context.hpp"
 #include "komori/search/engine/final_pv_validation.hpp"
 #include "komori/search/engine/komoring_heights.hpp"
@@ -403,11 +403,9 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
   position.set_nodes(&counts[0]);
   const auto loaded = PvFixture::NowMs();
   const auto validator = [&root](const MovesFromRoot& pv) { return ValidatePvSuffix(root, pv, nullptr); };
-  PieceCount unused{};
   const auto replay_start_elapsed = engine->monitor_->ElapsedMs();
   const auto pv_started = PvFixture::NowMs();
   std::optional<MovesFromRoot> suffix;
-  std::optional<MovesFromRoot> fail_safe_before_construction;
   const auto is_valid_fail_safe = [&root](const MovesFromRoot& pv) {
     return ValidatePvSuffix(root, pv, nullptr) && IsStrictPvTerminal(root, pv);
   };
@@ -415,57 +413,33 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
   engine->search_cores_.front().SetKeepProvenOnGc(true);
   PvWorkBudget::TotalScope total_budget_scope{engine->search_cores_.front().TotalPvNodes(),
                                               engine->search_cores_.front().PvTotalNodeLimit()};
-  PvConstructionRequest request{MateLen{static_cast<std::uint32_t>(length)}, validator};
+  PvConstructionFlow flow{MateLen{static_cast<std::uint32_t>(length)}, validator};
   // 通常goの再生だけが通常goの完成PV作業上限を使う。mate_final は go mate と同じ設定にする。
   const bool normal_go_final = final_continuation && !mate_final;
-  request.final_restoring_loop_display = !normal_go_final && file_version != PvFixture::kRootPreVersion &&
-                                         option.node_limit == std::numeric_limits<std::uint64_t>::max();
-  request.completed_pv_work_cap = normal_go_final;
-  request.shared_completed_node_end = final_continuation ? &engine->completed_pv_node_end_ : nullptr;
-  // 通常の探索と同じく、fallback の手順は ConstructPv の前に作り、検証済みなら初期の完成 PV として渡す。
-  if (IsPvFailSafeEnabled(option)) {
-    fail_safe_before_construction = ConstructFailSafePv(MakeStrictExpander(engine->search_cores_.front()),
-                                                        MakeLocalSearcher(engine->search_cores_.front()), root,
-                                                        MateLen{static_cast<std::uint32_t>(length)});
-    if (fail_safe_before_construction && !is_valid_fail_safe(*fail_safe_before_construction)) {
-      fail_safe_before_construction.reset();
-    }
-    request.fallback_pv = fail_safe_before_construction ? &*fail_safe_before_construction : nullptr;
-  }
-  std::optional<MovesFromRoot> repair_walk_pv;
-  if (IsPvProofCycleRepairEnabled(option)) {
-    const auto repair = RepairUnsoundProofs(engine->search_cores_.front(), root,
-                                            MateLen{static_cast<std::uint32_t>(length)}, {}, &repair_walk_pv);
-    engine->reporter_->RequestedStream() << FormatProofRepairStats(repair);
-  }
+  flow.request.final_restoring_loop_display = !normal_go_final && file_version != PvFixture::kRootPreVersion &&
+                                              option.node_limit == std::numeric_limits<std::uint64_t>::max();
+  flow.request.completed_pv_work_cap = normal_go_final;
+  flow.request.shared_completed_node_end = final_continuation ? &engine->completed_pv_node_end_ : nullptr;
+  engine->PreparePvConstruction(engine->search_cores_.front(), root, flow, is_valid_fail_safe, true);
   const bool final_root_supported = detail::CanContinueFinalRootMove(engine->root_moves_, move);
   // 通常の探索と同じく、採用した完成 PV を info の pv へ出す。
   MovesFromRoot shown_pv;
   if (const auto root_index = engine->root_moves_.GetIndex(move)) {
-    request.on_progress = [&](const MovesFromRoot& candidate) {
+    flow.request.on_progress = [&](const MovesFromRoot& candidate) {
       if (const auto shown = engine->ShowConstructedPv(root, move, *root_index, candidate, shown_pv)) {
         engine->reporter_->SetBestResult(*shown, true, move);
         engine->reporter_->OutputNodeState(NodeType::kOrNode);
       }
     };
   }
-  request.resolve_interposition_detours = true;
-  request.repair_walk_pv = repair_walk_pv ? &*repair_walk_pv : nullptr;
-  bool fallback_pv_seeded = false;
-  bool repair_walk_pv_seeded = false;
-  PvConstructionOutputs pv_outputs{};
-  pv_outputs.selected_unused = &unused;
-  pv_outputs.fallback_pv_seeded = &fallback_pv_seeded;
-  pv_outputs.repair_walk_pv_seeded = &repair_walk_pv_seeded;
-  suffix = engine->search_cores_.front().ConstructPv(root, request, pv_outputs);
+  suffix = ConstructPvInFlow(engine->search_cores_.front(), root, flow);
+  const auto& fail_safe_before_construction = flow.fail_safe_before_construction;
   if (fail_safe_before_construction && suffix) {
     // 初回構築が失敗して fallback の手順を改善段へ渡したかは、ConstructPv の診断行
     // `pv construction fallback seed` で分かる。ここでは返った手順が渡した手順のままかを記録する。
     engine->reporter_->RequestedStream() << "pv fail-safe seed: len=" << fail_safe_before_construction->size() + 1
-                                         << " result_len=" << suffix->size() + 1 << " same="
-                                         << (fallback_pv_seeded && std::equal(suffix->begin(), suffix->end(),
-                                                                              fail_safe_before_construction->begin(),
-                                                                              fail_safe_before_construction->end()));
+                                         << " result_len=" << suffix->size() + 1
+                                         << " same=" << flow.ReturnedFallbackSeed(*suffix);
   }
   if (!suffix && IsPvFailSafeEnabled(option)) {
     // 再生は構築失敗をそのまま報告する。通常の探索と同じ有限探索の予算で fallback が使えたかだけを観測し、
@@ -473,12 +447,10 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
     const auto& is_valid = is_valid_fail_safe;
     const bool before_construction = fail_safe_before_construction.has_value();
     std::uint64_t spent_nodes = 0;
-    const auto fail_safe = before_construction
-                               ? fail_safe_before_construction
-                               : ConstructFailSafePv(MakeStrictExpander(engine->search_cores_.front()),
-                                                     MakeLocalSearcher(engine->search_cores_.front()), root,
-                                                     MateLen{static_cast<std::uint32_t>(length)},
-                                                     kFailSafeLastResortRepairNodes, kPvStageLimit, &spent_nodes);
+    const auto fail_safe =
+        before_construction ? fail_safe_before_construction
+                            : ConstructLastResortFailSafePv(engine->search_cores_.front(), root,
+                                                            MateLen{static_cast<std::uint32_t>(length)}, &spent_nodes);
     const bool fail_safe_valid = fail_safe && is_valid(*fail_safe);
     auto stream = engine->reporter_->RequestedStream();
     stream << "pv fail-safe probe: constructed=" << fail_safe.has_value() << " valid=" << fail_safe_valid
@@ -519,10 +491,11 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
           : "";
   TimePoint result_state_ms{};
   std::uint64_t post_digest = 0;
-  const auto result = FormatFixtureResult(*engine, root, suffix, unused, valid, strict,
-                                          suffix ? PvOriginName(fallback_pv_seeded, repair_walk_pv_seeded) : "none",
-                                          PvFixture::MaxBytes(file_version), metadata, &result_state_ms,
-                                          file_version == PvFixture::kHistoryVersion, {}, &post_digest);
+  const auto result =
+      FormatFixtureResult(*engine, root, suffix, flow.unused, valid, strict,
+                          suffix ? PvOriginName(flow.fallback_pv_seeded, flow.repair_walk_pv_seeded) : "none",
+                          PvFixture::MaxBytes(file_version), metadata, &result_state_ms,
+                          file_version == PvFixture::kHistoryVersion, {}, &post_digest);
   // 結果JSONの post_digest と同じ状態なので、再計算せず流用する。時間は result_state_ms に含まれる。
   const TimePoint post_digest_ms = 0;
   const auto reporting_started = PvFixture::NowMs();

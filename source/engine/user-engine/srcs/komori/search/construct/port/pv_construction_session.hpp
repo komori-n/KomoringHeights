@@ -1,5 +1,5 @@
-#ifndef KOMORI_SEARCH_CORE_SEARCH_CORE_INTERNAL_HPP_
-#define KOMORI_SEARCH_CORE_SEARCH_CORE_INTERNAL_HPP_
+#ifndef KOMORI_SEARCH_CONSTRUCT_PORT_PV_CONSTRUCTION_SESSION_HPP_
+#define KOMORI_SEARCH_CONSTRUCT_PORT_PV_CONSTRUCTION_SESSION_HPP_
 
 #include <algorithm>
 #include <array>
@@ -19,13 +19,14 @@
 #include <utility>
 #include <vector>
 
-#include "komori/search/core/narrow_defense_failure_log.hpp"
-#include "komori/search/core/search_core.hpp"
+#include "komori/search/construct/port/narrow_defense_failure_log.hpp"
+#include "komori/search/construct/port/pv_core_port.hpp"
 #include "komori/search/expansion/expansion_evaluator.hpp"
 #include "komori/search/expansion/local_expansion.hpp"
 #include "komori/search/expansion/search_thresholds.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/search/pv/resolve/resolve_candidate.hpp"
+#include "komori/search/pv/types/repair_state.hpp"
 #include "komori/search/pv/types/witness_helpers.hpp"
 #include "komori/shogi/hands.hpp"
 #include "komori/shogi/mate_len.hpp"
@@ -534,9 +535,6 @@ struct MemoExactRootState {
   /// (厳密探索の選んだ手が先頭)。0 は無し。強制表示が先頭から順に試す。
   int airsq_len{0};
   std::vector<Move> airsq_root_moves;
-  /// 根の手順が airsqv の最短手数に届かないときの、その手数と初手。0 は届いているか確かめられなかった。
-  int longer_len{0};
-  Move longer_move{MOVE_NONE};
   /// `root_len` が airsqv で確定した手数でなく、旧メモ定義の最短手順から立てた目安か。
   bool root_hint{false};
   /// メモ定義の反復を始める前に、根の手の強制表示が見つけた `root_len` 手の手順と駒余り。
@@ -565,12 +563,12 @@ struct PvConstructionSession {
   bool alternatives_incomplete{false};
   void BeginRefinementIteration() { alternatives_incomplete = false; }
 
-  explicit PvConstructionSession(SearchCore& core,
+  explicit PvConstructionSession(PvCorePort& core,
                                  PvWorkBudget::Settings quality_config = PvWorkBudget::SessionSettings(),
                                  bool root_work_owner = false)
-      : core{core}, env{core.pv_env_}, quality_config{quality_config}, root_work_owner{root_work_owner} {}
+      : core{core}, env{core.Env()}, quality_config{quality_config}, root_work_owner{root_work_owner} {}
 
-  SearchCore& core;
+  PvCorePort& core;
   const PvEnv& env;
   const PvWorkBudget::Settings quality_config;
   // 最外ConstructPvだけが最終監査readerを別工程へ課金する。private refinementへ枠を複製しない。
@@ -938,4 +936,4 @@ void AdvanceTtWitnessEpoch(PvConstructionSession& session);
 TtWitnessNodeKey TtWitnessChildKey(const Node& n, Move move);
 
 }  // namespace komori::search
-#endif  // KOMORI_SEARCH_CORE_SEARCH_CORE_INTERNAL_HPP_
+#endif  // KOMORI_SEARCH_CONSTRUCT_PORT_PV_CONSTRUCTION_SESSION_HPP_

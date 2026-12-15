@@ -81,6 +81,28 @@ class NormalEngineTest(unittest.TestCase):
             touch(repo / "source/Makefile", 3000)
             self.assertIn("source/Makefile", normal_engine.problem(repo))
 
+    def test_only_dependencies_of_the_normal_build_make_the_engine_stale(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(Path(folder))
+            for name in ("source/used.hpp", "source/unused.hpp"):
+                (repo / name).write_text("x")
+                touch(repo / name, 500)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            engine = repo / "source/kh-usi-engine"
+            engine.write_text("bin")
+            touch(engine, 1000)
+            # .d が無いうちは依存が分からないので、すべてのソースを見る
+            touch(repo / "source/unused.hpp", 2000)
+            self.assertIn("source/unused.hpp", normal_engine.problem(repo))
+
+            (repo / "obj/pgo").mkdir(parents=True)
+            (repo / "obj/main.d").write_text("")
+            (repo / "obj/a.d").write_text("../obj/a.o: a.cpp \\\n  used.hpp\nused.hpp:\n")
+            (repo / "obj/pgo/a.d").write_text("../obj/pgo/a.o: a.cpp unused.hpp\n")
+            self.assertIsNone(normal_engine.problem(repo))
+            touch(repo / "source/used.hpp", 2000)
+            self.assertIn("source/used.hpp", normal_engine.problem(repo))
+
     def test_explicit_engine_skips_staleness_check(self):
         with tempfile.TemporaryDirectory() as folder:
             repo = make_repo(Path(folder))

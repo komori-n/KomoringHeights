@@ -144,12 +144,12 @@ TEST_SOURCES := \
     $(COMMON_SRCS) \
     srcs/komori/search/core/search_core.cpp \
     srcs/komori/search/core/search_core_diagnostics.cpp \
-    srcs/komori/search/core/search_core_interposition.cpp \
-    srcs/komori/search/core/search_core_certified_probe.cpp \
-    srcs/komori/search/core/search_core_certified_repair.cpp \
-    srcs/komori/search/core/search_core_shorten.cpp \
-    srcs/komori/search/core/search_core_resolve_mate.cpp \
-    srcs/komori/search/core/search_core_pv_witness.cpp \
+    srcs/komori/search/construct/interposition/interposition_stage.cpp \
+    srcs/komori/search/construct/certified/certified_probe.cpp \
+    srcs/komori/search/construct/certified/certified_repair.cpp \
+    srcs/komori/search/construct/shorten/shorten_stage.cpp \
+    srcs/komori/search/construct/resolve/resolve_mate.cpp \
+    srcs/komori/search/construct/resolve/pv_witness.cpp \
     srcs/komori/search/pv/resolve/resolve_mate_lookup.cpp \
     srcs/komori/search/pv/certificate/canonical_pool.cpp \
     srcs/komori/search/pv/certificate/completed_owner.cpp \
@@ -225,14 +225,14 @@ check-no-unit-test-code:
 # -------------------------
 # 重い検査の直列化
 # -------------------------
-# 並列に走らせた検査どうしがメモリやCPUを食い潰さないよう、重い検査は主checkoutの共有ロックを排他で取って実行する。
+# 並列に走らせた検査どうしがメモリやCPUを食い潰さないよう、重い検査は git の共通dir 下の共有ロックを排他で取って実行する。
 # ロックは2つあり、同じロックの検査どうしは1本ずつ、違うロックの検査は同時に動く。
 #   BUILD_LOCK      : lint-full, test-product-flags
 #   REGRESSION_LOCK : test-pv-regressions, test-assert-engine
 # macOS には flock(1) がないため、script/heavy_lock.py（fcntl.flock）でロックを取る。
 # 公開target がロック越しに run-<target> を呼ぶ。本体は run-<target> にある。
 # 待ち時間の上限は HEAVY_LOCK_TIMEOUT 秒（既定1時間）で、超えると終了コード75で失敗する。
-# ロックの場所は全worktree共通でなければならないため、git の共通dirから主checkoutを求める。
+# ロックの場所は全worktree共通でなければならないため、git の共通dir の下に置く。
 # ロックを持つ子processからの再入は KH_HEAVY_LOCK_HELD=1 で素通しにする（自己待ちのデッドロック防止）。
 # この印はロックを区別しないため、片方のロックを持つ検査からもう片方の公開target を呼んではならない。
 #
@@ -247,7 +247,7 @@ check-no-unit-test-code:
 # 並列なのは test binary の build（-j）だけである。
 # 成果物（test_obj 以下の binary と stamp）は worktree ごとにあり、worktree 間で共有する書込先はない。
 HEAVY_LOCK_TIMEOUT ?= 3600
-HEAVY_LOCK_DIR ?= $(shell d=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && printf '%s' "$${d%/.git}/local/locks")
+HEAVY_LOCK_DIR ?= $(shell d=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && printf '%s/kh-locks' "$$d")
 BUILD_LOCK = $(HEAVY_LOCK_DIR)/heavy-build.lock
 REGRESSION_LOCK = $(HEAVY_LOCK_DIR)/heavy-regression.lock
 

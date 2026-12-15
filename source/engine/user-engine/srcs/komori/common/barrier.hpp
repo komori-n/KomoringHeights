@@ -1,6 +1,7 @@
 #ifndef KOMORI_COMMON_BARRIER_HPP_
 #define KOMORI_COMMON_BARRIER_HPP_
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -27,6 +28,25 @@ class Barrier {
     } else {
       const auto gen = generation_;
       cv_.wait(lock, [this, gen] { return gen != generation_; });
+    }
+  }
+
+  /// `Await()` と同じだが、待つ間は `interval` ごとに `poll` を呼ぶ。`poll` は内部の lock の外で呼ぶ。
+  template <typename Poll>
+  void AwaitPolling(std::chrono::milliseconds interval, Poll&& poll) {
+    std::unique_lock<std::mutex> lock{mutex_};
+    waiting_++;
+    if (waiting_ == num_threads_) {
+      waiting_ = 0;
+      generation_++;
+      cv_.notify_all();
+      return;
+    }
+    const auto gen = generation_;
+    while (!cv_.wait_for(lock, interval, [this, gen] { return gen != generation_; })) {
+      lock.unlock();
+      poll();
+      lock.lock();
     }
   }
 

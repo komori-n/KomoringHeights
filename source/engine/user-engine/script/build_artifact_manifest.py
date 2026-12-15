@@ -236,7 +236,7 @@ def check_engine_fresh(repo: Path, kind: str) -> None:
     target = repo / spec_for(kind)["target"]
     if not target.is_file():
         raise ManifestError(f"build対象がない: {target}")
-    newest = normal_engine.newest_build_input(repo)
+    newest = normal_engine.newest_engine_input(repo)
     if newest is not None and newest[0] > target.stat().st_mtime:
         raise ManifestError(
             f"通常engineがソースより古い（{newest[1]} が新しい）。build し直して検査をやり直す: {target}"

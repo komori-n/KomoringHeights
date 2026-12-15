@@ -2,7 +2,7 @@
 
 #include <gtest/gtest.h>
 
-#include "komori/search/core/search_core_internal.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
 #include "komori/search/expansion/child_results.hpp"
 #include "komori/shogi/typedefs.hpp"
 #include "test_lib.hpp"

@@ -1,3 +1,5 @@
+#include "komori/search/construct/shorten/shorten_stage.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -9,9 +11,8 @@
 #include <utility>
 #include <vector>
 
-#include "komori/search/core/search_core.hpp"
-#include "komori/search/core/search_core_diagnostics.hpp"
-#include "komori/search/core/search_core_internal.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
+#include "komori/search/construct/port/pv_diagnostics.hpp"
 #include "komori/search/pv/budget/memory_budget.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/search/pv/certificate/completed_owner.hpp"
@@ -33,10 +34,7 @@ struct ShortenWriteUndo {
   bool and_attempted;
   std::optional<MateLen> best_and_len;
   std::unordered_multimap<Key, tt::SearchResult> hidden_short_proofs;
-  std::uint32_t pv_stop_check_count;
-  std::uint32_t inc_flag;
-  CertifiedRepairState certified_repair_state;
-  RootMoves root_moves;
+  PvCoreUndoState core_state;
 };
 
 /// scope の間だけ短縮の書込みの保護を外す。外側で外した保護は内側でも外れたままにする。
@@ -144,15 +142,14 @@ std::pair<MateLen, std::vector<std::size_t>> CollectRetainedInterpositions(
 
 /// 目標に届かなかった短縮の読み直しや読み足しを戻す取消しの区間。作ると探索前の状態を写してTTの書込みの記録を始める。
 /// `Commit` で書込みを残し、`Rollback` でTTと候補・根の手などを探索前へ戻す。どちらも呼ばずに抜けると戻す。
-class SearchCore::ShortenWriteTrial {
+class ShortenStage::ShortenWriteTrial {
  public:
-  ShortenWriteTrial(SearchCore& core, ShortenOrLoop& loop, ResolveCandidate& candidate)
+  ShortenWriteTrial(PvCorePort& core, ShortenOrLoop& loop, ResolveCandidate& candidate)
       : core_{core},
         loop_{loop},
         candidate_{candidate},
-        saved_{candidate,         loop.child_max_len,           loop.and_attempted,
-               loop.best_and_len, core.shorten_store_.hidden,   core.pv_stop_check_count_,
-               core.inc_flag_,    core.certified_repair_state_, core.root_moves_} {
+        saved_{candidate,         loop.child_max_len,         loop.and_attempted,
+               loop.best_and_len, core.ShortenStore().hidden, core.SaveUndoState()} {
     core_.BeginTtWriteUndo();
   }
   ShortenWriteTrial(const ShortenWriteTrial&) = delete;
@@ -169,35 +166,32 @@ class SearchCore::ShortenWriteTrial {
 
   void Commit() {
     open_ = false;
-    core_.tt_.CommitWriteUndo();
+    core_.CommitTtWriteUndo();
   }
 
   void Rollback() {
     open_ = false;
-    core_.tt_.RollbackWriteUndo();
+    core_.RollbackTtWriteUndo();
     candidate_ = saved_.candidate;
     loop_.child_max_len = saved_.child_max_len;
     loop_.and_attempted = saved_.and_attempted;
     loop_.best_and_len = saved_.best_and_len;
-    core_.shorten_store_.hidden = std::move(saved_.hidden_short_proofs);
-    core_.pv_stop_check_count_ = saved_.pv_stop_check_count;
-    core_.inc_flag_ = saved_.inc_flag;
-    core_.certified_repair_state_ = std::move(saved_.certified_repair_state);
-    core_.root_moves_ = saved_.root_moves;
+    core_.ShortenStore().hidden = std::move(saved_.hidden_short_proofs);
+    core_.RestoreUndoState(std::move(saved_.core_state));
   }
 
  private:
-  SearchCore& core_;
+  PvCorePort& core_;
   ShortenOrLoop& loop_;
   ResolveCandidate& candidate_;
   ShortenWriteUndo saved_;
   bool open_{true};
 };
 
-std::optional<SearchCore::ShortenResult> SearchCore::ShortenMate(Node& n,
-                                                                 MateLen max_len,
-                                                                 PvConstructionSession& session,
-                                                                 const PvWitnessNode* expected_witness) {
+std::optional<ShortenStage::ShortenResult> ShortenStage::ShortenMate(Node& n,
+                                                                     MateLen max_len,
+                                                                     PvConstructionSession& session,
+                                                                     const PvWitnessNode* expected_witness) {
   if ((session.finalization_ready || session.witness_reconstruct_ready) && session.ShouldStop()) {
     return std::nullopt;
   }
@@ -216,19 +210,19 @@ std::optional<SearchCore::ShortenResult> SearchCore::ShortenMate(Node& n,
   return std::nullopt;
 }
 
-bool SearchCore::IsShortenStopped(PvConstructionSession& session) {
-  return ShouldStop() || session.shorten_limit_hit || IsLocalSliceStopped(session);
+bool ShortenStage::IsShortenStopped(PvConstructionSession& session) {
+  return core_.ShouldStop() || session.shorten_limit_hit || IsLocalSliceStopped(session);
 }
 
-bool SearchCore::IsShortenStoppedOrMemoryLimitHit(PvConstructionSession& session) {
+bool ShortenStage::IsShortenStoppedOrMemoryLimitHit(PvConstructionSession& session) {
   return IsShortenStopped(session) || PvMemoryBudget::LimitHit();
 }
 
-bool SearchCore::ProbeUnknownChild(ShortenOrLoop& loop,
-                                   ResolveCandidate& candidate,
-                                   PnDn probe_threshold,
-                                   std::uint64_t node_limit,
-                                   std::optional<MateLen> explicit_max_len) {
+bool ShortenStage::ProbeUnknownChild(ShortenOrLoop& loop,
+                                     ResolveCandidate& candidate,
+                                     PnDn probe_threshold,
+                                     std::uint64_t node_limit,
+                                     std::optional<MateLen> explicit_max_len) {
   Node& n = loop.n;
   PvConstructionSession& session = loop.session;
   const SearchThresholds thresholds{probe_threshold, kInfiniteThreshold};
@@ -251,13 +245,13 @@ bool SearchCore::ProbeUnknownChild(ShortenOrLoop& loop,
   }
   // 1つの未解決候補のprobeが短縮の総枠を使い切らないよう、1回の局面数を呼び出し側の配分で制限する。
   candidate.lookup =
-      ProbeAnd(n, probe_max_len, thresholds, session, nullptr, /*retry_after_tca=*/true, nullptr, node_limit);
+      core_.ProbeAnd(n, probe_max_len, thresholds, session, nullptr, /*retry_after_tca=*/true, nullptr, node_limit);
   return true;
 }
 
-void SearchCore::ShortenNewProof(ShortenOrLoop& loop,
-                                 ResolveCandidate& candidate,
-                                 std::optional<std::uint64_t> slice_calls) {
+void ShortenStage::ShortenNewProof(ShortenOrLoop& loop,
+                                   ResolveCandidate& candidate,
+                                   std::optional<std::uint64_t> slice_calls) {
   Node& n = loop.n;
   PvConstructionSession& session = loop.session;
   // 親の上界内に収まる新しい子証明は、先に再読した別候補のslackだけで除外しない。
@@ -278,20 +272,20 @@ void SearchCore::ShortenNewProof(ShortenOrLoop& loop,
   std::uint64_t long_proof_memo_reads = 0;
   if (!promising && !ReprobeLongNewProof(loop, candidate)) {
     if (!session.memo_exact_probe_active || !loop.best_and_len || *loop.best_and_len == MateLen::Zero() ||
-        IsShortenStopped(session) || ShouldStop() || !session.root_work_owner || tt_.WriteUndoActive()) {
+        IsShortenStopped(session) || core_.ShouldStop() || !session.root_work_owner || core_.Tt().WriteUndoActive()) {
       return;
     }
     long_proof_calls = session.stats.shorten_search_calls;
     long_proof_memo_reads = session.memo_exact_reads;
-    long_proof_trial.emplace(*this, loop, candidate);
+    long_proof_trial.emplace(core_, loop, candidate);
     loop.child_max_len = std::min(loop.child_max_len, *loop.best_and_len - 1);
   }
   RecurseNewProof(loop, candidate, slice_calls, ordinarily_promising);
   if (!long_proof_trial) {
     return;
   }
-  if (candidate.lookup.pn == 0 && long_proof_trial->Saved().best_and_len &&
-      candidate.lookup.len < *long_proof_trial->Saved().best_and_len) {
+  if (candidate.lookup.pn == 0 &&
+      candidate.lookup.len < long_proof_trial->Saved().best_and_len.value_or(MateLen::Min())) {
     long_proof_trial->Commit();
     loop.child_max_len = std::min(long_proof_trial->Saved().child_max_len, candidate.lookup.len);
     return;
@@ -301,10 +295,10 @@ void SearchCore::ShortenNewProof(ShortenOrLoop& loop,
   session.memo_exact_reads = long_proof_memo_reads;
 }
 
-void SearchCore::RecurseNewProof(ShortenOrLoop& loop,
-                                 ResolveCandidate& candidate,
-                                 std::optional<std::uint64_t> slice_calls,
-                                 bool ordinarily_promising) {
+void ShortenStage::RecurseNewProof(ShortenOrLoop& loop,
+                                   ResolveCandidate& candidate,
+                                   std::optional<std::uint64_t> slice_calls,
+                                   bool ordinarily_promising) {
   Node& n = loop.n;
   PvConstructionSession& session = loop.session;
   loop.child_max_len = std::min(loop.child_max_len, candidate.lookup.len);
@@ -318,9 +312,9 @@ void SearchCore::RecurseNewProof(ShortenOrLoop& loop,
   const bool local_slice = (!ordinarily_promising || slice_calls) && !session.shorten_slice;
   const PvConstructionSession::ScopedShortenSlice slice_scope{
       session,
-      local_slice ? std::optional{PvWorkBudget::Share::Window(monitor_.NodeCount(), session.stats.shorten_search_calls,
-                                                              PvWorkBudget::Get(PvLimit::kRetryCandidateNodes),
-                                                              slice_calls.value_or(kPvProbeLimit))}
+      local_slice ? std::optional{PvWorkBudget::Share::Window(
+                        core_.Monitor().NodeCount(), session.stats.shorten_search_calls,
+                        PvWorkBudget::Get(PvLimit::kRetryCandidateNodes), slice_calls.value_or(kPvProbeLimit))}
                   : std::nullopt,
       local_slice};
   const OffPvInterpositionProbeWindow probe_window{n, session, loop.expected_witness, expected_child};
@@ -330,7 +324,7 @@ void SearchCore::RecurseNewProof(ShortenOrLoop& loop,
   const bool child_stopped_by_ancestor_limit = std::exchange(session.shorten.shorten_stopped_by_ancestor_limit, false);
   const bool budget_stopped = session.shorten_slice && session.ShouldStop();
   // 追加枠での未完結果は採らず、取得済みの完成proven上界を維持する。
-  if (entry && !budget_stopped && !session.shorten_slice_limit_hit && !ShouldStop()) {
+  if (entry && !budget_stopped && !session.shorten_slice_limit_hit && !core_.ShouldStop()) {
     loop.stopped_by_ancestor_limit = loop.stopped_by_ancestor_limit || child_stopped_by_ancestor_limit;
     candidate.lookup = entry->entry;
     candidate.bound_kind = entry->kind;
@@ -340,17 +334,17 @@ void SearchCore::RecurseNewProof(ShortenOrLoop& loop,
   loop.and_attempted = true;
 }
 
-bool SearchCore::ReprobeLongNewProof(ShortenOrLoop& loop, ResolveCandidate& candidate) {
+bool ShortenStage::ReprobeLongNewProof(ShortenOrLoop& loop, ResolveCandidate& candidate) {
   PvConstructionSession& session = loop.session;
   // probe の長さ上限は目標+kShortenSearchLenMargin と緩く、真に短い手にも長い証明を返すため slack 内の限度で読み直す。
   // 上限内に届かない読み直しの書込みは後の探索を変えないよう戻し、初回手順の劣化を防ぐため根の改善だけで行う。
-  if (!session.root_improvement || !loop.best_and_len || IsShortenStopped(session) || ShouldStop() ||
-      !session.root_work_owner || tt_.WriteUndoActive()) {
+  if (!session.root_improvement || !loop.best_and_len || IsShortenStopped(session) || core_.ShouldStop() ||
+      !session.root_work_owner || core_.Tt().WriteUndoActive()) {
     return false;
   }
   const MateLen strict_len = *loop.best_and_len + kShortenAndLenSlack;
   const auto saved_shorten_search_calls = session.stats.shorten_search_calls;
-  ShortenWriteTrial trial{*this, loop, candidate};
+  ShortenWriteTrial trial{core_, loop, candidate};
   if (ProbeUnknownChild(loop, candidate, kInfiniteThreshold, PvWorkBudget::Get(PvLimit::kUnknownProbeNodes),
                         strict_len) &&
       candidate.lookup.pn == 0 && candidate.lookup.len <= strict_len) {
@@ -362,7 +356,7 @@ bool SearchCore::ReprobeLongNewProof(ShortenOrLoop& loop, ResolveCandidate& cand
   return false;
 }
 
-std::optional<MateLen> SearchCore::RootShorterProbeLen(const ShortenOrLoop& loop, const ResolveCandidate& candidate) {
+std::optional<MateLen> ShortenStage::RootShorterProbeLen(const ShortenOrLoop& loop, const ResolveCandidate& candidate) {
   if (loop.n.GetDepth() != 0 || !loop.session.root_improvement) {
     return std::nullopt;
   }
@@ -382,7 +376,7 @@ std::optional<MateLen> SearchCore::RootShorterProbeLen(const ShortenOrLoop& loop
   return *shortest_other - 2;
 }
 
-void SearchCore::ShortenOrUnknownChild(ShortenOrLoop& loop, ResolveCandidate& candidate) {
+void ShortenStage::ShortenOrUnknownChild(ShortenOrLoop& loop, ResolveCandidate& candidate) {
   Node& n = loop.n;
   PvConstructionSession& session = loop.session;
   if (candidate.lookup.pn >= kInfiniteThreshold || candidate.lookup.resolved || loop.node_max_len <= MateLen{1}) {
@@ -419,7 +413,7 @@ void SearchCore::ShortenOrUnknownChild(ShortenOrLoop& loop, ResolveCandidate& ca
   }
 }
 
-void SearchCore::ExtendRootUnknownProbes(ShortenOrLoop& loop) {
+void ShortenStage::ExtendRootUnknownProbes(ShortenOrLoop& loop) {
   Node& n = loop.n;
   PvConstructionSession& session = loop.session;
   if (n.GetDepth() != 0 || loop.node_max_len <= MateLen{1}) {
@@ -439,7 +433,7 @@ void SearchCore::ExtendRootUnknownProbes(ShortenOrLoop& loop) {
   });
   for (std::size_t i = 0; i < pending.size(); ++i) {
     // 目標に届かなかった読み足しはTTごと戻すので、戻せない文脈では読み足さない。
-    if (IsShortenStopped(session) || ShouldStop() || !session.root_work_owner || tt_.WriteUndoActive()) {
+    if (IsShortenStopped(session) || core_.ShouldStop() || !session.root_work_owner || core_.Tt().WriteUndoActive()) {
       return;
     }
     ResolveCandidate& candidate = *pending[i];
@@ -457,7 +451,7 @@ void SearchCore::ExtendRootUnknownProbes(ShortenOrLoop& loop) {
     }
     // 目標に届かなかった読み足しの長い証明や未解決の途中結果は、後の候補や次の短縮反復の探索を変える。
     // 目標以下の証明を得たときだけ書込みを残し、それ以外は読み足す前へ戻す。消費したnode数は戻さない。
-    ShortenWriteTrial trial{*this, loop, candidate};
+    ShortenWriteTrial trial{core_, loop, candidate};
     ExtendRootUnknownProbe(loop, candidate, pending.size() - i, tightened_max_len);
     if (candidate.lookup.pn == 0 && candidate.lookup.len <= tightened_max_len) {
       trial.Commit();
@@ -467,19 +461,19 @@ void SearchCore::ExtendRootUnknownProbes(ShortenOrLoop& loop) {
   }
 }
 
-void SearchCore::ExtendRootUnknownProbe(ShortenOrLoop& loop,
-                                        ResolveCandidate& candidate,
-                                        std::uint64_t pending,
-                                        MateLen tightened_max_len) {
+void ShortenStage::ExtendRootUnknownProbe(ShortenOrLoop& loop,
+                                          ResolveCandidate& candidate,
+                                          std::uint64_t pending,
+                                          MateLen tightened_max_len) {
   PvConstructionSession& session = loop.session;
   // 残りのPV予算を、この手と後に残る未解決の初手、後段の短縮で等分する。
-  const std::uint64_t start_nodes = monitor_.NodeCount();
+  const std::uint64_t start_nodes = core_.Monitor().NodeCount();
   const std::uint64_t start_calls = session.stats.shorten_search_calls;
   const std::uint64_t allocation =
       std::min(PvWorkBudget::Get(PvLimit::kUnknownProbeNodes), PvWorkBudget::Remaining(start_nodes) / (pending + 1));
   // 呼出回数は局面数の配分と、TTのGC発動線までの空きに収める。目標に届かない読み足しの書込みは戻すので、
   // GCを起こしてまでTTを埋めない。局面数を数えずGCも起きない文脈で、満杯のTTの走査が伸び続けるのも防ぐ。
-  const auto& table = tt_.GetRegularTable();
+  const auto& table = core_.Tt().GetRegularTable();
   const std::uint64_t tt_room = static_cast<std::uint64_t>(
       std::max(0.0, kExecuteGcHashRate - table.CalculateHashRate()) * static_cast<double>(table.Capacity()));
   std::uint64_t call_allocation = std::min(allocation, tt_room);
@@ -492,7 +486,7 @@ void SearchCore::ExtendRootUnknownProbe(ShortenOrLoop& loop,
       std::max(IncrementPnDn(candidate.lookup.pn),
                std::min(CalcProbeThpn(candidate.lookup.pn, loop.probe_thpn_max), kInfiniteThreshold / 2) * 2);
   for (;;) {
-    const std::uint64_t spent_nodes = monitor_.NodeCount() - start_nodes;
+    const std::uint64_t spent_nodes = core_.Monitor().NodeCount() - start_nodes;
     const std::uint64_t spent_calls = session.stats.shorten_search_calls - start_calls;
     if (spent_nodes >= allocation || spent_calls >= call_allocation) {
       return;
@@ -506,10 +500,10 @@ void SearchCore::ExtendRootUnknownProbe(ShortenOrLoop& loop,
     {
       const PvConstructionSession::ScopedShortenSlice slice_scope{
           session,
-          probe_slice
-              ? std::optional{PvWorkBudget::Share::Window(monitor_.NodeCount(), session.stats.shorten_search_calls,
-                                                          allocation - spent_nodes, call_allocation - spent_calls)}
-              : std::nullopt,
+          probe_slice ? std::optional{PvWorkBudget::Share::Window(
+                            core_.Monitor().NodeCount(), session.stats.shorten_search_calls, allocation - spent_nodes,
+                            call_allocation - spent_calls)}
+                      : std::nullopt,
           probe_slice};
       const auto shorter_len = RootShorterProbeLen(loop, candidate);
       probed = ProbeUnknownChild(loop, candidate, threshold, allocation - spent_nodes,
@@ -540,7 +534,7 @@ void SearchCore::ExtendRootUnknownProbe(ShortenOrLoop& loop,
     // 打ち切った、反証した、詰み手数の下界が目標を超えた、または pn と dn が動かない(探索長の上限で読み進めない)。
     if (probe_slice_limit_hit || candidate.lookup.dn == 0 || candidate.lookup.pn >= kInfiniteThreshold ||
         candidate.lookup.repetition_start < kMaxDepthFromRoot || candidate.lookup.len > tightened_max_len ||
-        IsShortenStopped(session) || ShouldStop() ||
+        IsShortenStopped(session) || core_.ShouldStop() ||
         (candidate.lookup.pn == before_pn && candidate.lookup.dn == before_dn)) {
       return;
     }
@@ -550,7 +544,7 @@ void SearchCore::ExtendRootUnknownProbe(ShortenOrLoop& loop,
   }
 }
 
-bool SearchCore::ShortenExistingProof(ShortenOrLoop& loop, ResolveCandidate& candidate) {
+bool ShortenStage::ShortenExistingProof(ShortenOrLoop& loop, ResolveCandidate& candidate) {
   Node& n = loop.n;
   PvConstructionSession& session = loop.session;
   bool recursive_update = false;
@@ -579,9 +573,10 @@ bool SearchCore::ShortenExistingProof(ShortenOrLoop& loop, ResolveCandidate& can
       session.root_construction && n.GetDepth() == 1 ? std::max(candidate_nodes, kPvStageLimit) : candidate_nodes;
   const PvConstructionSession::ScopedShortenSlice slice_scope{
       session,
-      local_slice ? std::optional{PvWorkBudget::Share::Window(monitor_.NodeCount(), session.stats.shorten_search_calls,
-                                                              existing_node_limit, kPvProbeLimit)}
-                  : std::nullopt,
+      local_slice
+          ? std::optional{PvWorkBudget::Share::Window(core_.Monitor().NodeCount(), session.stats.shorten_search_calls,
+                                                      existing_node_limit, kPvProbeLimit)}
+          : std::nullopt,
       local_slice};
   const OffPvInterpositionProbeWindow probe_window{n, session, loop.expected_witness, expected_child};
   session.shorten.shorten_ancestor_limit_end_ply = loop.ancestor_limit_end_ply;
@@ -590,7 +585,7 @@ bool SearchCore::ShortenExistingProof(ShortenOrLoop& loop, ResolveCandidate& can
   const bool child_stopped_by_ancestor_limit = std::exchange(session.shorten.shorten_stopped_by_ancestor_limit, false);
   const bool budget_stopped = session.shorten_slice && session.ShouldStop();
   // 局所中断した再帰の結果は採らず、取得済みの旧proofを次候補のfallbackに残す。
-  if (entry && !budget_stopped && !session.shorten_slice_limit_hit && !ShouldStop()) {
+  if (entry && !budget_stopped && !session.shorten_slice_limit_hit && !core_.ShouldStop()) {
     recursive_update = true;
     loop.stopped_by_ancestor_limit = loop.stopped_by_ancestor_limit || child_stopped_by_ancestor_limit;
     candidate.lookup = entry->entry;
@@ -601,7 +596,7 @@ bool SearchCore::ShortenExistingProof(ShortenOrLoop& loop, ResolveCandidate& can
   loop.and_attempted = true;
   if (recursive_update) {
     // 再帰が採用した値の `resolved` をそのまま引き継ぐ。
-  } else if (budget_stopped || session.shorten_slice_limit_hit || ShouldStop()) {
+  } else if (budget_stopped || session.shorten_slice_limit_hit || core_.ShouldStop()) {
     // 再帰が中断・予算切れで終わった候補は調べ残しとして記録し、`resolved` は立てない。
     candidate.lookup.resolved = false;
     candidate.alternatives_incomplete = true;
@@ -612,7 +607,7 @@ bool SearchCore::ShortenExistingProof(ShortenOrLoop& loop, ResolveCandidate& can
   return recursive_update;
 }
 
-void SearchCore::ShortenOrProvenChild(ShortenOrLoop& loop, ResolveCandidate& candidate) {
+void ShortenStage::ShortenOrProvenChild(ShortenOrLoop& loop, ResolveCandidate& candidate) {
   Node& n = loop.n;
   PvConstructionSession& session = loop.session;
   // 劣等持駒の証明の保護は、その持駒の局面で縮めたことしか表さない。持駒が多いと短い詰みがあり得るため、
@@ -622,7 +617,7 @@ void SearchCore::ShortenOrProvenChild(ShortenOrLoop& loop, ResolveCandidate& can
                                                               : candidate.lookup.len > loop.child_max_len;
   if (candidate.lookup.resolved && len_may_shrink &&
       n.GetDepth() <= static_cast<Depth>(kShortenInferiorProtectionMaxDepth) &&
-      !HasExactProtectedProofAfter(n, candidate.move)) {
+      !core_.HasExactProtectedProofAfter(n, candidate.move)) {
     candidate.lookup.resolved = false;
   }
   const auto before = candidate.lookup;
@@ -647,7 +642,7 @@ void SearchCore::ShortenOrProvenChild(ShortenOrLoop& loop, ResolveCandidate& can
   const auto failure = session.shorten.far_longer_proof_failures.find(failure_key);
   const bool known_failure =
       failure != session.shorten.far_longer_proof_failures.end() && loop.child_max_len.Len() <= failure->second;
-  const bool outer_unprotected = shorten_store_.unprotected;
+  const bool outer_unprotected = core_.ShortenStore().unprotected;
   // 大きく長い旧証明の外側の再帰は、目標に届かなければ書込みを戻す。戻せない文脈では再帰しない。
   // 内側の再帰は外側の戻しに含まれる。目標が kShortenFarLongerProofMinTarget 未満なら外側では再帰せず、
   // 内側では小さい call 上限の slice を置いて再帰する。
@@ -656,13 +651,13 @@ void SearchCore::ShortenOrProvenChild(ShortenOrLoop& loop, ResolveCandidate& can
   const bool far_allowed =
       !far_longer_than_target ||
       (!known_failure &&
-       (outer_unprotected || (!far_small_target && session.root_work_owner && !tt_.WriteUndoActive())));
+       (outer_unprotected || (!far_small_target && session.root_work_owner && !core_.Tt().WriteUndoActive())));
   if (!candidate.lookup.resolved && far_allowed) {
-    const auto unprotected_scope = UnprotectShortenStore(shorten_store_.unprotected, far_longer_than_target);
+    const auto unprotected_scope = UnprotectShortenStore(core_.ShortenStore().unprotected, far_longer_than_target);
     std::optional<ShortenWriteTrial> trial;
     const std::uint64_t memo_reads_before = session.memo_exact_reads;
     if (far_outermost) {
-      trial.emplace(*this, loop, candidate);
+      trial.emplace(core_, loop, candidate);
     }
     // 目標に届かない再帰は大きな木を辿ることがあるので、外側の1回ごとに局所sliceで抑える。
     // 親sliceがあれば、その残りの中に入れ子で置く。call予算は残りの半分までにして、
@@ -670,7 +665,7 @@ void SearchCore::ShortenOrProvenChild(ShortenOrLoop& loop, ResolveCandidate& can
     const bool own_slice = far_outermost || far_small_target;
     std::optional<PvWorkBudget::Share> far_slice;
     if (own_slice) {
-      const auto nodes = monitor_.NodeCount();
+      const auto nodes = core_.Monitor().NodeCount();
       const auto calls = session.stats.shorten_search_calls;
       std::uint64_t node_limit = PvWorkBudget::Default(PvLimit::kNarrowDefenseNodes);
       std::uint64_t call_limit = std::numeric_limits<std::uint64_t>::max();
@@ -697,7 +692,7 @@ void SearchCore::ShortenOrProvenChild(ShortenOrLoop& loop, ResolveCandidate& can
     }
     const bool far_failed = far_longer_than_target && candidate.lookup.len > recursive_query_len;
     // 取消しの区間がGCの延期で止まった失敗は、GCの後に届き得るので記録しない。
-    if (far_failed && !UndoGcStopped()) {
+    if (far_failed && !core_.UndoGcStopped()) {
       auto& failed_target = session.shorten.far_longer_proof_failures[failure_key];
       failed_target = std::max(failed_target, static_cast<std::uint16_t>(recursive_query_len.Len()));
     }
@@ -720,13 +715,13 @@ void SearchCore::ShortenOrProvenChild(ShortenOrLoop& loop, ResolveCandidate& can
   }
 }
 
-std::optional<MateShortening> SearchCore::ShortenMateOr(Node& n,
-                                                        MateLen max_len,
-                                                        MateLen node_max_len,
-                                                        PnDn probe_thpn_max,
-                                                        PvConstructionSession& session,
-                                                        const PvWitnessNode* expected_witness,
-                                                        bool* selection_changed) {
+std::optional<MateShortening> ShortenStage::ShortenMateOr(Node& n,
+                                                          MateLen max_len,
+                                                          MateLen node_max_len,
+                                                          PnDn probe_thpn_max,
+                                                          PvConstructionSession& session,
+                                                          const PvWitnessNode* expected_witness,
+                                                          bool* selection_changed) {
   const int ancestor_limit_end_ply = std::exchange(session.shorten.shorten_ancestor_limit_end_ply, 0);
   bool stopped_by_ancestor_limit = false;
   const auto publish_stopped_by_ancestor_limit =
@@ -739,7 +734,7 @@ std::optional<MateShortening> SearchCore::ShortenMateOr(Node& n,
   const bool can_limit_one_ply_probe = max_len == MateLen{1};
   const bool needs_terminal_mate_check = can_limit_one_ply_probe && n.Pos().in_check();
   Move mate_move = MOVE_NONE;
-  if (const auto one_ply_mate = TryStoreOnePlyMate(n, max_len, &mate_move)) {
+  if (const auto one_ply_mate = core_.TryStoreOnePlyMate(n, max_len, &mate_move)) {
     if (selection_changed != nullptr) {
       *selection_changed = expected_witness == nullptr || expected_witness->GetMove() != mate_move ||
                            expected_witness->Next() != nullptr;
@@ -763,18 +758,19 @@ std::optional<MateShortening> SearchCore::ShortenMateOr(Node& n,
       const auto move_scope = n.DoMoveScoped<kSkipRepetitionJudge>(candidate.move);
       if (IsMatedForPv(n.Pos())) {
         candidate.lookup = MakeTerminalEntry(n, /*proof_by_invalid_drop=*/false);
-        StoreNodeValue(n, MOVE_NONE, candidate.lookup, /*pv_chain_complete=*/true);
+        core_.StoreNodeValue(n, MOVE_NONE, candidate.lookup, /*pv_chain_complete=*/true);
         continue;
       }
     }
-    if (const auto entry = LookupBestEntryAfter(n, candidate.move)) {
+    if (const auto entry = core_.LookupBestEntryAfter(n, candidate.move)) {
       candidate.lookup = *entry;
     }
     // 完成鎖は短縮結果で置き換わらず、保護だけが付く。その手数を使うと、同じ局面へ別の手順から来たとき、
     // 既に見つけた短い証明を使わずに長い値で親を返す。隠れた短い証明の手数を短縮済みとして使い、再帰しない
     // (再帰で増える保存が後の ResolveMate を変える)。手順は根の ResolveMate が隠れた証明で組み直す。
-    if (candidate.lookup.pn == 0 && candidate.lookup.resolved && !shorten_store_.hidden.empty()) {
-      if (const auto hidden = LookupHiddenShortProof(n.BoardKeyAfter(candidate.move), n.OrHandAfter(candidate.move));
+    if (candidate.lookup.pn == 0 && candidate.lookup.resolved && !core_.ShortenStore().hidden.empty()) {
+      if (const auto hidden =
+              core_.LookupHiddenShortProof(n.BoardKeyAfter(candidate.move), n.OrHandAfter(candidate.move));
           hidden && ComparePvCandidate(PvSide::kAttacker, hidden->len, hidden->effective_unused, candidate.lookup.len,
                                        candidate.lookup.effective_unused) == PvOrder::kLhsBetter) {
         candidate.lookup = *hidden;
@@ -784,7 +780,7 @@ std::optional<MateShortening> SearchCore::ShortenMateOr(Node& n,
     if (!candidate.lookup.in_tt) {
       const auto move_scope = n.DoMoveScoped(candidate.move);
       const SearchThresholds thresholds{kPnDnUnit, kInfiniteThreshold};
-      candidate.lookup = ProbeAnd(n, MateLen{3}, thresholds, session);
+      candidate.lookup = core_.ProbeAnd(n, MateLen{3}, thresholds, session);
     }
     DeferFarDropCheck(n, candidate);
   }
@@ -860,7 +856,7 @@ std::optional<MateShortening> SearchCore::ShortenMateOr(Node& n,
   stopped_by_ancestor_limit = loop.stopped_by_ancestor_limit;
   if (!candidates.empty()) {
     // 最短まで縮めていない値は保護せず、後で同じ局面を通るときに縮め直せるようにする。
-    const auto unprotected_scope = UnprotectShortenStore(shorten_store_.unprotected, stopped_by_ancestor_limit);
+    const auto unprotected_scope = UnprotectShortenStore(core_.ShortenStore().unprotected, stopped_by_ancestor_limit);
     const auto parent_entry = StoreShortenOrParent(n, candidates.front(), node_max_len, session, expected_witness);
     if (parent_entry) {
       if (selection_changed != nullptr) {
@@ -874,11 +870,11 @@ std::optional<MateShortening> SearchCore::ShortenMateOr(Node& n,
 
 // 診断出力の整形で1行増え、行数のしきい値を超えた既存関数。分割は行わない。
 // NOLINTNEXTLINE(readability-function-size)
-std::optional<MateShortening> SearchCore::StoreShortenOrParent(Node& n,
-                                                               ResolveCandidate& candidate,
-                                                               MateLen node_max_len,
-                                                               PvConstructionSession& session,
-                                                               const PvWitnessNode* expected_witness) {
+std::optional<MateShortening> ShortenStage::StoreShortenOrParent(Node& n,
+                                                                 ResolveCandidate& candidate,
+                                                                 MateLen node_max_len,
+                                                                 PvConstructionSession& session,
+                                                                 const PvWitnessNode* expected_witness) {
   if (IsLocalSliceStopped(session)) {
     return std::nullopt;
   }
@@ -895,18 +891,19 @@ std::optional<MateShortening> SearchCore::StoreShortenOrParent(Node& n,
   const NodeValue parent_value = MakeProvenOrNodeValue(n, candidate.move, candidate.lookup);
   const tt::SearchResult parent_result = MakeSearchResult(parent_value, candidate.move);
   const LookupEntry parent_lookup{parent_value, candidate.lookup.resolved};
-  const auto old_complete = LookupCompletePvEntry(n, MateLen::MaxLen(), false);
+  const auto old_complete = core_.LookupCompletePvEntry(n, MateLen::MaxLen(), false);
   // 保持した完成証明より短い親を返す経路は、同じ frontier でもTTが進んだことを収束判定へ伝える。
   const bool shortens_complete = old_complete && parent_len < old_complete->len;
   const auto note_shortened = [&] { session.shortened_complete_proofs += shortens_complete ? 1 : 0; };
-  if (reporter_ && old_complete && parent_len < old_complete->len) {
-    reporter_->DiagStream() << "pv certified parent proposal depth=" << n.GetDepth() << " target=" << parent_len
-                            << " expected=" << static_cast<bool>(expected_witness) << " expected_context="
-                            << (expected_witness && expected_witness->Context() == WitnessContext(n))
-                            << " expected_len=" << (expected_witness ? expected_witness->Update().len : MateLen::Zero())
-                            << " expected_move=" << (expected_witness ? expected_witness->GetMove() : MOVE_NONE)
-                            << " active=" << session.shorten_budget_active
-                            << " repair_ms=" << session.certified_repair_ms;
+  if (core_.Reporter() && old_complete && parent_len < old_complete->len) {
+    core_.Reporter()->DiagStream() << "pv certified parent proposal depth=" << n.GetDepth() << " target=" << parent_len
+                                   << " expected=" << static_cast<bool>(expected_witness) << " expected_context="
+                                   << (expected_witness && expected_witness->Context() == WitnessContext(n))
+                                   << " expected_len="
+                                   << (expected_witness ? expected_witness->Update().len : MateLen::Zero())
+                                   << " expected_move=" << (expected_witness ? expected_witness->GetMove() : MOVE_NONE)
+                                   << " active=" << session.shorten_budget_active
+                                   << " repair_ms=" << session.certified_repair_ms;
   }
   // 既存witnessと異なる短いOR提案も、実履歴の全H/R証明が完成した場合だけ採用する。
   if (!session.certified_frontier.selected && expected_witness && expected_witness->Context() == WitnessContext(n) &&
@@ -917,9 +914,9 @@ std::optional<MateShortening> SearchCore::StoreShortenOrParent(Node& n,
   }
   const auto* selected_expected = session.certified_frontier.Find(WitnessContext(n));
   if (selected_expected && old_complete && parent_len < old_complete->len) {
-    const auto outcome = TryCertifiedAndRepair(n, parent_len, session, selected_expected, candidate.move);
-    if (const auto bound = CertifiedBoundForParent(n, outcome, parent_len, session.certified_repair_certificate_limit,
-                                                   candidate.move)) {
+    const auto outcome = core_.TryCertifiedAndRepair(n, parent_len, session, selected_expected, candidate.move);
+    if (const auto bound = core_.CertifiedBoundForParent(n, outcome, parent_len,
+                                                         session.certified_repair_certificate_limit, candidate.move)) {
       candidate.shorten_selection_changed = true;
       note_shortened();
       return bound;
@@ -928,28 +925,28 @@ std::optional<MateShortening> SearchCore::StoreShortenOrParent(Node& n,
   // 現履歴の完成子Hが今回の提案と一致する場合は、旧completeがなくてもOR親を全readerで認証する。
   // 数値だけの子候補・別履歴・未完成Hはこの入口を使わない。
   bool owned_child_proposal = false;
-  if (!certified_repair_state_.proofs.empty() && IsUsablePvMove(n, candidate.move)) {
+  if (!core_.CertifiedRepair().proofs.empty() && IsUsablePvMove(n, candidate.move)) {
     const auto scope = n.DoMoveScoped(candidate.move);
-    if (const auto child = certified_repair_state_.FindActualRoot(WitnessContext(n), candidate.lookup.len)) {
+    if (const auto child = core_.CertifiedRepair().FindActualRoot(WitnessContext(n), candidate.lookup.len)) {
       owned_child_proposal = child->Update().len == candidate.lookup.len;
     }
   }
   const bool shorter_complete = old_complete && parent_len < old_complete->len && old_complete->hand == n.OrHand();
-  if (!certified_repair_state_.proofs.empty() && (shorter_complete || owned_child_proposal)) {
-    const auto started_time = monitor_.ElapsedMs();
-    const auto started_nodes = monitor_.NodeCount();
+  if (!core_.CertifiedRepair().proofs.empty() && (shorter_complete || owned_child_proposal)) {
+    const auto started_time = core_.Monitor().ElapsedMs();
+    const auto started_nodes = core_.Monitor().NodeCount();
     bool node_limit_hit = false;
     const auto consume = [&] {
       if (IsLocalSliceStopped(session)) {
         return false;
       }
-      if (!PvWorkBudget::HasNodeRoom(session.certified_repair_nodes, monitor_.NodeCount() - started_nodes,
+      if (!PvWorkBudget::HasNodeRoom(session.certified_repair_nodes, core_.Monitor().NodeCount() - started_nodes,
                                      session.certified_repair_node_limit)) {
         node_limit_hit = true;
         return false;
       }
-      if (session.TtWitnessReadsExhausted() || ShouldStop() ||
-          RemainingPvWork() <= session.certified_repair_witness_reserve ||
+      if (session.TtWitnessReadsExhausted() || core_.ShouldStop() ||
+          core_.RemainingPvWork() <= session.certified_repair_witness_reserve ||
           session.certified_repair_calls >= session.certified_repair_call_limit) {
         return false;
       }
@@ -958,12 +955,12 @@ std::optional<MateShortening> SearchCore::StoreShortenOrParent(Node& n,
       return true;
     };
     const auto account = Defer([&] {
-      session.certified_repair_ms += monitor_.ElapsedMs() - started_time;
-      session.certified_repair_nodes += monitor_.NodeCount() - started_nodes;
+      session.certified_repair_ms += core_.Monitor().ElapsedMs() - started_time;
+      session.certified_repair_nodes += core_.Monitor().NodeCount() - started_nodes;
     });
     PvProofCertificateReadDiagnostics diagnostics;
     diagnostics.certified_reuse = [this](const Node& node, MateLen remaining) {
-      return certified_repair_state_.FindActualRoot(WitnessContext(node), remaining);
+      return core_.CertifiedRepair().FindActualRoot(WitnessContext(node), remaining);
     };
     const auto unknown = [](const Node&) -> std::optional<Move> { return std::nullopt; };
     PvProofCertificateReadStatus status;
@@ -976,23 +973,23 @@ std::optional<MateShortening> SearchCore::StoreShortenOrParent(Node& n,
     PvCompletedOwnerStatus owner_status;
     std::shared_ptr<const PvCompletedOwnerReceipt> owner;
     if (PvWorkBudget::NormalEnabled() &&
-        std::any_of(certified_repair_state_.rule_proofs.begin(), certified_repair_state_.rule_proofs.end(),
+        std::any_of(core_.CertifiedRepair().rule_proofs.begin(), core_.CertifiedRepair().rule_proofs.end(),
                     [](const auto& owned) { return static_cast<bool>(owned.completed_owner); })) {
       owner = ComposeCompletedOwnerOneStep(
-          n, certified_repair_state_.receipt_session,
+          n, core_.CertifiedRepair().receipt_session,
           owned_child_proposal ? parent_len : std::min(node_max_len - 1, old_complete->len - 1), unknown,
-          [&](Node& child, MateLen cap) { return certified_repair_state_.FindCompletedOwner(child, cap); }, consume,
+          [&](Node& child, MateLen cap) { return core_.CertifiedRepair().FindCompletedOwner(child, cap); }, consume,
           owner_status, certificate_capacity, kPvProofReadDepthLimit, candidate.move);
     }
     if (owner_status.completed_h) {
-      certified_repair_state_.Retain(*owner_status.completed_h);
+      core_.CertifiedRepair().Retain(*owner_status.completed_h);
     }
     std::optional<PvProofCertificate> certified;
     if (owner) {
       certified = owner->Actual();
       status.reason = "certified";
       diagnostics.reused_logical_nodes = owner_status.reused_logical_nodes;
-      certified_repair_state_.RetainCompletedOwner(n, owner, consume);
+      core_.CertifiedRepair().RetainCompletedOwner(n, owner, consume);
     } else if (!PvWorkBudget::ReadScope::Stopped() && consume()) {
       diagnostics.fresh_node_limit = PvWorkBudget::FreshHScope::Remaining();
       certified = ReadBoundedPvProofCertificate(
@@ -1010,13 +1007,13 @@ std::optional<MateShortening> SearchCore::StoreShortenOrParent(Node& n,
     const bool parent_h_retained = certified && diagnostics.reused_logical_nodes &&
                                    HasCompletedPvProofRootContract(n, *certified, parent_len, candidate.move,
                                                                    session.certified_repair_certificate_limit) &&
-                                   certified_repair_state_.CommitCompletedH(n, certified, status, parent_len,
+                                   core_.CertifiedRepair().CommitCompletedH(n, certified, status, parent_len,
                                                                             session.certified_repair_certificate_limit);
-    if (reporter_) {
-      // ShouldStop() は呼出し回数でPV停止判定の間引き位相を進めるため、削除した診断出力の呼出しを残す。
-      static_cast<void>(ShouldStop());
+    if (core_.Reporter()) {
+      // core_.ShouldStop() は呼出し回数でPV停止判定の間引き位相を進めるため、削除した診断出力の呼出しを残す。
+      static_cast<void>(core_.ShouldStop());
     }
-    if (parent_h_retained && !ShouldStop()) {
+    if (parent_h_retained && !core_.ShouldStop()) {
       LookupEntry actual;
       static_cast<NodeValue&>(actual) = certified->resolution.update;
       actual.resolved = true;
@@ -1033,8 +1030,9 @@ std::optional<MateShortening> SearchCore::StoreShortenOrParent(Node& n,
   }
   {
     // 調べ残した親の保存で、外した保護をTTへ戻さない。
-    const auto unprotected_scope = UnprotectShortenStore(shorten_store_.unprotected, candidate.alternatives_incomplete);
-    StoreResolveMateEntry(n, parent_len, candidate.move, parent_result, parent_lookup);
+    const auto unprotected_scope =
+        UnprotectShortenStore(core_.ShortenStore().unprotected, candidate.alternatives_incomplete);
+    core_.StoreResolveMateEntry(n, parent_len, candidate.move, parent_result, parent_lookup);
   }
   note_shortened();
   // 子Rの承認を親Rへ昇格しない。H進捗だけは再比較の契機として伝える。
@@ -1043,27 +1041,27 @@ std::optional<MateShortening> SearchCore::StoreShortenOrParent(Node& n,
                                            : MateShorteningKind::kOrdinaryBound};
 }
 
-std::optional<MateShortening> SearchCore::StoreShortenAndTerminal(Node& n,
-                                                                  bool proof_by_invalid_drop,
-                                                                  const PvWitnessNode* expected_witness,
-                                                                  bool* selection_changed) {
+std::optional<MateShortening> ShortenStage::StoreShortenAndTerminal(Node& n,
+                                                                    bool proof_by_invalid_drop,
+                                                                    const PvWitnessNode* expected_witness,
+                                                                    bool* selection_changed) {
   const LookupEntry entry = MakeTerminalEntry(n, proof_by_invalid_drop);
-  StoreNodeValue(n, MOVE_NONE, entry, /*pv_chain_complete=*/true);
+  core_.StoreNodeValue(n, MOVE_NONE, entry, /*pv_chain_complete=*/true);
   if (selection_changed != nullptr) {
     *selection_changed = expected_witness != nullptr;
   }
   return MateShortening{entry};
 }
 
-bool SearchCore::SearchInferredDrops(Node& n,
-                                     std::vector<ResolveCandidate>& candidates,
-                                     PvConstructionSession& session) {
+bool ShortenStage::SearchInferredDrops(Node& n,
+                                       std::vector<ResolveCandidate>& candidates,
+                                       PvConstructionSession& session) {
   std::uint32_t stall_count = 0;
   while (!IsShortenStoppedOrMemoryLimitHit(session)) {
     if (candidates.empty()) {
       break;
     }
-    const auto skips = FindInferredDropSkips(n, candidates, session);
+    const auto skips = interposition_.FindInferredDropSkips(n, candidates, session);
     if (IsShortenStopped(session)) {
       return false;
     }
@@ -1083,7 +1081,7 @@ bool SearchCore::SearchInferredDrops(Node& n,
     const SearchThresholds thresholds{kInfiniteThreshold, kInfiniteThreshold};
     {
       const auto move_scope = n.DoMoveScoped(move);
-      candidate.lookup = ProbeOr(n, MateLen::MaxLen(), thresholds, session, /*resolved_from_protection=*/false);
+      candidate.lookup = core_.ProbeOr(n, MateLen::MaxLen(), thresholds, session, /*resolved_from_protection=*/false);
     }
     const bool unchanged =
         candidate.lookup.pn == before.pn && candidate.lookup.dn == before.dn && candidate.lookup.len == before.len;
@@ -1098,14 +1096,14 @@ bool SearchCore::SearchInferredDrops(Node& n,
   return true;
 }
 
-bool SearchCore::ShortenCandidate(Node& n,
-                                  PvConstructionSession& session,
-                                  ResolveCandidate& candidate,
-                                  MateLen& child_max_len,
-                                  PnDn probe_thpn_max,
-                                  const PvWitnessNode* expected_witness,
-                                  bool selected_defense_shortened,
-                                  int ancestor_limit_end_ply) {
+bool ShortenStage::ShortenCandidate(Node& n,
+                                    PvConstructionSession& session,
+                                    ResolveCandidate& candidate,
+                                    MateLen& child_max_len,
+                                    PnDn probe_thpn_max,
+                                    const PvWitnessNode* expected_witness,
+                                    bool selected_defense_shortened,
+                                    int ancestor_limit_end_ply) {
   const auto before = candidate.lookup;
   bool child_stopped_by_ancestor_limit = false;
   bool recursive_update = false;
@@ -1130,13 +1128,15 @@ bool SearchCore::ShortenCandidate(Node& n,
         session.root_construction ? candidate_nodes : std::max(candidate_nodes, kPvStageLimit);
     const PvConstructionSession::ScopedShortenSlice slice_scope{
         session,
-        local_slice ? std::optional{PvWorkBudget::Share::Window(
-                          monitor_.NodeCount(), session.stats.shorten_search_calls, and_node_limit, kPvProbeLimit)}
-                    : std::nullopt,
+        local_slice
+            ? std::optional{PvWorkBudget::Share::Window(core_.Monitor().NodeCount(), session.stats.shorten_search_calls,
+                                                        and_node_limit, kPvProbeLimit)}
+            : std::nullopt,
         local_slice || pending_slice,
-        pending_slice ? std::optional{PvWorkBudget::Share::Window(
-                            monitor_.NodeCount(), session.stats.shorten_search_calls, candidate_nodes, kPvProbeLimit)}
-                      : std::nullopt};
+        pending_slice
+            ? std::optional{PvWorkBudget::Share::Window(core_.Monitor().NodeCount(), session.stats.shorten_search_calls,
+                                                        candidate_nodes, kPvProbeLimit)}
+            : std::nullopt};
     const OffPvInterpositionProbeWindow probe_window{n, session, expected_witness, expected_child};
     session.shorten.shorten_ancestor_limit_end_ply = ancestor_limit_end_ply;
     const auto entry = ShortenMateOr(n, child_max_len, candidate_len, probe_thpn_max, session, expected_child,
@@ -1165,10 +1165,10 @@ bool SearchCore::ShortenCandidate(Node& n,
   return recursive_update && candidate.lookup.len < before.len;
 }
 
-std::optional<MateShortening> SearchCore::StoreShortenAndParent(Node& n,
-                                                                std::vector<ResolveCandidate>& candidates,
-                                                                bool proof_by_invalid_drop,
-                                                                bool* selection_changed) {
+std::optional<MateShortening> ShortenStage::StoreShortenAndParent(Node& n,
+                                                                  std::vector<ResolveCandidate>& candidates,
+                                                                  bool proof_by_invalid_drop,
+                                                                  bool* selection_changed) {
   SortResolveCandidates(candidates, PreferResolveMateAndCandidate);
   if (candidates.front().lookup.pn != 0) {
     return std::nullopt;
@@ -1187,8 +1187,8 @@ std::optional<MateShortening> SearchCore::StoreShortenAndParent(Node& n,
   {
     const bool incomplete = std::any_of(candidates.begin(), candidates.end(),
                                         [](const auto& child) { return child.alternatives_incomplete; });
-    const auto unprotected_scope = UnprotectShortenStore(shorten_store_.unprotected, incomplete);
-    StoreResolveMateEntry(n, selected_len, selected_candidate->move, parent_result, parent_lookup);
+    const auto unprotected_scope = UnprotectShortenStore(core_.ShortenStore().unprotected, incomplete);
+    core_.StoreResolveMateEntry(n, selected_len, selected_candidate->move, parent_result, parent_lookup);
   }
   if (selection_changed != nullptr) {
     *selection_changed = selected_candidate->shorten_selection_changed;
@@ -1206,12 +1206,12 @@ std::optional<MateShortening> SearchCore::StoreShortenAndParent(Node& n,
 // 目標に届いた確認だけを残し、届かなかった確認は書込みと消費を戻して通常の短縮へ影響させない。
 // 届かなかった確認は、上限で打ち切った確認も含めて、同じ局面・目標・上限以下では繰り返さない。
 // 確認した応手は呼出し元がそのまま通常の短縮へ渡すので、通常の短縮の作業順は変わらない。
-bool SearchCore::VerifyNarrowLongestDefense(Node& n,
-                                            std::vector<ResolveCandidate>& candidates,
-                                            PnDn probe_thpn_max,
-                                            PvConstructionSession& session) {
+bool ShortenStage::VerifyNarrowLongestDefense(Node& n,
+                                              std::vector<ResolveCandidate>& candidates,
+                                              PnDn probe_thpn_max,
+                                              PvConstructionSession& session) {
   // 書込みの戻しは入れ子にできないので、大きく長い旧証明の再帰の中では確かめない。
-  if (!session.root_work_owner || session.shorten.narrow_defense_verify_active || tt_.WriteUndoActive() ||
+  if (!session.root_work_owner || session.shorten.narrow_defense_verify_active || core_.Tt().WriteUndoActive() ||
       candidates.size() < 2) {
     return false;
   }
@@ -1258,40 +1258,37 @@ bool SearchCore::VerifyNarrowLongestDefense(Node& n,
     // 確認は専用sessionで読み、外側sessionのcache・統計・枠を変えない。
     // 失敗時はTT・千日手table・隠れ短詰み・停止判定の計数・根の手の情報・node数を確認前へ戻す。
     // 子へ進める1手もnode数へ数えるので、その前から数える。
-    const auto started_nodes = monitor_.NodeCount();
+    const auto started_nodes = core_.Monitor().NodeCount();
     const auto move_scope = n.DoMoveScoped(move);
-    const auto previous_hidden_short_proofs = shorten_store_.hidden;
-    const auto previous_stop_check_count = pv_stop_check_count_;
-    const auto previous_inc_flag = inc_flag_;
-    const auto previous_certified_repair_state = certified_repair_state_;
+    const auto previous_hidden_short_proofs = core_.ShortenStore().hidden;
     // 確認中の探索は根の手のdepth・PVも更新するので、失敗時に戻す。
-    const auto previous_root_moves = root_moves_;
-    auto verify_session = std::make_unique<PvConstructionSession>(*this);
+    const auto previous_core_state = core_.SaveUndoState();
+    auto verify_session = std::make_unique<PvConstructionSession>(core_);
     verify_session->limit_fixed_capture_reads = session.limit_fixed_capture_reads;
     verify_session->shorten.narrow_defense_verify_active = true;
     verify_session->probe_thpn_max = probe_thpn_max;
     verify_session->shorten_slice =
         PvWorkBudget::Share::Window(started_nodes, 0, node_limit, PvWorkBudget::Get(PvLimit::kNarrowDefenseCalls));
-    BeginTtWriteUndo();
+    core_.BeginTtWriteUndo();
     bool child_selection_changed = true;
     {
-      const auto unprotected_scope = UnprotectShortenStore(shorten_store_.unprotected, true);
+      const auto unprotected_scope = UnprotectShortenStore(core_.ShortenStore().unprotected, true);
       entry = ShortenMateOr(n, max_len, longest.lookup.len, probe_thpn_max, *verify_session, nullptr,
                             &child_selection_changed);
     }
     narrow_limit_hit = verify_session->shorten_slice_limit_hit;
     verify_session.reset();
-    bool stopped = ShouldStop();
+    bool stopped = core_.ShouldStop();
     found = entry && !narrow_limit_hit && !stopped && entry->entry.pn == 0 &&
             entry->entry.repetition_start >= kMaxDepthFromRoot && entry->entry.len <= max_len;
     // 短縮は既存の証明を辿るので、上界が水増しされた子の短い詰みを見つけられないことがある。
     // 尽くしても届かなかったときは、残りの枠で手数上限付きの詰み探索で読み直し、子の手数を確定させる。
-    spent_nodes = monitor_.NodeCount() - started_nodes;
+    spent_nodes = core_.Monitor().NodeCount() - started_nodes;
     if (!found && !narrow_limit_hit && !stopped && spent_nodes < node_limit) {
-      const auto fresh = SearchWithinNodes(n, node_limit - spent_nodes, nullptr, max_len);
-      stopped = ShouldStop();
+      const auto fresh = core_.SearchWithinNodes(n, node_limit - spent_nodes, nullptr, max_len);
+      stopped = core_.ShouldStop();
       if (!stopped && fresh && fresh->Pn() == 0) {
-        const auto proven = LookupBestEntry(n, /*resolved_from_protection=*/false);
+        const auto proven = core_.LookupBestEntry(n, /*resolved_from_protection=*/false);
         found = proven && proven->pn == 0 && proven->repetition_start >= kMaxDepthFromRoot && proven->len <= max_len;
         if (found) {
           entry = MateShortening{*proven, MateShorteningKind::kOrdinaryBound};
@@ -1300,10 +1297,10 @@ bool SearchCore::VerifyNarrowLongestDefense(Node& n,
       // 探索が上限で止まったなら、その上限を記録する。不詰の確定や停止でなければ尽くしていない。
       narrow_limit_hit = !found && !stopped && (!fresh || fresh->Dn() != 0);
     }
-    spent_nodes = monitor_.NodeCount() - started_nodes;
+    spent_nodes = core_.Monitor().NodeCount() - started_nodes;
     session.shorten.spent_narrow_defense_nodes += spent_nodes;
     if (found) {
-      tt_.CommitWriteUndo();
+      core_.Tt().CommitWriteUndo();
       // 確認の消費を外側の枠から除く。node数は外側sliceの起点をずらす。
       if (session.shorten_slice) {
         session.shorten_slice->start_nodes += spent_nodes;
@@ -1312,18 +1309,15 @@ bool SearchCore::VerifyNarrowLongestDefense(Node& n,
         session.shorten_pending_slice->start_nodes += spent_nodes;
       }
     } else {
-      tt_.RollbackWriteUndo();
-      shorten_store_.hidden = previous_hidden_short_proofs;
-      pv_stop_check_count_ = previous_stop_check_count;
-      inc_flag_ = previous_inc_flag;
-      certified_repair_state_ = previous_certified_repair_state;
-      root_moves_ = previous_root_moves;
+      core_.Tt().RollbackWriteUndo();
+      core_.ShortenStore().hidden = previous_hidden_short_proofs;
+      core_.RestoreUndoState(PvCoreUndoState{previous_core_state});
       // node数による予算・上限を確認前と同じに保つため、確認で数えたnodeを戻す。報告するnode数もその分減る。
-      monitor_.ThreadCounter(thread_id_)->fetch_sub(spent_nodes, std::memory_order_relaxed);
-      monitor_.AddRolledBack(spent_nodes);
+      core_.Monitor().ThreadCounter(core_.ThreadId())->fetch_sub(spent_nodes, std::memory_order_relaxed);
+      core_.Monitor().AddRolledBack(spent_nodes);
       // GC の確認の時期も戻す。戻さないと次の確認が戻した node 数だけ遅れ、その間は GC されずに表が埋まり、
       // 空きのない表の線形探索で1 node あたりの費用が表の容量に比例する。
-      monitor_.RewindNextHashfullCheck(spent_nodes);
+      core_.Monitor().RewindNextHashfullCheck(spent_nodes);
       // 外部の停止は条件でないので記録しない。確認自身の上限で打ち切った確認は、そのときの上限を記録する。
       if (!stopped) {
         session.shorten.narrow_defense_failures.Record(
@@ -1346,10 +1340,10 @@ bool SearchCore::VerifyNarrowLongestDefense(Node& n,
 // 同じ長さの打合も調べ、守られた同長の打合が後続候補の短縮を止めないようにする。
 // on_pv が false か中断済みなら何もしない。詰みが一つでも見つかれば true。中断したら false
 // を返し、呼出側が中断を確かめる。
-bool SearchCore::ProbeVirtualCaptureDrops(Node& n,
-                                          const std::vector<ResolveCandidate>& candidates,
-                                          bool on_pv,
-                                          PvConstructionSession& session) {
+bool ShortenStage::ProbeVirtualCaptureDrops(Node& n,
+                                            const std::vector<ResolveCandidate>& candidates,
+                                            bool on_pv,
+                                            PvConstructionSession& session) {
   if (!on_pv || IsShortenStoppedOrMemoryLimitHit(session)) {
     return false;
   }
@@ -1389,7 +1383,7 @@ bool SearchCore::ProbeVirtualCaptureDrops(Node& n,
       continue;
     }
     const bool found =
-        ReadReturnedMate<ReturnedMateRead::kVirtualCaptureFree>(*this, n, move, capture_free_max_len, session);
+        ReadReturnedMate<ReturnedMateRead::kVirtualCaptureFree>(interposition_, n, move, capture_free_max_len, session);
     if (IsShortenStoppedOrMemoryLimitHit(session)) {
       return false;
     }
@@ -1403,10 +1397,10 @@ bool SearchCore::ProbeVirtualCaptureDrops(Node& n,
 // ここでは既存の証明に頼らず、手数の上限を付けた通常の探索で読み直す。
 // 根の手順構築だけで行う。詰めば all_candidates の全応手をTTから引き直す。
 // 届かなかった確認は同じ局面・目標・上限以下で繰り返さない。
-bool SearchCore::ProbeWideLongestDefense(Node& n,
-                                         const std::vector<ResolveCandidate>& candidates,
-                                         std::vector<ResolveCandidate>& all_candidates,
-                                         PvConstructionSession& session) {
+bool ShortenStage::ProbeWideLongestDefense(Node& n,
+                                           const std::vector<ResolveCandidate>& candidates,
+                                           std::vector<ResolveCandidate>& all_candidates,
+                                           PvConstructionSession& session) {
   if (!session.root_construction || !session.root_work_owner || session.shorten.narrow_defense_verify_active ||
       candidates.size() < 2) {
     return false;
@@ -1443,9 +1437,9 @@ bool SearchCore::ProbeWideLongestDefense(Node& n,
   if (session.shorten.wide_defense_failures.Covers(board_key, path_key, max_len.Len(), node_limit)) {
     return false;
   }
-  const auto started_nodes = monitor_.NodeCount();
-  const auto result = SearchWithinNodes(n, node_limit, nullptr, max_len);
-  const std::uint64_t spent_nodes = monitor_.NodeCount() - started_nodes;
+  const auto started_nodes = core_.Monitor().NodeCount();
+  const auto result = core_.SearchWithinNodes(n, node_limit, nullptr, max_len);
+  const std::uint64_t spent_nodes = core_.Monitor().NodeCount() - started_nodes;
   session.shorten.spent_wide_defense_nodes += spent_nodes;
   // 確認の消費は外側の短縮sliceへ数えない。手順構築全体の作業枠には数える。
   if (session.shorten_slice) {
@@ -1454,14 +1448,14 @@ bool SearchCore::ProbeWideLongestDefense(Node& n,
   if (session.shorten_pending_slice) {
     session.shorten_pending_slice->start_nodes += spent_nodes;
   }
-  const bool stopped = ShouldStop();
+  const bool stopped = core_.ShouldStop();
   const bool found = result && !stopped && result->Pn() == 0 && result->GetProvenData().len <= max_len;
   if (!found && !stopped) {
     session.shorten.wide_defense_failures.Record(board_key, path_key, max_len.Len(), node_limit);
   }
   if (found) {
     for (auto& candidate : all_candidates) {
-      if (const auto entry = LookupBestEntryAfter(n, candidate.move, /*resolved_from_protection=*/false)) {
+      if (const auto entry = core_.LookupBestEntryAfter(n, candidate.move, /*resolved_from_protection=*/false)) {
         candidate.lookup = *entry;
       }
     }
@@ -1469,11 +1463,11 @@ bool SearchCore::ProbeWideLongestDefense(Node& n,
   return found;
 }
 
-bool SearchCore::PreferShortenAndWork(const ResolveCandidate& lhs,
-                                      const ResolveCandidate& rhs,
-                                      const PvConstructionSession& session,
-                                      const PvWitnessNode* expected_witness) const {
-  if (monitor_.ThreadCount() > 1 && session.post_adoption_extra_shorten.Armed() && expected_witness &&
+bool ShortenStage::PreferShortenAndWork(const ResolveCandidate& lhs,
+                                        const ResolveCandidate& rhs,
+                                        const PvConstructionSession& session,
+                                        const PvWitnessNode* expected_witness) const {
+  if (core_.Monitor().ThreadCount() > 1 && session.post_adoption_extra_shorten.Armed() && expected_witness &&
       lhs.lookup.pn == 0 && rhs.lookup.pn == 0 && lhs.lookup.dn == rhs.lookup.dn &&
       CalcShortenWorkPriority(lhs) == CalcShortenWorkPriority(rhs) &&
       lhs.lookup.effective_unused == rhs.lookup.effective_unused && lhs.lookup.resolved == rhs.lookup.resolved) {
@@ -1487,12 +1481,12 @@ bool SearchCore::PreferShortenAndWork(const ResolveCandidate& lhs,
 }
 
 // 保護済みか未解決の先頭が PV の応手なら、修復で得た上界を親へ返す。返せたら selection_changed を立てる。
-std::optional<MateShortening> SearchCore::RepairExpectedAndFront(Node& n,
-                                                                 const ResolveCandidate& candidate,
-                                                                 MateLen max_len,
-                                                                 PvConstructionSession& session,
-                                                                 const PvWitnessNode* expected_witness,
-                                                                 bool* selection_changed) {
+std::optional<MateShortening> ShortenStage::RepairExpectedAndFront(Node& n,
+                                                                   const ResolveCandidate& candidate,
+                                                                   MateLen max_len,
+                                                                   PvConstructionSession& session,
+                                                                   const PvWitnessNode* expected_witness,
+                                                                   bool* selection_changed) {
   if (!expected_witness || candidate.move != expected_witness->GetMove()) {
     return std::nullopt;
   }
@@ -1502,8 +1496,8 @@ std::optional<MateShortening> SearchCore::RepairExpectedAndFront(Node& n,
       candidate.lookup.repetition_start == kMaxDepthFromRoot) {
     repair_max_len = std::min(repair_max_len, candidate.lookup.len);  // 子上界+1より厳しい現ANDの取得目標。
   }
-  const auto outcome = TryCertifiedAndRepair(n, repair_max_len, session, expected_witness);
-  auto repaired = CertifiedBoundForParent(n, outcome, repair_max_len, session.certified_repair_certificate_limit);
+  const auto outcome = core_.TryCertifiedAndRepair(n, repair_max_len, session, expected_witness);
+  auto repaired = core_.CertifiedBoundForParent(n, outcome, repair_max_len, session.certified_repair_certificate_limit);
   if (repaired && selection_changed) {
     *selection_changed = true;
   }
@@ -1511,12 +1505,12 @@ std::optional<MateShortening> SearchCore::RepairExpectedAndFront(Node& n,
 }
 
 // NOLINTNEXTLINE(readability-function-size)
-std::optional<MateShortening> SearchCore::ShortenMateAnd(Node& n,
-                                                         MateLen max_len,
-                                                         PnDn probe_thpn_max,
-                                                         PvConstructionSession& session,
-                                                         const PvWitnessNode* expected_witness,
-                                                         bool* selection_changed) {
+std::optional<MateShortening> ShortenStage::ShortenMateAnd(Node& n,
+                                                           MateLen max_len,
+                                                           PnDn probe_thpn_max,
+                                                           PvConstructionSession& session,
+                                                           const PvWitnessNode* expected_witness,
+                                                           bool* selection_changed) {
   const int ancestor_limit_end_ply = std::exchange(session.shorten.shorten_ancestor_limit_end_ply, 0);
   bool stopped_by_ancestor_limit = false;
   const auto publish_stopped_by_ancestor_limit =
@@ -1541,7 +1535,7 @@ std::optional<MateShortening> SearchCore::ShortenMateAnd(Node& n,
     if (candidate.lookup.repetition_start < kMaxDepthFromRoot) {
       continue;
     }
-    if (const auto entry = LookupBestEntryAfter(n, candidate.move, /*resolved_from_protection=*/false)) {
+    if (const auto entry = core_.LookupBestEntryAfter(n, candidate.move, /*resolved_from_protection=*/false)) {
       candidate.lookup = *entry;
     }
   }
@@ -1567,7 +1561,7 @@ std::optional<MateShortening> SearchCore::ShortenMateAnd(Node& n,
   };
   const auto restore_and_classify = [&] {
     RestoreRetainedResolveCandidates(candidates, all_candidates);
-    MarkInvalidInterpositions(n, candidates, session);
+    interposition_.MarkInvalidInterpositions(n, candidates, session);
     SortResolveCandidates(candidates, PreferResolveMateAndCandidate);
     const auto removal = RemoveRedundantInterpositions(candidates, &session.stats);
     SortResolveCandidates(candidates, prefer_work);
@@ -1579,7 +1573,7 @@ std::optional<MateShortening> SearchCore::ShortenMateAnd(Node& n,
   // 見つかれば応手を分類し直す。判定規則は変えない。
   // 取った駒で詰みが短くなる打合も有効合へ戻す。最長の有効応手が延びて、除けずに残った無効合を除ける。
   const bool probe_interpositions = IsInterpositionProbeNode(n, session, expected_witness);
-  if (ProbeInterpositionDrops(n, candidates, all_candidates, probe_interpositions, session)) {
+  if (interposition_.ProbeInterpositionDrops(n, candidates, all_candidates, probe_interpositions, session)) {
     redundant_interposition = restore_and_classify();
   }
   if (IsShortenStoppedOrMemoryLimitHit(session)) {
@@ -1591,8 +1585,8 @@ std::optional<MateShortening> SearchCore::ShortenMateAnd(Node& n,
   }
 
   // 選択済み合駒の比較依存を子孫の任意短縮より先に再検証する。同じattemptは台帳で一度だけ。
-  if (const auto repaired =
-          RepairSelectedAndComparison(n, candidates.front(), max_len, session, expected_witness, selection_changed)) {
+  if (const auto repaired = core_.RepairSelectedAndComparison(n, candidates.front(), max_len, session, expected_witness,
+                                                              selection_changed)) {
     return repaired;
   }
 
@@ -1635,7 +1629,7 @@ std::optional<MateShortening> SearchCore::ShortenMateAnd(Node& n,
       {
         const auto move_scope = n.DoMoveScoped(candidate.move);
         const SearchThresholds thresholds{kInfiniteThreshold, kInfiniteThreshold};
-        candidate.lookup = ProbeOr(n, MateLen::MaxLen(), thresholds, session, /*resolved_from_protection=*/false);
+        candidate.lookup = core_.ProbeOr(n, MateLen::MaxLen(), thresholds, session, /*resolved_from_protection=*/false);
       }
       if (IsShortenStoppedOrMemoryLimitHit(session)) {
         return std::nullopt;
@@ -1733,11 +1727,11 @@ std::optional<MateShortening> SearchCore::ShortenMateAnd(Node& n,
       const bool found =
           is_drop(candidate.move)
               ? ReadReturnedMate<ReturnedMateRead::kAnyCaptureFree>(
-                    *this, n, candidate.move,
+                    interposition_, n, candidate.move,
                     candidate.fixed_capture ? std::optional{candidate.fixed_capture->capture} : std::nullopt,
                     capture_free_max_len, session)
               : ReadReturnedMate<ReturnedMateRead::kCaptureFree>(
-                    *this, n, candidate.move, candidate.fixed_capture->capture, capture_free_max_len, session);
+                    interposition_, n, candidate.move, candidate.fixed_capture->capture, capture_free_max_len, session);
       if (IsShortenStoppedOrMemoryLimitHit(session)) {
         tightened = false;
         break;
@@ -1760,7 +1754,7 @@ std::optional<MateShortening> SearchCore::ShortenMateAnd(Node& n,
   }
   stopped_by_ancestor_limit = stopped_by_ancestor_limit || LongestIsStoppedByAncestorLimit(candidates);
   // 最短まで縮めていない値は保護せず、後で同じ局面を通るときに縮め直せるようにする。
-  const auto unprotected_scope = UnprotectShortenStore(shorten_store_.unprotected, stopped_by_ancestor_limit);
+  const auto unprotected_scope = UnprotectShortenStore(core_.ShortenStore().unprotected, stopped_by_ancestor_limit);
   return StoreShortenAndParent(n, candidates, proof_by_invalid_drop, selection_changed);
 }
 

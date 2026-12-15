@@ -267,7 +267,7 @@ void Position::set(std::string sfen , StateInfo* si , Thread* th)
 			// FV38などではこの個数分だけpieceListに突っ込まないといけない。
 			for (int i = 0; i < ct; ++i)
 			{
-				PieceType rpc = raw_type_of(Piece(idx));
+				[[maybe_unused]] PieceType rpc = raw_type_of(Piece(idx));
 
 #if defined (USE_EVAL_LIST)
 				PieceNumber piece_no = piece_no_count[rpc]++;
@@ -1503,7 +1503,7 @@ Key Position::board_key_after(Move m) const {
     Piece to_pc = piece_on(to);
     if (to_pc != NO_PIECE)
     {
-      PieceType pr = raw_type_of(to_pc);
+      [[maybe_unused]] PieceType pr = raw_type_of(to_pc);
 
       // 捕獲された駒が盤上から消えるので局面のhash keyを更新する
       k -= Zobrist::psq[to][to_pc];

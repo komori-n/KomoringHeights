@@ -58,18 +58,62 @@ class HeavyLockTest(unittest.TestCase):
 
 class MakefileLockWiringTest(unittest.TestCase):
     @staticmethod
-    def dry_run(lock_dir: str, target: str) -> int:
+    def clean_env() -> dict[str, str]:
         # SANITIZE と COVERAGE_BUILD が残ると `make test SANITIZE=thread` などの下で test-product-flags が parse エラーになる。
-        excluded = ("KH_HEAVY_LOCK_HELD", "MAKEFLAGS", "MAKEOVERRIDES", "SANITIZE", "COVERAGE_BUILD")
-        env = {k: v for k, v in os.environ.items() if k not in excluded}
+        excluded = (
+            "HEAVY_LOCK_DIR",
+            "KH_HEAVY_LOCK_HELD",
+            "MAKEFLAGS",
+            "MAKEOVERRIDES",
+            "SANITIZE",
+            "COVERAGE_BUILD",
+        )
+        return {k: v for k, v in os.environ.items() if k not in excluded}
+
+    @classmethod
+    def resolve_heavy_lock_dir(cls, *make_args: str, env_override: str | None = None) -> str:
+        env = cls.clean_env()
+        if env_override is not None:
+            env["HEAVY_LOCK_DIR"] = env_override
+        result = subprocess.run(
+            ["make", "--no-print-directory", "-f", "Makefile", "-f", "-", "__print_heavy_lock_dir", *make_args],
+            input="__print_heavy_lock_dir:\n\t@printf '%s' '$(HEAVY_LOCK_DIR)'\n",
+            cwd=USER_ENGINE_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout
+
+    @classmethod
+    def dry_run(cls, lock_dir: str, target: str) -> int:
         # ロックを取る recipe は `+` 付きなので -n でも実行される。run-<target> は展開だけになる。
         return subprocess.run(
             ["make", "-n", target, f"HEAVY_LOCK_DIR={lock_dir}", "HEAVY_LOCK_TIMEOUT=0"],
             cwd=USER_ENGINE_DIR,
-            env=env,
+            env=cls.clean_env(),
             capture_output=True,
             check=False,
         ).returncode
+
+    def test_default_lock_dir_is_under_git_common_dir(self) -> None:
+        common_dir = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=USER_ENGINE_DIR,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        expected = str(Path(common_dir) / "kh-locks")
+        self.assertEqual(self.resolve_heavy_lock_dir(), expected)
+
+    def test_lock_dir_can_be_overridden_by_env_or_make_arg(self) -> None:
+        self.assertEqual(self.resolve_heavy_lock_dir(env_override="/tmp/custom-env-locks"), "/tmp/custom-env-locks")
+        self.assertEqual(
+            self.resolve_heavy_lock_dir("HEAVY_LOCK_DIR=/tmp/custom-arg-locks", env_override="/tmp/custom-env-locks"),
+            "/tmp/custom-arg-locks",
+        )
 
     def test_each_target_waits_only_for_its_own_lock(self) -> None:
         targets = {

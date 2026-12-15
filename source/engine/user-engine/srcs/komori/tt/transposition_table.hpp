@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -483,8 +484,11 @@ class TranspositionTableImpl {
   }
 
   /// `keep_proven` が true なら proven final をできるだけ残す（`RegularTable::CollectGarbage`）。
-  auto CollectGarbage(double gc_removal_ratio, Color or_color, bool keep_proven) {
-    return CollectRegularGarbage(gc_removal_ratio, or_color, keep_proven);
+  auto CollectGarbage(double gc_removal_ratio,
+                      Color or_color,
+                      bool keep_proven,
+                      const std::function<void()>& progress = {}) {
+    return CollectRegularGarbage(gc_removal_ratio, or_color, keep_proven, std::cref(progress));
   }
 
   auto& GetRegularTable() { return regular_table_; }

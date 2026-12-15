@@ -881,6 +881,16 @@ TEST(PvValidation, ReturnedCaptureTerminalRejectsStopBudgetAndUnsupportedHistory
   n->UndoMove<kSkipRepetitionJudge>();
 }
 
+// short10000 rank 6471。6d の角の開き王手に 4 升の合駒があり、2h の合駒だけは角でなく龍で取る。
+// 攻方の持駒が多く、合駒を取らない手まで仕事量に数えると、最終検証の上限で落ちていた。
+TEST(PvValidation, FinalVerifierCertifiesLongDiscoveredCheckWithManyAttackerDrops) {
+  ::TestNode n{"9/9/9/3B5/9/5+R3/6G2/5S1k1/9 b rb3g3s4n4l18p 1", NodeType::kOrNode};
+  const auto pv = ParseValidatedMoves(*n, "4f2f 2h1h 2f2g 1h1i 3g2f");
+  EXPECT_FALSE(HasCertifiedCaptureMateTerminal(*n, pv, kAlwaysTrue));
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr),
+            diagnostic::FinalPvTerminal::kActualCaptureTree);
+}
+
 TEST(PvValidation, ActualCaptureTreeRejectsEscapeAndRepetition) {
   ::TestNode escape{"6pk1/6b1P/8+P/9/9/9/9/9/7R1 w rb4g4s4n3l15p 1", NodeType::kAndNode};
   EXPECT_FALSE(HasActualCaptureTreeTerminal(*escape, {}, kAlwaysTrue));
