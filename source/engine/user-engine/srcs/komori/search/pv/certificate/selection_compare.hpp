@@ -54,7 +54,7 @@ bool PreferRetainedPvProofByActualLength(const PvProofCertificateNode* retained,
 [[nodiscard]] bool ShouldSelectImprovedPv(const MateResolution& candidate,
                                           std::size_t actual_len,
                                           bool line_valid,
-                                          bool stopped_or_limit_hit,
+                                          bool stopped,
                                           const std::optional<NodeValue>& current,
                                           bool audited_tie = false,
                                           PvTerminalTieQuality terminal_tie = PvTerminalTieQuality::kUnverified,
@@ -63,7 +63,7 @@ bool PreferRetainedPvProofByActualLength(const PvProofCertificateNode* retained,
 /// ResolveMate 内repeatの保存比較。非witnessの回復情報と完成PVを区別する。
 [[nodiscard]] bool ShouldSelectResolveMateRepeat(const MateResolution& candidate,
                                                  std::size_t actual_len,
-                                                 bool stopped_or_limit_hit,
+                                                 bool stopped,
                                                  const std::optional<MateResolution>& current,
                                                  bool audited_tie = false);
 

@@ -19,17 +19,17 @@ TEST(SearchThresholdsTest, IsThresholdsExceeded_NotExceeded) {
 }
 
 TEST(SearchThresholdsTest, ApplyTCA_PnUpdated) {
-  SearchThresholds thresholds{33, 4};
+  SearchThresholds thresholds{33, 40};
   SearchThresholds updated = ApplyTCA(thresholds, 43, 3);
-  EXPECT_EQ(updated.thpn, 43 + 1);
-  EXPECT_EQ(updated.thdn, 4);
+  EXPECT_EQ(updated.thpn, 43 + kPnDnStep);
+  EXPECT_EQ(updated.thdn, 40);
 }
 
 TEST(SearchThresholdsTest, ApplyTCA_DnUpdated) {
   SearchThresholds thresholds{33, 4};
   SearchThresholds updated = ApplyTCA(thresholds, 3, 34);
   EXPECT_EQ(updated.thpn, 33);
-  EXPECT_EQ(updated.thdn, 34 + 1);
+  EXPECT_EQ(updated.thdn, 34 + kPnDnStep);
 }
 
 TEST(SearchThresholdsTest, ApplyTCA_NoUpdate) {
@@ -40,10 +40,10 @@ TEST(SearchThresholdsTest, ApplyTCA_NoUpdate) {
 }
 
 TEST(SearchThresholdsTest, ApplyTCA_PnInfinite) {
-  SearchThresholds thresholds{33, 4};
+  SearchThresholds thresholds{33, 40};
   SearchThresholds updated = ApplyTCA(thresholds, kInfinitePnDn, 3);
   EXPECT_EQ(updated.thpn, 33);
-  EXPECT_EQ(updated.thdn, 4);
+  EXPECT_EQ(updated.thdn, 40);
 }
 
 TEST(SearchThresholdsTest, ApplyTCA_DnInfinite) {
@@ -54,10 +54,10 @@ TEST(SearchThresholdsTest, ApplyTCA_DnInfinite) {
 }
 
 TEST(SearchThresholdsTest, NextThresholds_Basic) {
-  SearchThresholds curr{5, 6};
-  const SearchThresholds next = NextThresholds(curr, 10, 20, 0);
-  EXPECT_EQ(next.thpn, 18);
-  EXPECT_EQ(next.thdn, 35);
+  SearchThresholds curr{5 * kPnDnStep, 6 * kPnDnStep};
+  const SearchThresholds next = NextThresholds(curr, 10 * kPnDnStep, 20 * kPnDnStep, 0);
+  EXPECT_EQ(next.thpn, 18 * kPnDnStep);
+  EXPECT_EQ(next.thdn, 35 * kPnDnStep);
 }
 
 TEST(SearchThresholdsTest, NextThresholds_NotDecreasing) {

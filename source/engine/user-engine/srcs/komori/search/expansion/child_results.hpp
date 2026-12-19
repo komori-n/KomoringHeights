@@ -77,6 +77,9 @@ class ChildResults {  // NOLINT(cppcoreguidelines-special-member-functions)
     }
   }
 
+  /// `FinalizeInitialization()` の前に、設定済みの結果だけを置き換える。
+  void ReplaceForInit(std::uint32_t i_raw, const tt::SearchResult& result) { results_[i_raw] = result; }
+
   /// 初期化後に 1 度だけ呼び出し、並び順とδキャッシュを構築する。
   void FinalizeInitialization() {
     order_.Sort(comparer_);

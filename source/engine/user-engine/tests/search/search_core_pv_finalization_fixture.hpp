@@ -364,8 +364,8 @@ class SearchCorePvFinalizationTest : public testing::Test {
     ASSERT_EQ(static_cast<bool>(proof), expected) << status.reason;
     if (!expected && cap == 63 && read_limit > 1) {
       EXPECT_FALSE(status.stop_hit);
-      EXPECT_FALSE(status.read_limit_hit);
-      EXPECT_FALSE(status.logical_limit_hit);
+      EXPECT_FALSE(status.stops.Has(PvStopReason::kCertificateReads));
+      EXPECT_FALSE(status.stops.Has(PvStopReason::kCertificateLogical));
     }
     if (proof) {
       EXPECT_EQ(proof->resolution.update.len, MateLen{3});
@@ -378,8 +378,8 @@ class SearchCorePvFinalizationTest : public testing::Test {
     }
   }
   void ExpectNoCertifiedOwners() const {
-    EXPECT_TRUE(core_->certified_repair_state_.proofs.empty());
-    EXPECT_TRUE(core_->certified_repair_state_.rule_proofs.empty());
+    EXPECT_TRUE(core_->PvTt().CertifiedRepair().proofs.empty());
+    EXPECT_TRUE(core_->PvTt().CertifiedRepair().rule_proofs.empty());
   }
   enum class Interruption { kNone, kExternalStop, kReconstructWorkLimit, kMemoryCap };
 
@@ -536,7 +536,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     std::optional<std::uint64_t> before_tt;
     std::optional<MovesFromRoot> prior_line;
     bool producer_started = false;
-    bool stopped_or_limit_hit = false;
+    bool stopped = false;
     output.on_message = [&](std::string_view message) {
       if (message.find("pv partial rule producer begin") != std::string_view::npos) {
         before_tt = diagnostic::PvFixture::TableDigest(tt_);
@@ -545,7 +545,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
           auto memory = PvMemoryBudget::Current();
           ASSERT_NE(memory, nullptr);
           EXPECT_FALSE(memory->Reserve(memory->Remaining() + 1));
-          stopped_or_limit_hit = true;
+          stopped = true;
         }
       }
     };
@@ -554,9 +554,9 @@ class SearchCorePvFinalizationTest : public testing::Test {
     core_->SetReporter(&reporter);
     inject_actual_ = true;
     on_monitor_now_ = [&] {
-      if (mode == ProducerInterruption::kVirtualStop && producer_started && !stopped_or_limit_hit &&
+      if (mode == ProducerInterruption::kVirtualStop && producer_started && !stopped &&
           n->MovesFromStart().size() >= history.size() + 3) {
-        stopped_or_limit_hit = true;
+        stopped = true;
         stop_.store(true);
       }
     };
@@ -579,7 +579,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     if (mode == ProducerInterruption::kNone) {
       EXPECT_NE(trace.find("virtual_calls=10"), std::string::npos) << trace;
     } else {
-      EXPECT_TRUE(stopped_or_limit_hit) << trace;
+      EXPECT_TRUE(stopped) << trace;
       EXPECT_NE(trace.find("retained=0"), std::string::npos) << trace;
       if (mode == ProducerInterruption::kVirtualStop) {
         EXPECT_NE(trace.find("virtual_calls=1"), std::string::npos) << trace;
@@ -604,7 +604,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
                  [this] {
                    if (inject_actual_) {
                      inject_actual_ = false;
-                     EXPECT_TRUE(core_->certified_repair_state_.Retain(*actual_));
+                     EXPECT_TRUE(core_->PvTt().CertifiedRepair().Retain(*actual_));
                    }
                    if (on_monitor_now_) {
                      on_monitor_now_();
@@ -631,10 +631,10 @@ class SearchCorePvFinalizationTest : public testing::Test {
     const auto move = original->root->Selected();
     n->DoMove(move);
     PvCompletedOwnerStatus status;
-    const auto child = ReadCompletedOwnerProof(*n, core_->certified_repair_state_.receipt_session, MateLen{8}, guide,
+    const auto child = ReadCompletedOwnerProof(*n, core_->PvTt().CertifiedRepair().receipt_session, MateLen{8}, guide,
                                                kAlwaysTrue, status, 256);
     ASSERT_TRUE(child) << status.reason;
-    ASSERT_TRUE(core_->certified_repair_state_.RetainCompletedOwner(*n, child, kAlwaysTrue));
+    ASSERT_TRUE(core_->PvTt().CertifiedRepair().RetainCompletedOwner(*n, child, kAlwaysTrue));
     n->UndoMove();
     unsigned calls = 0;
     CertifiedRepairProbeContext request;
@@ -657,7 +657,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     EXPECT_EQ(probe.search_nodes, 0U);
     EXPECT_EQ(probe.rule_certificate->kind, PvRuleProofKind::kOr);
     EXPECT_EQ(probe.rule_certificate->or_child, child->Rule());
-    EXPECT_EQ(core_->certified_repair_state_.FindCompletedOwner(*n, MateLen{8}), probe.completed_owner);
+    EXPECT_EQ(core_->PvTt().CertifiedRepair().FindCompletedOwner(*n, MateLen{8}), probe.completed_owner);
     EXPECT_TRUE(VerifyPvRuleProof(*n, probe.rule_certificate, kAlwaysTrue));
   }
 
@@ -670,7 +670,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     };
     const auto expected = ReadBoundedPvProofCertificate(*n, MateLen{8}, guide, kAlwaysTrue);
     ASSERT_TRUE(expected);
-    ASSERT_TRUE(core_->certified_repair_state_.rule_proofs.empty());
+    ASSERT_TRUE(core_->PvTt().CertifiedRepair().rule_proofs.empty());
     LocalExpansion expansion{ExactLenTag{}, {}, tt_, *n, VisitState::kRevisited, MateLen::MaxLen()};
     EngineOption option{};
     option.diag.debug_output = true;  // 内部診断のメッセージを検査する。
@@ -697,11 +697,11 @@ class SearchCorePvFinalizationTest : public testing::Test {
                                        << " active=" << PvRuleReplayActivity::Active()
                                        << " repetition=" << static_cast<bool>(n->RepetitionStartOrInferior())
                                        << " stop=" << PvWorkBudget::ReadScope::Stopped();
-    EXPECT_TRUE(probe.completed_owner->Matches(*n, core_->certified_repair_state_.receipt_session));
+    EXPECT_TRUE(probe.completed_owner->Matches(*n, core_->PvTt().CertifiedRepair().receipt_session));
     EXPECT_EQ(probe.completed_owner->Rule()->kind, PvRuleProofKind::kActual);
     EXPECT_EQ(probe.certificate_owner_fresh_nodes, 0U);
     EXPECT_GT(probe.certificate_fresh_nodes, 0U);
-    EXPECT_EQ(core_->certified_repair_state_.FindCompletedOwner(*n, MateLen{8}), probe.completed_owner);
+    EXPECT_EQ(core_->PvTt().CertifiedRepair().FindCompletedOwner(*n, MateLen{8}), probe.completed_owner);
     EXPECT_TRUE(VerifyPvRuleProof(*n, probe.rule_certificate, kAlwaysTrue));
   }
 
@@ -731,10 +731,10 @@ class SearchCorePvFinalizationTest : public testing::Test {
     n->DoMove(*legal.begin());
     PvCompletedOwnerStatus acquired;
     const auto first =
-        ReadCompletedOwnerProof(*n, core_->certified_repair_state_.receipt_session,
+        ReadCompletedOwnerProof(*n, core_->PvTt().CertifiedRepair().receipt_session,
                                 scenario == 1 ? MateLen{31} : MateLen{8}, guide, kAlwaysTrue, acquired, 256);
     ASSERT_TRUE(first);
-    ASSERT_TRUE(core_->certified_repair_state_.RetainCompletedOwner(*n, first, kAlwaysTrue));
+    ASSERT_TRUE(core_->PvTt().CertifiedRepair().RetainCompletedOwner(*n, first, kAlwaysTrue));
     n->UndoMove();
     ASSERT_EQ(actual->root->Children().size(), 1U);
     const auto parent_actual_nodes = actual->root->Children().front().second->NodeCount();
@@ -747,7 +747,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
       ASSERT_LT(logical_node_limit, parent_actual_nodes);
     }
     const auto before = n->Pos().sfen();
-    const auto proofs_before = core_->certified_repair_state_.proofs.size();
+    const auto proofs_before = core_->PvTt().CertifiedRepair().proofs.size();
     std::uint64_t shared_fresh = 0;
     const auto shared_limit = scenario == 3 ? 3U : std::numeric_limits<std::uint64_t>::max();
     PvWorkBudget::FreshHScope shared_reservation{shared_limit, shared_fresh};
@@ -780,19 +780,19 @@ class SearchCorePvFinalizationTest : public testing::Test {
       EXPECT_STREQ(probe.certificate_capacity_reason, "fresh_nodes");
       EXPECT_FALSE(probe.certificate);
       EXPECT_FALSE(probe.certificate_stop_hit);
-      EXPECT_GT(core_->certified_repair_state_.proofs.size(), proofs_before);
+      EXPECT_GT(core_->PvTt().CertifiedRepair().proofs.size(), proofs_before);
       EXPECT_EQ(PvWorkBudget::FreshHScope::Remaining(), 0U);
     } else if (scenario == 1) {
       EXPECT_LE(probe.certificate_owner_fresh_nodes, logical_node_limit);
       EXPECT_FALSE(probe.certificate);
-      EXPECT_TRUE(probe.certificate_logical_limit_hit);
+      EXPECT_TRUE(probe.stops.Has(PvStopReason::kCertificateLogical));
       EXPECT_NE(std::string{probe.certificate_capacity_reason}, "logical_minimum");
     } else {
       EXPECT_EQ(probe.certificate_owner_fresh_nodes, 2U);  // 最初の不足兄弟Hのみ。親Hは未完成。
     }
     if (scenario == 2) {
       EXPECT_TRUE(probe.certificate_stop_hit);
-      EXPECT_GT(core_->certified_repair_state_.proofs.size(), proofs_before);
+      EXPECT_GT(core_->PvTt().CertifiedRepair().proofs.size(), proofs_before);
     }
     const auto pool = PvWorkBudget::ReadCapacity();
     const auto bytes = probe.certificate_fresh_nodes * PvWorkBudget::kBytesPerActualNode;
@@ -1068,16 +1068,16 @@ class SearchCorePvFinalizationTest : public testing::Test {
     std::atomic<std::uint64_t> deadline{0};
     std::vector<std::thread> workers;
     for (std::uint64_t i = 0; i < 16; ++i) {
-      workers.emplace_back([&, i] { core_->PublishCompletedPvNodeEnd(&deadline, 8000 + i); });
+      workers.emplace_back([&, i] { RefineStage::PublishCompletedPvNodeEnd(&deadline, 8000 + i); });
     }
     for (auto& worker : workers) {
       worker.join();
     }
     EXPECT_EQ(deadline.load(), 8000);
-    EXPECT_EQ(core_->PublishCompletedPvNodeEnd(&deadline, 9000), 8000);
-    EXPECT_EQ(core_->PublishCompletedPvNodeEnd(nullptr, 9000), 9000);
+    EXPECT_EQ(RefineStage::PublishCompletedPvNodeEnd(&deadline, 9000), 8000);
+    EXPECT_EQ(RefineStage::PublishCompletedPvNodeEnd(nullptr, 9000), 9000);
     deadline.store(0);
-    EXPECT_EQ(core_->PublishCompletedPvNodeEnd(&deadline, 12000), 12000);
+    EXPECT_EQ(RefineStage::PublishCompletedPvNodeEnd(&deadline, 12000), 12000);
   }
 
   // 詰み探索の高速経路は、PV専用のscopeと局所状態が1つでもあれば使わない。
@@ -1153,7 +1153,8 @@ class SearchCorePvFinalizationTest : public testing::Test {
     const auto guide = [&](const Node& node) -> std::optional<Move> {
       auto& mutable_node = const_cast<Node&>(node);
       Move mate = MOVE_NONE;
-      if (node.GetNodeType() == NodeType::kOrNode && solver->TryStoreOnePlyMate(mutable_node, MateLen{15}, &mate)) {
+      if (node.GetNodeType() == NodeType::kOrNode &&
+          solver->PvTt().TryStoreOnePlyMate(mutable_node, MateLen{15}, &mate)) {
         return mate;
       }
       auto result = tt_.Retrieve<LookupMode::kExactLen>(node).result;
@@ -1268,7 +1269,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
           message.find("pv repair frontier iteration=1 phase=selected") != std::string_view::npos) {
         missing_injected = true;
         // 初期の全Hも失わせる。残った線形ownerや数値から全応手証明を推定させない。
-        core_->certified_repair_state_.proofs.clear();
+        core_->PvTt().CertifiedRepair().proofs.clear();
         tt_.Clear();  // 通常TTだけでなく保護済みの entry に残る旧 complete も消す。
         {
           const auto selected_scope = n.DoMoveScoped(selected_defense);
@@ -1298,7 +1299,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
         // ConstructPv終了時に一時stateは戻るため、実際に完成したHを認証中に不変graphとして保持する。
         const PvWitnessContext context{n.BoardKey(), n.GetPathKey(), n.OrHand(),
                                        n.AndHand(),  n.GetDepth(),   n.GetNodeType()};
-        repaired_child = core_->certified_repair_state_.FindActualRoot(context, MateLen{3});
+        repaired_child = core_->PvTt().CertifiedRepair().FindActualRoot(context, MateLen{3});
       }
       if (child_certified &&
           message.find("pv finalization phase=begin reserved=1 root_depth=1") != std::string_view::npos) {
@@ -1368,7 +1369,8 @@ class SearchCorePvFinalizationTest : public testing::Test {
       EXPECT_FALSE(ReadBoundedPvProofCertificate(n, MateLen{6}, incomplete_guide, kAlwaysTrue, std::nullopt, &status,
                                                  &diagnostics));
       EXPECT_STREQ(status.reason, "unknown_guide");
-      EXPECT_FALSE(status.stop_hit || status.read_limit_hit || status.logical_limit_hit);
+      EXPECT_FALSE(status.stop_hit || status.stops.Has(PvStopReason::kCertificateReads) ||
+                   status.stops.Has(PvStopReason::kCertificateLogical));
       ASSERT_GT(rejected_history.size(), before_history.size());
       EXPECT_EQ(rejected_history[before_history.size()], king);
       RecordProperty("missing_proof_parent_cap", 6);
@@ -1580,12 +1582,12 @@ class SearchCorePvFinalizationTest : public testing::Test {
     EXPECT_TRUE(std::equal(history.begin(), history.end(), n->MovesFromStart().begin(), n->MovesFromStart().end()));
     EXPECT_EQ(stale.witness, stale_root);  // hint判定は旧ownerを変更しない。
     // 所有indexの走査内で止まっても、hint側の後続consumeを再呼出ししない。
-    ASSERT_TRUE(core_->certified_repair_state_.Retain(*full));
-    ASSERT_TRUE(core_->certified_repair_state_.Retain(child_proof));
+    ASSERT_TRUE(core_->PvTt().CertifiedRepair().Retain(*full));
+    ASSERT_TRUE(core_->PvTt().CertifiedRepair().Retain(child_proof));
     unsigned index_calls = 0;
-    core_->certified_seed_recompare_consume_ = [&] { return ++index_calls <= 1; };
-    const auto restore_hook = Defer([&] { core_->certified_seed_recompare_consume_ = {}; });
-    const auto fallback = core_->LookupCertifiedRepairSeed(*n, full->resolution.update.len);
+    core_->PvTt().CertifiedSeedRecompareConsume() = [&] { return ++index_calls <= 1; };
+    const auto restore_hook = Defer([&] { core_->PvTt().CertifiedSeedRecompareConsume() = {}; });
+    const auto fallback = core_->PvTt().LookupCertifiedRepairSeed(*n, full->resolution.update.len);
     ASSERT_TRUE(fallback);
     EXPECT_EQ(fallback->witness, full->resolution.witness);
     EXPECT_EQ(index_calls, 2U);
@@ -1787,8 +1789,8 @@ class SearchCorePvFinalizationTest : public testing::Test {
     output.on_message = [&](std::string_view message) {
       if (message.find("name=advance_protection iteration=0") != std::string_view::npos) {
         // 実際の完成H/Rを保持してから、PV作業量の最終化予約へ進める。
-        ASSERT_TRUE(core_->certified_repair_state_.RetainRule(*n, rule, kAlwaysTrue));
-        ASSERT_TRUE(core_->certified_repair_state_.FindRule(*n, actual_->resolution.update.len));
+        ASSERT_TRUE(core_->PvTt().CertifiedRepair().RetainRule(*n, rule, kAlwaysTrue));
+        ASSERT_TRUE(core_->PvTt().CertifiedRepair().FindRule(*n, actual_->resolution.update.len));
         retained = true;
         AdvancePvWorkToRemaining(999990);
         if (interruption == Interruption::kExternalStop) {
@@ -1891,7 +1893,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     bool reached_shorten = false, reached_reconstruct = false;
     output.on_message = [&](std::string_view message) {
       if (message.find("name=advance_protection iteration=0") != std::string_view::npos) {
-        EXPECT_TRUE(core_->certified_repair_state_.rule_proofs.empty());
+        EXPECT_TRUE(core_->PvTt().CertifiedRepair().rule_proofs.empty());
         reached_shorten = true;
         AdvancePvWorkToRemaining(999990);  // 完成Rを追加せず、PV最終化予約の直前へ作業量を進める。
         if (interruption == Interruption::kExternalStop) {
@@ -1900,7 +1902,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
       }
       if (message.find("pv finalization phase=begin reserved=1") != std::string_view::npos) {
         reached_reconstruct = true;
-        EXPECT_TRUE(core_->certified_repair_state_.rule_proofs.empty());
+        EXPECT_TRUE(core_->PvTt().CertifiedRepair().rule_proofs.empty());
         if (interruption == Interruption::kReconstructWorkLimit) {
           AdvancePvWorkToRemaining(0);
         }
@@ -1978,11 +1980,11 @@ class SearchCorePvFinalizationTest : public testing::Test {
     if (kind == 4) {
       EXPECT_EQ(calls, 1U);
       EXPECT_EQ(std::string{probe.search_reason}, "stage_budget");
-      EXPECT_FALSE(probe.certificate_logical_limit_hit);
+      EXPECT_FALSE(probe.stops.Has(PvStopReason::kCertificateLogical));
     } else {
       EXPECT_EQ(std::string{probe.certificate_capacity_reason}, "logical_minimum");
       EXPECT_EQ(probe.certificate_failed_logical_nodes, minimum);
-      EXPECT_TRUE(probe.certificate_logical_limit_hit);
+      EXPECT_TRUE(probe.stops.Has(PvStopReason::kCertificateLogical));
     }
     EXPECT_EQ(n.Pos().sfen(), before_sfen);
     EXPECT_EQ(n->GetPathKey(), before_path);
@@ -2202,15 +2204,15 @@ class SearchCorePvFinalizationTest : public testing::Test {
     const auto rule = ReadComposedPvRuleProof(n, completed->root, kAlwaysTrue, coverage, status);
     ASSERT_TRUE(rule) << status.reason;
     ASSERT_TRUE(VerifyPvRuleProof(n, rule, kAlwaysTrue, &status)) << status.reason;
-    ASSERT_TRUE(core_->certified_repair_state_.RetainRule(n, rule, kAlwaysTrue));
-    const auto owned = core_->certified_repair_state_.FindRule(n, MateLen{14});
+    ASSERT_TRUE(core_->PvTt().CertifiedRepair().RetainRule(n, rule, kAlwaysTrue));
+    const auto owned = core_->PvTt().CertifiedRepair().FindRule(n, MateLen{14});
     ASSERT_NE(owned, nullptr);
     EXPECT_EQ(rule->rule_upper, MateLen{12});
     EXPECT_EQ(owned->display_len, 12U);
     EXPECT_TRUE(owned->strict);
     EXPECT_EQ(owned->actual_unused, 0U);
     // 同じ履歴なら、旧14手の入口より先に12手表示証拠を読む。
-    const auto read = core_->LookupCertifiedRepairSeed(n, MateLen{14});
+    const auto read = core_->PvTt().LookupCertifiedRepairSeed(n, MateLen{14});
     ASSERT_TRUE(read);
     EXPECT_EQ(read->update.len, MateLen{12});
     EXPECT_TRUE(HasStrictPvRuleDisplay(n, *read, kAlwaysTrue));
@@ -2219,8 +2221,8 @@ class SearchCorePvFinalizationTest : public testing::Test {
     EXPECT_EQ(rebased->BoardKey(), n.BoardKey());
     EXPECT_EQ(rebased->OrHand(), n.OrHand());
     EXPECT_EQ(rebased->AndHand(), n.AndHand());
-    EXPECT_EQ(core_->certified_repair_state_.FindRule(*rebased, MateLen{14}), nullptr);
-    EXPECT_FALSE(core_->LookupCertifiedRepairSeed(*rebased, MateLen{14}));
+    EXPECT_EQ(core_->PvTt().CertifiedRepair().FindRule(*rebased, MateLen{14}), nullptr);
+    EXPECT_FALSE(core_->PvTt().LookupCertifiedRepairSeed(*rebased, MateLen{14}));
     EXPECT_EQ(context(n), before);
     EXPECT_EQ(n.Pos().sfen(), before_sfen);
   }

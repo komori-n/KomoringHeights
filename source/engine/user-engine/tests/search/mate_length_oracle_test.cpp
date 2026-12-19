@@ -116,6 +116,28 @@ int OraclePlies(const char* sfen, int max_cap) {
   return solver.Shortest(root, max_cap, true);
 }
 
+// 証明できたメモ定義の最短手数。T(P) は根から horizon 手の地平まで探す。打ち切ったら -2、上限内に詰みがなければ -1、
+// 上限内で値を証明できなければ -3。
+int OracleProvenPlies(const char* sfen, int max_cap, int horizon) {
+  const int saved = g_capture_mate_horizon;
+  g_capture_mate_horizon = horizon;
+  Position pos;
+  StateInfo state_info;
+  pos.set(sfen, &state_info, Threads[0]);
+  Node root{pos, pos.in_check() ? NodeType::kAndNode : NodeType::kOrNode};
+  ExactSolver solver{2'000'000, 20'000};
+  solver.AddBaseBloom(root.BoardKey());
+  const auto b = solver.ShortestProven(root, max_cap, true);
+  g_capture_mate_horizon = saved;
+  if (solver.Exhausted()) {
+    return -2;
+  }
+  if (b.upper >= 0 && b.lower == b.upper) {
+    return b.upper;
+  }
+  return b.upper < 0 && b.lower > max_cap ? -1 : -3;
+}
+
 // 道具の main と同じく、T(P) を根から max_cap 手の地平まで探す。
 int OraclePliesWithCaptureMateHorizon(const char* sfen, int max_cap) {
   const int saved = g_capture_mate_horizon;
@@ -181,12 +203,25 @@ TEST(MateLengthOracle, RootFilterKeepsMemoValidAdjacentDrop) {
   EXPECT_EQ(KhPlies(kSfen), 10);
 }
 
-// short1000 #768(旧メモ定義7手、airsqv 9手)。KH は airsqv に従い、1e の有効合を同じ升の無効合の手数へそろえて
+// short1000 #768(メモ定義7手、airsqv 9手)。KH は airsqv に従い、1e の有効合を同じ升の無効合の手数へそろえて
 // 9手を返す。重いので slow_gtests.txt に置く。
+// 地平が 9 手以下では、捕獲の詰みが地平の先にある合の判定が不明のまま残り、7手を証明できない。
 TEST(MateLengthOracle, CaptureDependentDropsReturnToMemoPliesRank768) {
   constexpr const char* kSfen = "9/9/9/6+P1k/9/6R2/8B/9/8L b rb4g4s4n3l17p 1";
-  EXPECT_EQ(OraclePlies(kSfen, 9), 7);
+  EXPECT_EQ(OracleProvenPlies(kSfen, 9, 13), 7);
   EXPECT_EQ(KhPlies(kSfen), 9);
+}
+
+// 返却則(--rule retsq)。例1 の P*4e と例2 の B*1c は、取らない手で詰ますので返却局面が逃げる手より長くかかり、
+// 残る。例4 の離れた G*3i は空中の合の規則で無駄合のまま。
+TEST(MateLengthOracle, ReturnRuleExamples) {
+  const Rule saved = g_rule;
+  g_rule = Rule::kRetSq;
+  EXPECT_EQ(SelfTest(), 0);
+  EXPECT_EQ(OracleProvenPlies("9/9/9/4+R+s3/4+L4/4Bk3/9/9/4+B4 b r4g3s4n3l18p 1", 13, 13), 11);
+  EXPECT_EQ(OracleProvenPlies("8+R/7sG/4+B4/8k/9/6R2/9/9/9 b b3g3s4n4l18p 1", 9, 9), 7);
+  EXPECT_EQ(OracleProvenPlies("9/9/3B5/9/9/9/7G1/3R2+P2/8k b rb3g4s4n4l17p 1", 9, 9), 7);
+  g_rule = saved;
 }
 
 }  // namespace komori::search

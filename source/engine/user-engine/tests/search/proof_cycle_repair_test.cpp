@@ -632,7 +632,7 @@ TEST_F(ProofRepairTest, LazyWalkKeepsWalkingAtMemoLimit) {
   std::optional<MovesFromRoot> pv;
   const auto stats = RepairUnsoundProofs(core_, *n, MateLen{kMaxDepthFromRoot - 1}, limits, &pv);
   ASSERT_TRUE(pv.has_value()) << stats.walk_stop;
-  EXPECT_TRUE(stats.memo_limit_hit);
+  EXPECT_TRUE(stats.stops.Has(PvStopReason::kRepairMemo));
   EXPECT_LE(stats.memo_states, 1U);
   EXPECT_TRUE(IsStrictPvTerminal(*n, *pv));
   EXPECT_TRUE(VisitsEachStateOnce(*n, *pv));
@@ -651,8 +651,8 @@ TEST_F(ProofRepairTest, LazyWalkStopsReprovingAtMemoryLimit) {
   limits.max_bytes = 1;
   std::optional<MovesFromRoot> pv;
   const auto stats = RepairUnsoundProofs(core_, *n, MateLen{kMaxDepthFromRoot - 1}, limits, &pv);
-  EXPECT_TRUE(stats.memory_limit_hit);
-  EXPECT_TRUE(stats.memo_limit_hit);
+  EXPECT_TRUE(stats.stops.Has(PvStopReason::kRepairMemory));
+  EXPECT_TRUE(stats.stops.Has(PvStopReason::kRepairMemo));
   EXPECT_TRUE(stats.truncated);
   EXPECT_EQ(stats.search_nodes, 0U);
   EXPECT_EQ(stats.rolled_back, !pv.has_value());

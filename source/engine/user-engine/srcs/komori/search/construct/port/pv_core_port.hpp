@@ -44,6 +44,102 @@ struct ShortenStoreState {
   bool unprotected{false};
 };
 
+/// 厳密な表示の再構築(`ReconstructStrictDisplay`)の間だけ使う、根の深さと手数の上限。
+struct StrictDisplayState {
+  bool reconstruct{false};
+  Depth root_depth{};
+  MateLen upper{MateLen::Zero()};
+};
+
+/// 手順構築だけが使う TT の読み書きと、その読み書きが参照する状態。段は窓口の仮想関数を経ずに直接呼ぶ。
+class PvTtStore {
+ public:
+  explicit PvTtStore(tt::TranspositionTable& tt) : tt_{tt} {}
+  PvTtStore(const PvTtStore&) = delete;
+  PvTtStore(PvTtStore&&) = delete;
+  PvTtStore& operator=(const PvTtStore&) = delete;
+  PvTtStore& operator=(PvTtStore&&) = delete;
+  virtual ~PvTtStore() = default;
+
+  virtual void MaybeCollectGarbage(const Node& n) = 0;
+
+  CertifiedRepairState& CertifiedRepair() { return certified_repair_state_; }
+  const CertifiedRepairState& CertifiedRepair() const { return certified_repair_state_; }
+  std::function<bool()>& CertifiedSeedRecompareConsume() { return certified_seed_recompare_consume_; }
+  ShortenStoreState& ShortenStore() { return shorten_store_; }
+  StrictDisplayState& StrictDisplay() { return strict_display_; }
+  bool& RecompareNonzeroUnusedSeeds() { return recompare_nonzero_unused_seeds_; }
+  bool& MemoExactProbeRunning() { return memo_exact_probe_running_; }
+
+  /// `max_len == 1` のOR局面を高速1手詰ルーチンで解き、親子を TT へ保護付きで保存する。
+  std::optional<LookupEntry> TryStoreOnePlyMate(Node& n, MateLen max_len, Move* mate_move = nullptr);
+
+  void StoreResolveMateEntry(const Node& n,
+                             MateLen resolved_len,
+                             Move move,
+                             const tt::SearchResult& result,
+                             const LookupEntry& lookup_entry,
+                             bool pv_chain_complete = false);
+
+  /// ResolveMate の結果を現局面へ書き戻す。
+  void StoreNodeValue(const Node& n,
+                      Move move,
+                      const NodeValue& update,
+                      bool pv_chain_complete = false,
+                      bool replace_complete = false);
+
+  void StoreProvenLookup(const Node& n, const LookupEntry& lookup_entry, Move move, bool is_protected = true);
+
+  /// ResolveMate 中の探索結果を TT へ保存する（1手詰め終端子も合わせて書く）。
+  tt::SearchResult StoreResolveMateSearchResult(const Node& n, const tt::SearchResult& result);
+
+  /// TT の entry から PV 用の値を選ぶ。
+  /// protected は手数と駒余りが同じ entry の tie-break に使う。
+  std::optional<LookupEntry> LookupBestEntry(const Node& n, bool resolved_from_protection = true) const;
+
+  /// `move` 後の局面について、局面を進めずに TT の entry から PV 用の値を選ぶ。
+  /// protected は手数と駒余りが同じ entry の tie-break に使う。
+  std::optional<LookupEntry> LookupBestEntryAfter(const Node& n, Move move, bool resolved_from_protection = true) const;
+  /// `move` 後の局面と同じ持駒の詰みの entry が、今のPV保護世代で保護されているか。
+  bool HasExactProtectedProofAfter(const Node& n, Move move) const;
+
+  std::optional<MateResolution> LookupCertifiedRepairSeed(const Node& n, MateLen max_len) const;
+
+  /// 完成済みentryに隠れた短い保護proofを記録する。`result` は直前に `n` へ保存した値。
+  void RecordHiddenShortProof(const Node& n, const tt::SearchResult& result);
+  /// `board_key`・`current_hand` に使える、記録済みの最短の隠れた保護proofを返す。
+  std::optional<LookupEntry> LookupHiddenShortProof(Key board_key, Hand current_hand) const;
+
+  /// `move` 後について、同一持駒の保護済み証明だけを返す。
+  std::optional<LookupEntry> LookupProtectedEntryAfter(const Node& n, Move move) const;
+  /// `LookupProtectedEntryAfter` のうち、TT と完成証明書だけを見る部分。
+  std::optional<LookupEntry> LookupProtectedEntryAfterInTt(const Node& n, Move move) const;
+
+  /// 現在局面から、指定手数の完成済み PV 鎖だけを参照する。
+  std::optional<LookupEntry> LookupCompletePvEntry(const Node& n, MateLen len, bool exact_len = true) const;
+
+  /// 現在の持駒で使え、今のPV保護世代で保護された詰みの entry を、TT の取得結果に対応付けて取得する。
+  std::optional<LookupEntry> LookupProtectedResolveMateEntry(const Node& n,
+                                                             const tt::SearchResult& result,
+                                                             MateLen max_len) const;
+
+  /// 診断・root無駄合判定用の候補の値を、千日手の判定、保護済みの証明、完成した証明書で上書きする。
+  void LookupResolveCandidatesFromTt(Node& n,
+                                     std::vector<ResolveCandidate>& candidates,
+                                     PvConstructionSession& session);
+
+ protected:
+  // KomoringHeights が所有する参照。
+  tt::TranspositionTable& tt_;
+
+ private:
+  CertifiedRepairState certified_repair_state_;
+  ShortenStoreState shorten_store_;
+  std::function<bool()> certified_seed_recompare_consume_;
+  StrictDisplayState strict_display_;
+  bool memo_exact_probe_running_{false};
+  bool recompare_nonzero_unused_seeds_{false};
+};
 /// 短縮の取消しの区間が探索前へ戻す、探索本体の状態。
 struct PvCoreUndoState {
   std::uint32_t pv_stop_check_count;
@@ -54,24 +150,27 @@ struct PvCoreUndoState {
 
 /// 手順構築の段が詰み探索の本体(`SearchCore`)を使う窓口。段は `SearchCore` を直接読まず、この型だけを通す。
 /// 共有の TT と監視は窓口が持ち、局所探索・TT の参照・停止の判定と、まだ `SearchCore` にある段は仮想関数で呼ぶ。
-class PvCorePort {
+class PvCorePort : public PvTtStore {
  public:
   PvCorePort(SearchMonitor& monitor,
              tt::TranspositionTable& tt,
+             RootMoves& root_moves,
              std::uint32_t thread_id,
              bool enable_pv_redundant_interposition)
-      : monitor_{monitor},
-        tt_{tt},
+      : PvTtStore{tt},
+        monitor_{monitor},
+        root_moves_{root_moves},
         thread_id_{thread_id},
         enable_pv_redundant_interposition_{enable_pv_redundant_interposition} {}
   PvCorePort(const PvCorePort&) = delete;
   PvCorePort(PvCorePort&&) = delete;
   PvCorePort& operator=(const PvCorePort&) = delete;
   PvCorePort& operator=(PvCorePort&&) = delete;
-  virtual ~PvCorePort() = default;
+  ~PvCorePort() override = default;
 
   SearchMonitor& Monitor() const { return monitor_; }
   tt::TranspositionTable& Tt() const { return tt_; }
+  const RootMoves& RootMoveList() const { return root_moves_; }
   std::uint32_t ThreadId() const { return thread_id_; }
   const PvEnv& Env() const { return pv_env_; }
   SearchInfoReporter* Reporter() const { return reporter_; }
@@ -113,7 +212,12 @@ class PvCorePort {
   void SetPrivateGcNextNodes(std::uint64_t nodes) { private_gc_next_nodes_ = nodes; }
   bool PrivateGcPressureStopped() const { return private_gc_pressure_stop_; }
   void SetOptionalPvRefinementMaxLen(MateLen max_len) { optional_pv_refinement_max_len_ = max_len; }
+  const std::optional<MateLen>& OptionalPvRefinementMaxLen() const { return optional_pv_refinement_max_len_; }
+  // 改善反復の段と停止の判定が共有する状態
+  std::optional<std::uint64_t>& CompletedPvNodeEnd() { return completed_pv_node_end_; }
+  bool& CompletedPvShortenActive() { return completed_pv_shorten_active_; }
   std::shared_ptr<PvVirtualProofLedger>& VirtualProofLedger() { return virtual_proof_ledger_; }
+  PvTtStore& PvTt() { return *this; }
 
   // 停止と予算
   virtual bool ShouldStop() = 0;
@@ -127,18 +231,12 @@ class PvCorePort {
   virtual LocalExpansion& PushExactLenExpansion(Node& n, VisitState visit_state, MateLen len) = 0;
   virtual void PopExpansion() = 0;
   virtual LocalExpansion& GetTopExpansion() = 0;
+  virtual std::size_t ExpansionDepth() const = 0;
 
   // TT の参照
   virtual Move LookupOwnPvMove(const Node& n) = 0;
   virtual std::optional<MateLen> LookupOwnProvenLen(const Node& n) = 0;
   virtual std::optional<MateLen> ProvenLenAfter(Node& n, Move move) = 0;
-  virtual std::optional<LookupEntry> LookupBestEntry(const Node& n, bool resolved_from_protection = true) const = 0;
-  virtual std::optional<LookupEntry> LookupBestEntryAfter(const Node& n,
-                                                          Move move,
-                                                          bool resolved_from_protection = true) const = 0;
-  virtual std::optional<LookupEntry> LookupProtectedResolveMateEntry(const Node& n,
-                                                                     const tt::SearchResult& result,
-                                                                     MateLen max_len) const = 0;
 
   // 局所探索
   virtual std::optional<tt::SearchResult> SearchWithinNodes(
@@ -165,27 +263,17 @@ class PvCorePort {
                                                        PvConstructionSession& session,
                                                        const PvWitnessNode* expected_witness = nullptr,
                                                        bool* selection_changed = nullptr) = 0;
+  virtual std::optional<MateShortening> ShortenMateOr(Node& n,
+                                                      MateLen max_len,
+                                                      MateLen node_max_len,
+                                                      PnDn probe_thpn_max,
+                                                      PvConstructionSession& session) = 0;
   virtual bool ProbeVirtualCaptureDrops(Node& n,
                                         const std::vector<ResolveCandidate>& candidates,
                                         bool on_pv,
                                         PvConstructionSession& session) = 0;
   virtual bool IsShortenStoppedOrMemoryLimitHit(PvConstructionSession& session) = 0;
 
-  virtual void StoreNodeValue(const Node& n,
-                              Move move,
-                              const NodeValue& update,
-                              bool pv_chain_complete = false,
-                              bool replace_complete = false) = 0;
-  virtual void LookupResolveCandidatesFromTt(Node& n,
-                                             std::vector<ResolveCandidate>& candidates,
-                                             PvConstructionSession& session) = 0;
-  virtual std::optional<LookupEntry> LookupCompletePvEntry(const Node& n, MateLen len, bool exact_len = true) const = 0;
-  virtual std::optional<MateResolution> LookupCertifiedRepairSeed(const Node& n, MateLen max_len) const = 0;
-  virtual bool SearchAndUpdateCandidates(Node& n,
-                                         std::vector<ResolveCandidate>& candidates,
-                                         MateLen child_max_len,
-                                         PvConstructionSession& session) = 0;
-  virtual std::optional<LookupEntry> LookupProtectedEntryAfter(const Node& n, Move move) const = 0;
   virtual LookupEntry ProbeOr(Node& n,
                               MateLen len,
                               SearchThresholds thresholds,
@@ -201,12 +289,7 @@ class PvCorePort {
                                bool retry_after_tca = false,
                                tt::SearchResult* diagnostic_raw_result = nullptr,
                                std::uint64_t node_limit = 0) = 0;
-  virtual std::optional<LookupEntry> TryStoreOnePlyMate(Node& n, MateLen max_len, Move* mate_move = nullptr) = 0;
   // 段の間で共有する状態
-  virtual bool StrictDisplayReconstructing() const = 0;
-  virtual CertifiedRepairState& CertifiedRepair() = 0;
-  virtual std::function<bool()>& CertifiedSeedRecompareConsume() = 0;
-  virtual ShortenStoreState& ShortenStore() = 0;
   virtual PvCoreUndoState SaveUndoState() const = 0;
   virtual void RestoreUndoState(PvCoreUndoState&& state) = 0;
   virtual CertifiedRepairOutcome TryCertifiedAndRepair(Node& n,
@@ -219,14 +302,6 @@ class PvCorePort {
                                                                 MateLen max_len,
                                                                 std::uint64_t logical_node_limit,
                                                                 std::optional<Move> forced = std::nullopt) = 0;
-  virtual void StoreResolveMateEntry(const Node& n,
-                                     MateLen resolved_len,
-                                     Move move,
-                                     const tt::SearchResult& result,
-                                     const LookupEntry& lookup_entry,
-                                     bool pv_chain_complete = false) = 0;
-  virtual bool HasExactProtectedProofAfter(const Node& n, Move move) const = 0;
-  virtual std::optional<LookupEntry> LookupHiddenShortProof(Key board_key, Hand current_hand) const = 0;
   virtual std::optional<MateShortening> RepairSelectedAndComparison(Node& n,
                                                                     const ResolveCandidate& selected,
                                                                     MateLen max_len,
@@ -246,9 +321,6 @@ class PvCorePort {
                                                     std::uint32_t thread_id,
                                                     bool is_gc_thread,
                                                     bool enable_pv_redundant_interposition) const = 0;
-  /// probe の作業量の見積りに数える、探索本体 1 つの大きさ(byte)。
-  virtual std::size_t CoreBytes() const = 0;
-  virtual void MaybeCollectGarbage(const Node& n) = 0;
   virtual tt::SearchResult SearchIsolatedProbe(Node& n,
                                                SearchThresholds thresholds,
                                                MateLen len,
@@ -256,12 +328,30 @@ class PvCorePort {
   virtual std::optional<MovesFromRoot> ConstructPv(Node& n,
                                                    const PvConstructionRequest& request,
                                                    const PvConstructionOutputs& outputs = {}) = 0;
+  // 改善反復の段
+  virtual void ReportPvConstructionStage(const char* name,
+                                         std::uint32_t iteration,
+                                         bool success,
+                                         bool witness,
+                                         MateLen len,
+                                         PvConstructionSession& session,
+                                         TimePoint& stage_start_time,
+                                         std::uint64_t& stage_start_nodes) = 0;
+  virtual void TracePvSelectionCandidate(Node& n,
+                                         bool trace_enabled,
+                                         const char* phase,
+                                         std::uint64_t generation,
+                                         const MateResolution& result,
+                                         const MovesFromRoot& pv,
+                                         bool valid,
+                                         bool accepted,
+                                         const std::optional<NodeValue>& previous) = 0;
   // @@PORT_INSERT@@
 
  protected:
   // KomoringHeights が所有する参照。
   SearchMonitor& monitor_;
-  tt::TranspositionTable& tt_;
+  RootMoves& root_moves_;
   SearchInfoReporter* reporter_{};
   std::uint32_t thread_id_;
   bool enable_pv_redundant_interposition_;
@@ -281,6 +371,8 @@ class PvCorePort {
   // ComposeProbeVirtualRule が使う仮想証明台帳。製品の通常経路（normal_rule）でも使う。
   // 初回使用時に作られ、ConstructPv 開始時に通常予算が有効なら reset、終了時に退避値へ戻す。
   std::shared_ptr<PvVirtualProofLedger> virtual_proof_ledger_;
+  std::optional<std::uint64_t> completed_pv_node_end_;
+  bool completed_pv_shorten_active_ = false;
 };
 
 /// `PvCorePort` の展開スタックへ `LocalExpansion` を積み、破棄時に取り除く。

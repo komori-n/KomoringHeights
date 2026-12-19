@@ -12,6 +12,7 @@
 #include <search.h>
 
 #include "komori/search/core/search_core.hpp"
+#include "komori/search/engine/final_pv_validation.hpp"
 #include "komori/search/engine/search_coordinator.hpp"
 #include "komori/search/monitor/search_monitor.hpp"
 #include "komori/search/params/engine_option.hpp"
@@ -185,6 +186,7 @@ class KomoringHeights {
     PieceCount unused{};
     bool fallback_pv_seeded{false};
     bool repair_walk_pv_seeded{false};
+    bool refinement_settled{false};
   };
   /// 構築の前に fallback の手順を作り(`accept_fail_safe` が偽なら捨てる)、TT の証明を修復して `flow` の要求へ渡す。
   /// `requested_repair_report` なら修復の集計を診断の設定によらず出力する。
@@ -215,8 +217,19 @@ class KomoringHeights {
                                                                              MateLen initial_len,
                                                                              std::uint64_t node_budget);
 
-  /// 根 OR のメモ定義の最短の詰みを読み切れ、その初手が `selected_move` と異なるか。
-  bool RootMemoMateMoveDiffers(Node& n, std::uint32_t thread_id, Move selected_move, MateLen initial_len);
+  /// 根 OR を返却則で `max_len` 手以内まで読み、読み切れた最短手順が検査を通れば根の手の手順として採る。採ったら true。
+  bool AdoptRootRetSqLine(Node& n, std::uint32_t thread_id, int max_len);
+  bool CanReadRootRetSqLine(Node& n) const;
+  /// 根の手 `move` の構築と並行に、返却則の読みを sub thread で行う。読み切った手順が検査を通ればその時点で構築を
+  /// 止めてその手順を採り、通らなければ構築の手順を採る。読みを始められなければ何もせず false。
+  bool ConstructWithRootRetSqLine(Node& n,
+                                  ExtMove move,
+                                  tt::SearchResult result,
+                                  LocalExpansion& local_expansion,
+                                  std::uint32_t thread_id,
+                                  int max_len);
+  /// 検査済みの `line` を根の手の手順として確定し、`exit` を構築の出口として報告する。
+  void FreezeRootLine(Node& n, const MovesFromRoot& line, const char* exit);
 
   void HandleFinalizedChild(Node& n,
                             ExtMove ext_move,
@@ -228,6 +241,15 @@ class KomoringHeights {
 
   void FinalizeSearch(Node& n);
   std::optional<MovesFromRoot> ReadFinalCertificatePv(Node& n);
+  struct FinalMatePv {
+    MovesFromRoot pv;
+    diagnostic::FinalPvTerminal terminal{diagnostic::FinalPvTerminal::kInvalid};
+    std::optional<std::uint32_t> unused;
+    bool from_certificate{};
+  };
+  /// 根の PV が最終検証に落ちたら、TT から読み直した証明の手順に替える。
+  FinalMatePv ResolveFinalMatePv(Node& n, MovesFromRoot best_pv, bool mate_search);
+  bool ExcludeUnverifiableBestMove(Node& n, std::uint32_t thread_id);
   /// 最終結果を決定して出力する。停止は呼び出し側が行う。最終応答後にPost fixtureを取得する場合だけPVの手数を返す。
   std::optional<std::size_t> OutputFinalResult(Node& n);
   void CapturePostFinalState(std::size_t pv_plies);
@@ -277,6 +299,7 @@ class KomoringHeights {
   std::unordered_set<Move> pv_failed_moves_;    ///< 詰み証明済みだが手順構築に失敗した根の指し手
   std::unordered_set<Move> pv_fallback_moves_;  ///< PV が fallback 由来の根の指し手
   std::unordered_set<Move> pv_fast_moves_;      ///< `PvMode=Fast` 由来の根の指し手（`pv_fallback_moves_` の部分集合）
+  std::unordered_set<Move> pv_settled_moves_;   ///< 1回目の構築の改善反復が収束した根の指し手
   std::uint32_t proven_root_move_count_{};
   std::optional<tt::SearchResult> best_child_result_;
   ExtMove best_move_{MOVE_NONE, 0};
@@ -284,6 +307,8 @@ class KomoringHeights {
   std::optional<PvWorkBudget::TotalScope> pv_total_budget_scope_;
   bool root_move_filter_completed_{false};
   bool pre_pv_proof_attempted_{false};
+  bool root_retsq_line_attempted_{false};
+  Move root_retsq_line_move_{MOVE_NONE};  ///< 返却則の読みで手順を確定した根の手
 };
 }  // namespace komori::search
 

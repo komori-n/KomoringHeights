@@ -212,8 +212,7 @@ inline std::shared_ptr<PvOneLevelRequest> SealPvOneLevelRequest(Node& parent,
   }
   const auto& history = parent.MovesFromStart();
   result->history.assign(history.begin(), history.end());
-  parent.Pos().steal_hand(move_dropped_piece(row.move));
-  const auto restore = Defer([&] { parent.Pos().give_hand(move_dropped_piece(row.move)); });
+  const auto restore = StealHandScoped(parent, move_dropped_piece(row.move));
   result->adjusted = detail::InterpositionProofContext(parent);
   result->adjusted_sfen = parent.Pos().sfen();
   return checkpoint() ? result : nullptr;
@@ -374,8 +373,7 @@ inline std::optional<PvVirtualCaptureEvidence> LookupPvOneLevelEvidence(
       (evidence.adjusted_rule_proof && evidence.adjusted_rule_proof->actual_root != evidence.adjusted_proof)) {
     return std::nullopt;
   }
-  native.Pos().steal_hand(move_dropped_piece(drop));
-  const auto restore = Defer([&] { native.Pos().give_hand(move_dropped_piece(drop)); });
+  const auto restore = StealHandScoped(native, move_dropped_piece(drop));
   if (detail::InterpositionProofContext(native) != request.adjusted || native.Pos().sfen() != request.adjusted_sfen) {
     return std::nullopt;
   }
@@ -416,7 +414,6 @@ inline std::shared_ptr<const PvRuleProofNode> ReadOneLevelOwnedPvRule(
     PvOneLevelBudget& budget,
     PvOneLevelStatus& status,
     const PvOneLevelAcquirer& acquire,
-    std::uint64_t search_core_bytes,
     std::size_t request_limit = 1) {
   // statusはrequestの寿命を持つ。unknown後や繰返しproviderの再呼出しでも追加取得しない。
   if (status.attempted || status.requests) {
@@ -483,8 +480,9 @@ inline std::shared_ptr<const PvRuleProofNode> ReadOneLevelOwnedPvRule(
   }
   status.reserve_bytes = 2048 * status.reserved_reads;
   const PvMemoryBudgetScope final_owner{PvMemoryBudget::Current(), status.reserve_bytes};
-  const auto scratch_bytes = std::max<std::uint64_t>(
-      PvMemoryBudget::kNestedAuxiliary, 2 * search_core_bytes + 16ULL * 1024 * 1024 + 512 * acquisition_grant);
+  const auto scratch_bytes =
+      std::max<std::uint64_t>(PvMemoryBudget::kNestedAuxiliary,
+                              2 * PvMemoryBudget::kProbeCoreEstimate + 16ULL * 1024 * 1024 + 512 * acquisition_grant);
   const PvMemoryBudgetScope scratch_owner{PvMemoryBudget::Current(), scratch_bytes};
   if (!final_owner.Ready() || !scratch_owner.Ready()) {
     status.reason = "finalization_owner_reserve";
@@ -539,8 +537,7 @@ inline std::shared_ptr<const PvRuleProofNode> ReadOneLevelOwnedPvRule(
         const auto drop_scope = n.DoMoveScoped(request->drop);
         const auto capture_scope = n.DoMoveScoped(request->capture);
         if (detail::InterpositionProofContext(n) == request->native && PvOneLevelHistoryMatches(n, request->history)) {
-          n.Pos().steal_hand(move_dropped_piece(request->drop));
-          const auto restore_hand = Defer([&] { n.Pos().give_hand(move_dropped_piece(request->drop)); });
+          const auto restore_hand = StealHandScoped(n, move_dropped_piece(request->drop));
           if (detail::InterpositionProofContext(n) == request->adjusted && n.Pos().sfen() == request->adjusted_sfen) {
             evidence = acquire(n, *request, budget, status);
           }

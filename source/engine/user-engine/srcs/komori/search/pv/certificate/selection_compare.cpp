@@ -85,8 +85,7 @@ bool HasStrictPvRuleDisplay(Node& n, const MateResolution& resolution, const std
     return false;
   }
   const auto line = MovesFromWitness(resolution);
-  if (line.size() != resolution.update.len.Len() || !ValidatePvSuffix(n, line, nullptr) ||
-      !IsStrictPvTerminal(n, line) || !consume()) {
+  if (line.size() != resolution.update.len.Len() || !IsStrictValidPv(n, line) || !consume()) {
     return false;
   }
   bool same_unused = false;
@@ -202,12 +201,12 @@ bool PrefersPromotionAtFirstDifference(const MovesFromRoot& candidate, const Mov
 bool ShouldSelectImprovedPv(const MateResolution& candidate,
                             std::size_t actual_len,
                             bool line_valid,
-                            bool stopped_or_limit_hit,
+                            bool stopped,
                             const std::optional<NodeValue>& current,
                             bool audited_tie,
                             PvTerminalTieQuality terminal_tie,
                             bool promotion_tie) {
-  if (stopped_or_limit_hit || !line_valid || !candidate.has_witness || candidate.update.pn != 0 ||
+  if (stopped || !line_valid || !candidate.has_witness || candidate.update.pn != 0 ||
       candidate.update.repetition_start < kMaxDepthFromRoot ||
       actual_len != static_cast<std::size_t>(candidate.update.len.Len())) {
     return false;
@@ -227,10 +226,10 @@ bool ShouldSelectImprovedPv(const MateResolution& candidate,
 
 bool ShouldSelectResolveMateRepeat(const MateResolution& candidate,
                                    std::size_t actual_len,
-                                   bool stopped_or_limit_hit,
+                                   bool stopped,
                                    const std::optional<MateResolution>& current,
                                    bool audited_tie) {
-  if (stopped_or_limit_hit) {
+  if (stopped) {
     return false;
   }
   if (!candidate.has_witness) {

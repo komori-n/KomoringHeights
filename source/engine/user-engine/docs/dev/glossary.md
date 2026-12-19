@@ -101,6 +101,7 @@
 | `airsqv` | AirSqValid | `airsqv` / `kAirSqValid` | メモ定義に「同じ升のそろえ」と「空中の合」を加えた独自規則 `AirSqValid` の略称（`memo_exact::ExactSolver::Rule::kAirSqValid`、`exact_memo_probe --rule airsqv`） | `メモ定義` との混同 |
 | 同じ升のそろえ | same-square alignment | `square_align` | `airsqv` で同じ升への打合に無効合が1つでもあれば、その升の有効合をすべてその升の無効合の最小 `L` へそろえてみなす規則。無効合自身の `L` は保つ（`srcs/komori/search/construct/interposition/interposition_stage.cpp`） | — |
 | 空中の合 | air interposition | `air_drop` / `IsAirDrop` | 玉から2升以上離れ（チェビシェフ距離 `δ >= 2`）、ピンされていない玉方の駒の利きが無い升への打合。`airsqv` では基準条件により有効と無効を問わず無駄合となりうる（`memo_exact_solver.hpp` の `IsAirDrop`） | — |
+| 返却則 | return rule | `retsq` / `kRetSq` | 升の打合に `L > r(s)`（`r(s)` は取った駒を玉方へ返した局面の最短手数）のものがあれば升ごと無効合とし、`r(s) <= M` なら無駄合とする規則。空中の合は `airsqv` と同じく扱う（`exact_memo_probe --rule retsq`） | `airsqv` との混同 |
 | 地平 | horizon | `horizon` / `capture_mate_horizon` | 無効合の判定や捕獲後の詰み探索で `T(P)` を探す手数上限（`memo_exact_solver.hpp` の `capture_mate_horizon_`） | — |
 | メモ定義の厳密解 | memo-definition exact solution | `memo_exact` | メモ定義で求めた最短手数（`memo_plies`）と手順。`short1000` の主基準 | DB 手数との混同 |
 | 定義手数 | definition length | `definition_len` | 定義と部分局面の実値で確定した個別問題の基準手数 | `short1000` 全体の主基準としての使用 |
@@ -113,10 +114,11 @@
 | 件数の上限 | `*_limit`。残りではなく上限そのものを指し、`cap`、`budget`、`allowance` は使わない |
 | 絶対ノード位置 | `*_node_end`。監視中のノード数がこの値に達したら止める |
 | 消費量 | `spent_*`。`used_*`、`consumed_*` は使わない |
-| 自分の上限への到達 | `*_limit_hit`。上限を広げれば続けられる |
+| 自分の上限への到達 | `PvStopReasons` に `PvStopReason` の理由を立てる（`stops.Has(PvStopReason::kShorten)` など）。上限を広げれば続けられる。`*_limit_hit` の名前は作らない |
 | 外部要因の停止 | stopped。時間切れ、`stop` コマンド、共有 monitor の停止要求 |
 
-両方をまとめる印は `stopped_or_limit_hit` のように両方の語を名前に入れ、`interrupted` は使わない。
+上限への到達も停止の理由の1つとして扱い、両方をまとめる局所の印は `stopped` とする。`interrupted` は使わない。
+診断出力の key（`memo_limit_hit=`、`pv_node_limit_hit` など）は出力の互換のために残す。
 例外の `stopped_by_ancestor_limit` は、祖先上限という手数条件で止めた印である。
 
 ## 機械検査に使う完全一致の禁止表記一覧

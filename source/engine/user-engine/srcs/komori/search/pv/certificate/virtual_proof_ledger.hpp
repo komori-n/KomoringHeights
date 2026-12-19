@@ -358,8 +358,7 @@ class PvVirtualProofLedger {
       request.observed_cap = edge.second->Update().len + 1;
       const PieceType piece = move_dropped_piece(row.move);
       {
-        n.Pos().steal_hand(piece);
-        const auto restore = Defer([&] { n.Pos().give_hand(piece); });
+        const auto restore = StealHandScoped(n, piece);
         request.adjusted = detail::InterpositionProofContext(n);
         // V0は既存の終端経路で足りる。ここには非終端か、実capture証明不足だけを残す。
         if (native && native->Update().len == MateLen::Zero() && MoveList<LEGAL_ALL>{n.Pos()}.size() == 0) {
@@ -384,8 +383,7 @@ class PvVirtualProofLedger {
       request.native_sfen = n.Pos().sfen();
       request.history.assign(n.MovesFromStart().begin(), n.MovesFromStart().end());
       {
-        n.Pos().steal_hand(piece);
-        const auto restore = Defer([&] { n.Pos().give_hand(piece); });
+        const auto restore = StealHandScoped(n, piece);
         request.adjusted_sfen = n.Pos().sfen();
       }
       const auto cost = RequestMetadataBytes(request);

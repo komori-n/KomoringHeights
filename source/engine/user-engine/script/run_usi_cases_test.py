@@ -19,6 +19,7 @@ import run_usi_cases as runner
 FAKE_ENGINE = r"""
 import os, sys, time
 mode = os.environ.get("FAKE_USI_MODE", "normal")
+multipv = 1
 for line in sys.stdin:
     line = line.rstrip("\n")
     if line == "usi":
@@ -31,15 +32,30 @@ for line in sys.stdin:
         print("option name Mode type combo default normal var normal var quality first", flush=True)
         print("option name Path type string default <empty>", flush=True)
         print("option name Clear Hash type button", flush=True)
+        print("option name MultiPV type spin default 1 min 1 max 8", flush=True)
         print("usiok", flush=True)
     elif line.startswith("setoption") and mode == "reject":
         print("Error! : simulated option rejection", flush=True)
     elif line.startswith("setoption") and mode == "reject_info":
         print("info string No such option: simulated rejection", flush=True)
+    elif line.startswith("setoption name MultiPV value "):
+        multipv = int(line.rsplit(" ", 1)[1])
     elif line == "isready":
         if mode == "slow_readyok":
             time.sleep(10.5)
         print("readyok", flush=True)
+    elif line.startswith("go byoyomi "):
+        # 通常 go は MultiPV 本の multipv 行の後に最善の手順と bestmove を返す。MultiPV=1 では multipv を付けない。
+        if multipv > 1:
+            print("info depth 1 score mate 5 multipv 1 pv 2g2f 8c8d 2f2e 8d8e 2e2d", flush=True)
+            print("info depth 3 score mate 3 multipv 1 pv 7g7f 3c3d 2g2f", flush=True)
+            print("info depth 3 score mate 5 multipv 2 pv 2g2f 8c8d 2f2e 8d8e 2e2d", flush=True)
+            print("info string kh_pv_quality exit=root_retsq_line origin=root_retsq_line", flush=True)
+            print("info score mate 3 pv 7g7f 3c3d 2g2f", flush=True)
+        else:
+            print("info depth 1 score mate 5 pv 2g2f 8c8d 2f2e 8d8e 2e2d", flush=True)
+            print("info score mate 3 pv 7g7f 3c3d 2g2f", flush=True)
+        print("bestmove " + ("2g2f" if mode == "byoyomi_bestmove_mismatch" else "7g7f"), flush=True)
     elif line.startswith("go "):
         if mode == "search_error":
             print("info string Error: search failed", flush=True)
@@ -163,6 +179,27 @@ class OptionIntegrationTest(unittest.TestCase):
             ("pass", []),
         )
 
+    def test_go_kind_selects_command_and_judges_multipv1(self):
+        prefix = {"result": "proven", "mate_len": 3, "pv_prefix": "7g7f 3c3d"}
+        for go, opts, mode, status, reasons in (
+            ("mate", {"MultiPV": 3}, "normal", "fail", ["wrong_len", "pv_prefix_mismatch"]),
+            ("byoyomi", {"MultiPV": 3}, "normal", "pass", []),
+            ("byoyomi", {}, "normal", "pass", []),
+            ("byoyomi", {"MultiPV": 3}, "byoyomi_bestmove_mismatch", "fail", ["bestmove_mismatch"]),
+        ):
+            with self.subTest(go=go, opts=opts, mode=mode):
+                case = self.case | {"go": go, "engine_opts": opts, "expected": prefix}
+                with patch.dict(os.environ, {"FAKE_USI_MODE": mode}):
+                    row = runner.run_case(self.engine, case, 0, {}, 2, 100, False, False, self.root / "logs")
+                self.assertEqual((row["status"], row["reasons"]), (status, reasons))
+                self.assertEqual(row["go"], go)
+                self.assertIn(f"> go {go} 100", Path(row["log_path"]).read_text())
+                if go == "byoyomi":
+                    self.assertEqual((row["pv"], row["mate_len"]), ("7g7f 3c3d 2g2f", 3))
+                    self.assertEqual(row["sent_options"].get("MultiPV"), "3" if opts else None)
+                else:
+                    self.assertIsNone(row["pv"])
+
     def test_unknown_expected_result_fails(self):
         self.assertIn("unknown_expected_result", runner.judge("checkmate 7g7f", 1, {"result": "prooven"}, False)[1])
 
@@ -173,6 +210,9 @@ class OptionIntegrationTest(unittest.TestCase):
             "result": f"  tests:\n    - sfen: {sfen}\n      result: prooven\n",
             "suite": f"  tests_typo: []\n  tests:\n    - sfen: {sfen}\n",
             "exit": f"  tests:\n    - sfen: {sfen}\n      exit: 3\n",
+            "go": f"  tests:\n    - sfen: {sfen}\n      go: infinite\n",
+            "byoyomi_nomate": f"  tests:\n    - sfen: {sfen}\n      go: byoyomi\n      nomate: true\n",
+            "suite_go": f"  go: matte\n  tests:\n    - sfen: {sfen}\n",
         }
         with tempfile.TemporaryDirectory() as tmp:
             for name, body in bad.items():
@@ -181,8 +221,11 @@ class OptionIntegrationTest(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     runner.load_cases(path)
             ok = Path(tmp) / "ok.yaml"
-            ok.write_text(f"s:\n  tests:\n    - sfen: {sfen}\n      result: proven\n      exit: fail_safe\n")
-            self.assertEqual(len(runner.load_cases(ok)[1]), 1)
+            ok.write_text(
+                f"s:\n  go: byoyomi\n  tests:\n    - sfen: {sfen}\n      result: proven\n      exit: fail_safe\n"
+                f"    - sfen: {sfen}\n      go: mate\n      nomate: true\n"
+            )
+            self.assertEqual([case["go"] for case in runner.load_cases(ok)[1]], ["byoyomi", "mate"])
 
     def test_cli_exits_2_for_invalid_case_file_or_zero_cases(self):
         sfen = "4k4/9/9/9/9/9/9/9/4K4 b - 1"
@@ -387,6 +430,30 @@ class OptionDeclarationTest(unittest.TestCase):
         self.assertIsNotNone(runner.option_validation_error(*declarations["Threads"], "1"))
         self.assertIsNotNone(runner.option_validation_error("spin", "default 1 min 1", "1"))
         self.assertIsNone(runner.option_validation_error("spin", "default 1 max 8 min 1", "8"))
+
+
+class ConstructionModeTest(unittest.TestCase):
+    def test_relax_widens_bound_and_drops_path_keys(self):
+        expected = {"result": "proven", "mate_len": 11, "exit": "root_retsq_line", "pv_prefix": ["7g7f"]}
+        relaxed = runner.relax_for_construction(expected, 2)
+        self.assertEqual(relaxed, {"result": "proven", "max_mate_len": 13, "no_fallback_origin": True})
+        self.assertEqual(runner.judge("checkmate " + " ".join(["7g7f"] * 13), 13, relaxed, False)[0], "pass")
+        self.assertEqual(runner.judge("checkmate " + " ".join(["7g7f"] * 15), 15, relaxed, False)[1], ["too_long"])
+
+    def test_known_construction_gap_overrides_margin(self):
+        expected = {"result": "proven", "mate_len": 15, "construction_max_mate_len": 19}
+        self.assertEqual(runner.relax_for_construction(expected, 2)["max_mate_len"], 19)
+
+    def test_fallback_origin_fails(self):
+        relaxed = runner.relax_for_construction({"result": "proven", "max_mate_len": 3}, 2)
+        status = runner.judge("checkmate 7g7f", 1, relaxed, False, "shorten_failed_with_fallback", "fallback")
+        self.assertEqual(status, ("fail", ["fallback_origin"]))
+        self.assertEqual(runner.judge("checkmate 7g7f", 1, relaxed, False, None, "resolve_mate")[0], "pass")
+
+    def test_parse_settings(self):
+        self.assertEqual(runner.parse_settings(["root_retsq_line=false", "x=3"]), {"root_retsq_line": False, "x": 3})
+        with self.assertRaises(ValueError):
+            runner.parse_settings(["root_retsq_line=nope"])
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
-<!-- markdownlint-disable-next-line MD041 -->
+<!-- markdownlint-disable-next-line MD033 MD041 -->
+<p align="center"><img src="assets/brand/banner-readme.png" alt="KomoringHeights" width="640"></p>
+
 ![Build](https://github.com/komori-n/KomoringHeights/workflows/build/badge.svg?event=push)
 ![pre-commit](https://github.com/komori-n/KomoringHeights/workflows/pre-commit/badge.svg?event=push)
 
@@ -12,21 +14,13 @@ It implements search techniques specific to tsume-shogi, such as superior/inferi
 and strict repetition detection, so it can decide quickly whether a position is a mate or not.
 
 The KomoringHeights engine itself is stored in `source/engine/user-engine`.
-Nearly everything else under `source/` comes from YaneuraOu (see "License" for details).
+Nearly everything else under `source/` comes from YaneuraOu (see "Licenses" for details).
 
-## How to use
+## How to Use
 
-Download one zip that matches your environment from [Releases](https://github.com/komori-n/KomoringHeights/releases) and extract it.
-The zip is named `KomoringHeights-<version>-<os>-<arch>.zip`.
+Download the zip that matches your environment from [Releases](https://github.com/komori-n/KomoringHeights/releases).
 
-- Windows: try `windows-AVX2` first; if it does not start, use `windows-SSE42`
-- Mac: `mac-M2` for M2 or later, `mac-M1` for M1, `mac-AVX2` for Intel
-- Linux: on x86-64 try `linux-AVX2` first; if it does not start, use `linux-SSE42`. On ARM use `linux-ARM64`
-- Android: `android-arm64-v8a`
-
-Each zip contains the executable `KomoringHeights-<os>-<arch>` (with `.exe` on Windows), the Japanese option names for Shogidokoro `_ja.txt` (not in the Android zip), and the GPLv3 text `Copying.txt`.
-Register the extracted executable as an engine in your GUI. Keep `_ja.txt` in the same folder as the executable.
-
+Register the extracted executable as an engine in your GUI.
 The engine supports the USI protocol, so it works with USI-compatible GUIs such as [Shogidokoro](http://shogidokoro.starfree.jp/), [ShogiGUI](http://shogigui.siganus.com/),
 [Electron Shogi](https://sunfish-shogi.github.io/electron-shogi/), and [ShogiDroid](http://shogidroid.siganus.com/).
 
@@ -36,6 +30,10 @@ Use whichever suits your GUI software.
 For available engine options, see [EngineOptions](source/engine/user-engine/docs/EngineOptions.txt).
 
 ## How to Build
+
+A compiler supporting C++17 is required.
+We have confirmed builds only with compilers newer than GCC 11 and Clang 14.
+Older environments are not supported.
 
 We recommend a PGO (Profile-Guided Optimization) build, which produces a faster binary than a normal build.
 It requires clang and `llvm-profdata`.
@@ -55,17 +53,11 @@ PGO works with clang only.
 Replace `TARGET_CPU=` according to your CPU.
 You can find the list of available `TARGET_CPU` values in `source/Makefile`.
 
-For a normal build without PGO, run `make -j$(nproc) normal TARGET_CPU=AVX2 COMPILER=clang++` (the binary is `source/kh-usi-engine`).
-
-A compiler supporting C++17 is required.
-We have confirmed builds only with compilers newer than GCC 11 and Clang 14.
-Older compilers are not supported.
-
 ## References
 
 For the literature and other resources used to build the engine, see [References](source/engine/user-engine/docs/refs.md).
 
-## License
+## Licenses
 
 This repository contains code from multiple copyright holders under different licenses.
 If a file carries a copyright or license notice, that notice takes precedence.
@@ -78,10 +70,16 @@ If a file carries a copyright or license notice, that notice takes precedence.
   - `source/engine/dlshogi-engine/`, `source/engine/tanuki-mate-engine/`, `source/engine/yaneuraou-engine/`, `source/engine/yaneuraou-mate-engine/`
   - `jni/`, `script/android_build.sh`, `script/build.sh`, and `script/msys2_build.sh` under the repository root
 - `third-party/**`: follow the license file in each subdirectory or the license notice in each file.
+- `assets/brand/**`: the logos, icons, and banners are not covered by the MIT License or the GPLv3. Follow [`assets/brand/LICENSE`](assets/brand/LICENSE).
 
 If you distribute code from `source/engine/user-engine` combined with code provided under GPLv3, the combined work and the generated binaries are distributed under the GPLv3 terms. Keep the copyright and license notices of third-party code as well.
 
-Binaries distributed as official releases are provided under the GPLv3 terms. Each release zip includes the full text (`Copying.txt`).
+The engines of official releases are distributed under the GPLv3 terms. Each release zip includes the full text (`Copying.txt`).
+The `eval/banner.png` and `KomoringHeights.ico` bundled with releases are not covered by the GPLv3; they are licensed under `LICENSE-brand.txt` in the zip.
 
 You do not need prior permission to use KomoringHeights in computer shogi tournaments, whether modified or not.
 If you do use it, we would appreciate a mention in your promotional materials.
+
+## Sponsor
+
+If you would like to support development, you can do so via [GitHub Sponsors](https://github.com/sponsors/komori-n).

@@ -2,9 +2,10 @@
 """build の artifact を配布用のバイナリごとの zip にまとめ、release の本文を組み立てる。
 
   python3 script/package_release.py --tag kh-v2.0.0 --repository owner/repo \\
-      --artifacts artifacts --out dist --body release-body.md
+      --artifacts artifacts --out dist --body release-body.md [--with-brand]
 
 --artifacts は download-artifact の merge-multiple で平坦に集めたディレクトリを指す。
+--with-brand を付けたときだけ、ロゴ類(バナー・アイコン・その利用条件)を各 zip に入れる。
 """
 
 from __future__ import annotations
@@ -20,6 +21,13 @@ DOCS = ROOT / "source/engine/user-engine/docs"
 NOTE_PATH = DOCS / "ReleaseNote.md"
 GUIDE_PATH = DOCS / "dev/distribution/download-guide.md"
 LICENSE_PATH = ROOT / "Copying.txt"
+BRAND = ROOT / "assets/brand"
+# zip 内の名前 -> 元のファイル。ロゴ類は MIT・GPLv3 の対象外で、assets/brand/LICENSE に従う。
+BRAND_ENTRIES = {
+    "eval/banner.png": BRAND / "banner-640x360.png",
+    "KomoringHeights.ico": BRAND / "icon.ico",
+    "LICENSE-brand.txt": BRAND / "LICENSE",
+}
 
 TAG_PREFIX = "kh-v"
 WASM_ARCHIVE = "KomoringHeights-wasm.zip"
@@ -44,20 +52,26 @@ def add_entry(archive: zipfile.ZipFile, name: str, data: bytes, mode: int = 0o64
     archive.writestr(info, data)
 
 
-def package(artifacts: Path, out: Path, version: str) -> list[Path]:
+def package(artifacts: Path, out: Path, version: str, with_brand: bool = False) -> list[Path]:
     files = {path.name: path for path in artifacts.iterdir() if path.is_file()}
     out.mkdir(parents=True, exist_ok=True)
     license_text = LICENSE_PATH.read_bytes()
+    brand = {name: path.read_bytes() for name, path in BRAND_ENTRIES.items()} if with_brand else {}
     archives = []
+
+    def add_common(archive: zipfile.ZipFile) -> None:
+        add_entry(archive, LICENSE_PATH.name, license_text)
+        for name, data in brand.items():
+            add_entry(archive, name, data)
 
     wasm = files.pop(WASM_ARCHIVE, None)
     if wasm:
         target = out / f"KomoringHeights-{version}-wasm.zip"
         with zipfile.ZipFile(wasm) as source, zipfile.ZipFile(target, "w") as archive:
             for name in source.namelist():
-                if name != LICENSE_PATH.name:
+                if name != LICENSE_PATH.name and name not in BRAND_ENTRIES:
                     add_entry(archive, name, source.read(name))
-            add_entry(archive, LICENSE_PATH.name, license_text)
+            add_common(archive)
         archives.append(target)
 
     binaries = [name for name in sorted(files) if name == ANDROID_BINARY or DESKTOP_BINARY.fullmatch(name)]
@@ -75,7 +89,7 @@ def package(artifacts: Path, out: Path, version: str) -> list[Path]:
             add_entry(archive, name, binary.read_bytes(), 0o755)
             if translation:
                 add_entry(archive, translation.name, translation.read_bytes())
-            add_entry(archive, LICENSE_PATH.name, license_text)
+            add_common(archive)
         archives.append(target)
 
     if files:
@@ -100,9 +114,10 @@ def main() -> int:
     parser.add_argument("--artifacts", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path, help="zip の出力先")
     parser.add_argument("--body", required=True, type=Path, help="本文の出力先")
+    parser.add_argument("--with-brand", action="store_true", help="ロゴ類を各 zip に入れる")
     args = parser.parse_args()
     try:
-        archives = package(args.artifacts, args.out, version_of(args.tag))
+        archives = package(args.artifacts, args.out, version_of(args.tag), args.with_brand)
     except PackageError as error:
         print(f"package_release: {error}")
         return 1

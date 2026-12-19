@@ -15,6 +15,7 @@
 #include "komori/common/defer.hpp"
 #include "komori/search/construct/port/proof_state_table.hpp"
 #include "komori/search/construct/port/pv_core_port.hpp"
+#include "komori/search/pv/budget/stop_reason.hpp"
 #include "komori/search/pv/fail_safe_pv.hpp"
 #include "komori/search/pv/rule/validation.hpp"
 #include "komori/shogi/mate_len.hpp"
@@ -79,7 +80,9 @@ struct ProofRepairStats {
   bool root_sound{false};                  ///< 手順を作れたか
   std::uint64_t attempt_states{0};         ///< 終了時の `attempts_` の件数
   std::uint64_t peak_bytes{0};             ///< 修復が通常TTの外で使ったメモリの概算の最大値
-  bool memory_limit_hit{false};            ///< `max_bytes` に達したか
+  /// 上限に達した理由。`kRepairMemory` は `max_bytes` に達したこと、`kRepairMemo` は先読みのメモが件数かメモリの
+  /// 上限に達し、以後のメモを止めたこと。
+  PvStopReasons stops;
   bool truncated{false};  ///< 取消し記録数・メモリ・node の上限、停止要求、見込み無しの判定で証明し直しを止めたか
   bool gave_up{false};
   bool rolled_back{false};
@@ -88,7 +91,6 @@ struct ProofRepairStats {
   std::uint64_t unwalkable_or{0};   ///< 証明し直してもたどれなかったOR局面の延べ数
   std::uint64_t unwalkable_and{0};  ///< たどれない受けがあり、たどれないとしたAND局面の延べ数
   std::uint64_t memo_states{0};     ///< 終了時の先読みのメモの件数
-  bool memo_limit_hit{false};       ///< 先読みのメモが件数かメモリの上限に達し、以後のメモを止めたか
   std::uint32_t shortened{0};       ///< `Shorten` が自局面をより短い手数で証明し直せた回数
   std::uint64_t shorten_nodes{0};
   std::uint32_t memo_tail_shortened{0};  ///< `ShortenTailByMemo` が手順から除いた手数
@@ -103,9 +105,9 @@ inline std::string FormatProofRepairStats(const ProofRepairStats& stats) {
      << " invalidated=" << stats.invalidated << " search_nodes=" << stats.search_nodes
      << " failed_nodes=" << stats.failed_nodes << " gave_up=" << stats.gave_up << " truncated=" << stats.truncated
      << " walk_lookahead_states=" << stats.walk_lookahead_states << " memo_states=" << stats.memo_states
-     << " memo_limit_hit=" << stats.memo_limit_hit << " undo_records=" << stats.undo_records
+     << " memo_limit_hit=" << stats.stops.Has(PvStopReason::kRepairMemo) << " undo_records=" << stats.undo_records
      << " attempt_states=" << stats.attempt_states << " peak_mib=" << (stats.peak_bytes >> 20)
-     << " memory_limit_hit=" << stats.memory_limit_hit << " shortened=" << stats.shortened
+     << " memory_limit_hit=" << stats.stops.Has(PvStopReason::kRepairMemory) << " shortened=" << stats.shortened
      << " shorten_nodes=" << stats.shorten_nodes << " memo_tail_shortened=" << stats.memo_tail_shortened
      << " memo_tail_reads=" << stats.memo_tail_reads << " rolled_back=" << stats.rolled_back
      << " elapsed_ms=" << stats.elapsed_ms;
@@ -606,7 +608,7 @@ class LazyProofWalker {
     if (states >= limits_.max_memo_states ||
         MemoryBytes() - table.Bytes() + table.PeakBytesAfterPut() > limits_.max_bytes) {
       memo_full_ = true;
-      stats_.memo_limit_hit = true;
+      stats_.stops.Set(PvStopReason::kRepairMemo);
       return;
     }
     table.Put(state, len);
@@ -993,7 +995,7 @@ class LazyProofWalker {
   bool MemoryLimitHit() {
     stats_.peak_bytes = std::max(stats_.peak_bytes, MemoryBytes());
     if (core_.TtWriteUndoPeakBytes() > UndoByteEnd()) {
-      stats_.memory_limit_hit = true;
+      stats_.stops.Set(PvStopReason::kRepairMemory);
       return true;
     }
     return false;

@@ -52,9 +52,8 @@ class SearchCoordinator {
 
   void SearchSubThread(Node& n, SearchCore& search_core, std::uint32_t thread_id);
 
-  void DispatchSingle(const std::function<void(Node&, SearchCore&)>& task) {
-    static_cast<void>(task_queue_.AddTask(task));
-  }
+  /// Stop() 後は実行せず false を返す。
+  bool DispatchSingle(const std::function<void(Node&, SearchCore&)>& task) { return task_queue_.AddTask(task); }
 
   /// request をサブスレッド 1 つで非同期に実行する。
   void DispatchSingle(const SearchRequest& request);

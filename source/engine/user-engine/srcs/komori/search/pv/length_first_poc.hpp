@@ -86,11 +86,10 @@ class PvLengthFirstProof {
     const PvDisplayProofContext context{n_};
     // 先行処理の短縮候補は、全物理応手を閉じた場合だけ元の根PVより優先する。
     if (held && !held->empty() && held->size() < baseline.size() && held->size() <= kPvLengthFirstMaxPlies &&
-        ValidatePvSuffix(n_, *held, nullptr) && IsStrictPvTerminal(n_, *held) && Check()) {
+        IsStrictValidPv(n_, *held) && Check()) {
       const auto certified = RootMove((*held)[0], static_cast<int>(held->size()));
       if (certified && !interrupted_ && certified->first.moves.size() <= held->size() && Check() &&
-          context.Matches(n_) && ValidatePvSuffix(n_, certified->first.moves, nullptr) &&
-          IsStrictPvTerminal(n_, certified->first.moves) && Check()) {
+          context.Matches(n_) && IsStrictValidPv(n_, certified->first.moves) && Check()) {
         reason_ = "completed_held";
         return PvLengthFirstReceipt{n_, baseline, certified->first, certified->second};
       }
@@ -102,7 +101,7 @@ class PvLengthFirstProof {
       return std::nullopt;
     }
     const MovesFromRoot old_line{baseline.begin(), baseline.end()};
-    if (!ValidatePvSuffix(n_, old_line, nullptr) || !IsStrictPvTerminal(n_, old_line) || !Check()) {
+    if (!IsStrictValidPv(n_, old_line) || !Check()) {
       return std::nullopt;
     }
     PieceCount old_unused;
@@ -131,8 +130,7 @@ class PvLengthFirstProof {
         detail_ = "baseline_unused_mismatch";
       }
       if (PvLengthFirstBetter(old->first, displayed, NodeType::kOrNode)) {
-        if (!Check() || !context.Matches(n_) || !ValidatePvSuffix(n_, old->first.moves, nullptr) ||
-            !IsStrictPvTerminal(n_, old->first.moves) || !Check()) {
+        if (!Check() || !context.Matches(n_) || !IsStrictValidPv(n_, old->first.moves) || !Check()) {
           return std::nullopt;
         }
         reason_ = "completed_baseline_move";
@@ -168,8 +166,7 @@ class PvLengthFirstProof {
       reason_ = "no_improvement";
       return std::nullopt;
     }
-    if (!Check() || !context.Matches(n_) || !ValidatePvSuffix(n_, best->first.moves, nullptr) ||
-        !IsStrictPvTerminal(n_, best->first.moves) || !Check()) {
+    if (!Check() || !context.Matches(n_) || !IsStrictValidPv(n_, best->first.moves) || !Check()) {
       return std::nullopt;
     }
     reason_ = "completed";

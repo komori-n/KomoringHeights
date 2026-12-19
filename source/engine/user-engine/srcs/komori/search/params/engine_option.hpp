@@ -14,8 +14,6 @@ namespace komori::search {
 inline constexpr std::uint32_t kDefaultPvIterationExtendMax = 8;
 /// 手順構築の前に短い証明を探す詰み探索の node 予算を、最初の証明までの node 数の何倍にするかの既定値（0 は無効）
 inline constexpr std::uint32_t kDefaultPrePvProofFactor = 0;
-/// `pre_pv_proof_factor` が 0 でも、最初の証明の初手がメモ定義の最短の初手と異なるときに短い証明を探すかの既定値
-inline constexpr bool kDefaultPrePvProofOnMemoMismatch = true;
 /// 自身の TCA の延長が終わった局面でしきい値を戻す最小の深さの既定値（0 は全局面で戻す）
 inline constexpr std::uint32_t kDefaultTcaResetMinDepth = 0;
 
@@ -35,6 +33,9 @@ struct DiagnosticSettings {
   std::optional<std::string> pv_work_limits;      ///< `diag_pv_work_limits`: 32 種の PV 作業上限（`name=value,...`）
   std::optional<std::string> pv_capture;          ///< `diag_pv_capture`: fixture の出力先
   std::optional<std::string> pv_capture_version;  ///< `diag_pv_capture_version`: 1/3/4/5
+  /// `diag_pv_fixture_pndn_step`: 再生する fixture を保存した版の `kPnDnStep`。今の刻みとの比で未確定の
+  /// pn/dn と初期値の引数を換算する。`kPnDnStep` が 4 になる前に保存した fixture は 1。
+  std::optional<std::string> pv_fixture_pndn_step;
 
   /// fixture の捕捉・再生を妨げる診断設定が無いなら true。capture の出力先などの保存・再生そのものの指定は問わない。
   [[nodiscard]] bool IsCaptureCompatible() const { return !pv_trace && !pv_work_limits; }
@@ -61,14 +62,14 @@ struct EngineOption {  // NOLINT(cppcoreguidelines-pro-type-member-init)
   std::uint32_t pv_iteration_extend_max{kDefaultPvIterationExtendMax};
   /// 0 は無効。
   std::uint32_t pre_pv_proof_factor{kDefaultPrePvProofFactor};
-  /// JSON `pre_pv_proof_on_memo_mismatch`
-  bool enable_pre_pv_proof_on_memo_mismatch{kDefaultPrePvProofOnMemoMismatch};
   std::uint32_t tca_reset_min_depth{kDefaultTcaResetMinDepth};
   bool enable_final_pv_construction;
   bool enable_pv_redundant_interposition;
   bool enable_pv_validation;
   bool enable_pv_length_first{true};  ///< 9手以下の根PVで手数優先の改善を試みる（JSON `pv_length_first`）
   bool enable_pv_certified_repair{true};
+  /// 証明の直後に根を返却則の厳密探索で読み、読み切れた最短手順を構築の前に採る（JSON `root_retsq_line`）
+  bool enable_root_retsq_line{true};
   bool root_is_and_node_if_checked;
   DiagnosticSettings diag;
   // NOLINTEND(misc-non-private-member-variables-in-classes)

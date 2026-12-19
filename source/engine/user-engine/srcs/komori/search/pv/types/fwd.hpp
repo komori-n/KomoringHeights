@@ -10,6 +10,7 @@
 namespace komori::search {
 class SearchCore;
 class CertifiedStage;
+class RefineStage;
 struct ResolveCandidate;
 struct PvConstructionSession;
 struct ConstructPvFrame;

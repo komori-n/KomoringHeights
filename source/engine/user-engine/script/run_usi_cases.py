@@ -32,6 +32,8 @@ from usi_process import (
 )
 
 OUTPUT_SCHEMA_VERSION = 1
+# --setting で渡した JSON キー。case の SearchParameterFile の内容より優先する。
+RUNNER_SETTINGS: dict[str, Any] = {}
 
 # Older test-resource suites include these options even for engines that removed them.
 OPTIONAL_SUITE_OPTIONS = {
@@ -213,6 +215,16 @@ OUTPUT_FIELDS = (
         "description": "Raw final USI result line, usually checkmate ... or bestmove ...",
     },
     {
+        "name": "go",
+        "type": "string",
+        "description": "USI go kind sent for the case: mate or byoyomi.",
+    },
+    {
+        "name": "pv",
+        "type": "string|null",
+        "description": "go byoyomi only: moves of the last multipv 1 info line (the last pv line when MultiPV=1).",
+    },
+    {
         "name": "engine_returncode",
         "type": "int|null",
         "description": "Engine process return code observed before result handling, or null if still running.",
@@ -220,7 +232,10 @@ OUTPUT_FIELDS = (
     {
         "name": "mate_len",
         "type": "int|null",
-        "description": "Number of moves after checkmate, excluding timeout and nomate.",
+        "description": (
+            "Number of moves after checkmate, excluding timeout and nomate. "
+            "go byoyomi: number of pv moves when its score is mate with that length."
+        ),
     },
     {
         "name": "proof_without_pv",
@@ -286,12 +301,17 @@ CASE_LIST_FIELDS = (
     {
         "name": "time_limit",
         "type": "int|null",
-        "description": "Case-level go mate time limit in milliseconds.",
+        "description": "Case-level go time limit in milliseconds.",
+    },
+    {
+        "name": "go",
+        "type": "string",
+        "description": "USI go kind: mate or byoyomi.",
     },
     {
         "name": "mate_time_ms",
         "type": "int",
-        "description": "Effective go mate time in milliseconds.",
+        "description": "Effective go mate or go byoyomi time in milliseconds.",
     },
     {"name": "sfen", "type": "string", "description": "Root SFEN."},
 )
@@ -334,7 +354,8 @@ INPUT_FORMATS = {
         ),
         "suite_fields": {
             "description": "Optional human-readable suite purpose.",
-            "time_limit": "Optional default go mate time in milliseconds.",
+            "time_limit": "Optional default go time in milliseconds.",
+            "go": "Optional default go kind: mate (default) or byoyomi.",
             "engine_opts": "Optional default USI options for all tests.",
             "tests": "List of test case objects.",
         },
@@ -346,8 +367,15 @@ INPUT_FORMATS = {
             "min_mate_len": "Optional lower bound for checkmate move count.",
             "max_mate_len": "Optional upper bound for checkmate move count.",
             "mate_len": "Optional exact checkmate move count (fails with wrong_len unless equal).",
+            "construction_max_mate_len": (
+                "Optional upper bound used only with --construction-margin, for a known gap of the normal PV construction."
+            ),
             "engine_opts": "Optional per-test USI option overrides.",
-            "time_limit": "Optional per-test go mate time in milliseconds.",
+            "time_limit": "Optional per-test go time in milliseconds.",
+            "go": (
+                "Optional go kind: mate (default) or byoyomi. go mate forces MultiPV=1; byoyomi honors MultiPV "
+                "and judges bestmove and the multipv 1 line (result proven or final only)."
+            ),
         },
         "default_expected": {"result": "final"},
     },
@@ -380,6 +408,8 @@ INPUT_OPTIONS = {
         "send_usinewgame": {"option": "--send-usinewgame"},
         "log_dir": {"option": "--log-dir"},
         "option": {"option": "--option", "repeatable": True},
+        "setting": {"option": "--setting", "repeatable": True},
+        "construction_margin": {"option": "--construction-margin"},
     },
     "metadata_options": {
         "list_cases": {"option": "--list-cases"},
@@ -451,6 +481,7 @@ def load_plain_sfen_cases(case_file: Path) -> tuple[dict[str, Any], list[dict[st
                 "expected": {"result": "proven"},
                 "engine_opts": {},
                 "time_limit": None,
+                "go": "mate",
             }
         )
     return {}, cases
@@ -498,11 +529,23 @@ def load_source_sfens(
 
 
 RESULT_VALUES = frozenset({"proven", "final", "disproven", "timeout"})
+GO_VALUES = frozenset({"mate", "byoyomi"})
+# 通常 go の応答は bestmove と info の手順だけで、不詰や時間切れを表す行が無い。
+BYOYOMI_RESULT_VALUES = frozenset({"proven", "final"})
 EXPECTED_KEYS = frozenset(
-    {"result", "min_mate_len", "max_mate_len", "mate_len", "pv_prefix", "forbidden_pv_moves", "exit"}
+    {
+        "result",
+        "min_mate_len",
+        "max_mate_len",
+        "mate_len",
+        "pv_prefix",
+        "forbidden_pv_moves",
+        "exit",
+        "construction_max_mate_len",
+    }
 )
-TEST_KEYS = EXPECTED_KEYS | {"name", "sfen", "nomate", "engine_opts", "time_limit", "description"}
-SUITE_KEYS = frozenset({"tests", "engine_opts", "time_limit", "description"})
+TEST_KEYS = EXPECTED_KEYS | {"name", "sfen", "nomate", "engine_opts", "time_limit", "description", "go"}
+SUITE_KEYS = frozenset({"tests", "engine_opts", "time_limit", "description", "go"})
 COMPARISON_EXPECTED_KEYS = EXPECTED_KEYS | {"limit"}
 
 
@@ -521,6 +564,13 @@ def check_expected(where: str, expected: dict[str, Any]) -> None:
         names = [exit_value] if isinstance(exit_value, str) else exit_value
         if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
             raise ValueError(f"{where}: exit must be a string or a non-empty list of strings")
+
+
+def check_go(where: str, go: Any, expected: dict[str, Any]) -> None:
+    if go not in GO_VALUES:
+        raise ValueError(f"{where}: unknown go {go!r} (allowed: {', '.join(sorted(GO_VALUES))})")
+    if go == "byoyomi" and expected.get("result", "final") not in BYOYOMI_RESULT_VALUES:
+        raise ValueError(f"{where}: go byoyomi supports result {', '.join(sorted(BYOYOMI_RESULT_VALUES))} only")
 
 
 def load_cases(case_file: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -549,6 +599,7 @@ def load_cases(case_file: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
                         "expected": expected,
                         "engine_opts": {},
                         "time_limit": expected.get("limit", {}).get("per_problem", {}).get("time_ms"),
+                        "go": "mate",
                     }
                 )
         return {}, cases
@@ -577,9 +628,13 @@ def load_cases(case_file: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
                 expected["forbidden_pv_moves"] = test["forbidden_pv_moves"]
             if "exit" in test:
                 expected["exit"] = test["exit"]
+            if "construction_max_mate_len" in test:
+                expected["construction_max_mate_len"] = test["construction_max_mate_len"]
             check_expected(where, expected)
             if not expected:
                 expected["result"] = "final"
+            go = test.get("go", suite.get("go", "mate"))
+            check_go(where, go, expected)
             cases.append(
                 {
                     "suite": suite_name,
@@ -591,6 +646,7 @@ def load_cases(case_file: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
                         **test.get("engine_opts", {}),
                     },
                     "time_limit": test.get("time_limit", suite.get("time_limit")),
+                    "go": go,
                 }
             )
             suite_case_count += 1
@@ -613,6 +669,19 @@ def option_overrides(args: argparse.Namespace) -> dict[str, str]:
         name, value = option.split("=", 1)
         opts[name] = value
     return opts
+
+
+def parse_settings(items: list[str]) -> dict[str, Any]:
+    settings: dict[str, Any] = {}
+    for item in items:
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip():
+            raise ValueError("--setting requires KEY=JSON_VALUE")
+        try:
+            settings[key.strip()] = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"--setting {key}: value is not JSON: {value!r}") from exc
+    return settings
 
 
 def drain_available_output(
@@ -730,13 +799,64 @@ def pv_move_reasons(result: str | None, mate_len: int | None, expected: dict[str
     return reasons
 
 
-def pv_exit_reason(pv_quality: list[str]) -> str | None:
-    """最後の kh_pv_quality 行から exit= の値を取る。行が無ければ None。"""
+def byoyomi_pv(lines: list[str]) -> tuple[list[str], int | None]:
+    """go byoyomi の判定に使う手順と詰み手数を返す。
+
+    MultiPV>1 では最後の multipv 1 の行、MultiPV=1 では multipv の無い最後の行を使う。
+    詰み手数は score mate N（上下界でない）が手順の手数と一致するときだけ返す。
+    """
+    chosen: tuple[list[str], int | None] | None = None
+    fallback: tuple[list[str], int | None] | None = None
+    for line in lines:
+        if not line.startswith("info ") or extract_info_string(line) is not None:
+            continue
+        words = line.split()
+        if "pv" not in words:
+            continue
+        pv = words[words.index("pv") + 1 :]
+        mate = None
+        if "score" in words:
+            at = words.index("score")
+            bound = at + 3 < len(words) and words[at + 3] in ("lowerbound", "upperbound")
+            if words[at + 1 : at + 2] == ["mate"] and at + 2 < len(words) and not bound:
+                mate = int(words[at + 2]) if re.fullmatch(r"\+?\d+", words[at + 2]) else None
+        mate_len = len(pv) if mate is not None and mate == len(pv) and pv else None
+        if "multipv" not in words:
+            fallback = (pv, mate_len)
+        elif words[words.index("multipv") + 1 :][:1] == ["1"]:
+            chosen = (pv, mate_len)
+    return chosen or fallback or ([], None)
+
+
+def pv_quality_field(pv_quality: list[str], key: str) -> str | None:
+    """最後の kh_pv_quality 行から key= の値を取る。行が無ければ None。"""
     for message in reversed(pv_quality):
-        match = re.search(r"\bexit=(\S+)", message)
+        match = re.search(rf"\b{key}=(\S+)", message)
         if match:
             return match.group(1)
     return None
+
+
+def pv_exit_reason(pv_quality: list[str]) -> str | None:
+    return pv_quality_field(pv_quality, "exit")
+
+
+def relax_for_construction(expected: dict[str, Any], margin: int) -> dict[str, Any]:
+    """通常の手順構築向けに期待値を緩める。
+
+    手数の上限を margin 手だけ広げ、経路に依存する exit・pv_prefix・forbidden_pv_moves を外し、
+    origin=fallback を禁じる。期待手数は根の返却則の読みが返す最短なので、下限は課さない。
+    construction_max_mate_len は既知の構築の差で、margin より優先する。
+    """
+    path_keys = {"mate_len", "exit", "pv_prefix", "forbidden_pv_moves", "construction_max_mate_len"}
+    relaxed = {k: v for k, v in expected.items() if k not in path_keys}
+    bound = expected.get("mate_len", expected.get("max_mate_len"))
+    if "construction_max_mate_len" in expected:
+        relaxed["max_mate_len"] = expected["construction_max_mate_len"]
+    elif bound is not None:
+        relaxed["max_mate_len"] = bound + margin
+    relaxed["no_fallback_origin"] = True
+    return relaxed
 
 
 def judge(
@@ -745,6 +865,7 @@ def judge(
     expected: dict[str, Any],
     allow_timeout: bool,
     pv_exit: str | None = None,
+    pv_origin: str | None = None,
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
     expected_result = expected.get("result", "proven")
@@ -779,6 +900,8 @@ def judge(
     if exact_mate_len is not None and mate_len != exact_mate_len:
         reasons.append("wrong_len")
     reasons.extend(pv_move_reasons(result, mate_len, expected))
+    if expected.get("no_fallback_origin") and pv_origin == "fallback":
+        reasons.append("fallback_origin")
     # --allow-timeout は期待値の検査を飛ばさない。検査を通った timeout だけを timeout として数える。
     if not reasons and allow_timeout and result == "checkmate timeout":
         return "timeout", reasons
@@ -921,7 +1044,7 @@ def configure_engine(
     if search_settings.SEARCH_PARAMETER_FILE in declarations:
         # 診断系の旧USIオプションはSearchParameterFileのJSONへ変換する。既定では詳細なinfo stringを出す。
         options = search_settings.apply_to_options(
-            options, directory=settings_dir, defaults=search_settings.RUNNER_DEFAULTS
+            options, directory=settings_dir, defaults={**search_settings.RUNNER_DEFAULTS, **RUNNER_SETTINGS}
         )
     report: dict[str, Any] = {"requested": dict(options), "applied": {}, "skipped": {}, "errors": engine_errors(lines)}
     settings_file = options.get(search_settings.SEARCH_PARAMETER_FILE)
@@ -1008,7 +1131,7 @@ def run_case_in_process(
         if send_usinewgame:
             send(proc, "usinewgame", lines)
         send(proc, f"position sfen {case['sfen']}", lines)
-        send(proc, f"go mate {mate_time_ms}", lines)
+        send(proc, f"go {case.get('go', 'mate')} {mate_time_ms}", lines)
         result = read_until(
             out,
             lambda line: line.startswith("checkmate") or line.startswith("bestmove"),
@@ -1019,7 +1142,18 @@ def run_case_in_process(
             drain_available_output(out, lines)
 
     engine_returncode = proc.poll()
-    mate_len = parse_mate_len(result)
+    go = case.get("go", "mate")
+    byoyomi_moves: list[str] | None = None
+    byoyomi_reasons: list[str] = []
+    judged_result = result
+    if go == "byoyomi":
+        # bestmove と multipv 1 の手順を `checkmate <手順>` に直し、go mate と同じ期待値で判定する。
+        byoyomi_moves, byoyomi_len = byoyomi_pv(lines)
+        judged_result = "checkmate " + " ".join(byoyomi_moves) if byoyomi_len is not None else None
+        bestmove = result.split()[1] if result is not None and result.startswith("bestmove ") else None
+        if result is not None and byoyomi_moves and bestmove != byoyomi_moves[0]:
+            byoyomi_reasons.append("bestmove_mismatch")
+    mate_len = parse_mate_len(judged_result)
     # PvMode=Off は証明済みの初手だけを `checkmate <初手>` で返す。手数は主張できないので mate_len は None にする。
     root_only_proof = result is not None and any(
         re.fullmatch(
@@ -1033,10 +1167,20 @@ def run_case_in_process(
         mate_len = None
     pv_quality = info_string_messages(lines, "kh_pv_quality")
     status, reasons = (
-        judge(result, mate_len, case["expected"], allow_timeout, pv_exit_reason(pv_quality))
+        judge(
+            judged_result,
+            mate_len,
+            case["expected"],
+            allow_timeout,
+            pv_exit_reason(pv_quality),
+            pv_quality_field(pv_quality, "origin"),
+        )
         if attempted
         else ("fail", [])
     )
+    if attempted and byoyomi_reasons:
+        status = "fail"
+        reasons.extend(byoyomi_reasons)
     all_errors = list(dict.fromkeys([*report["errors"], *engine_errors(lines)]))
     if all_errors:
         status = "fail"
@@ -1132,6 +1276,8 @@ def run_case_in_process(
             "pressure_streak",
         ),
         "result": result,
+        "go": go,
+        "pv": None if byoyomi_moves is None else " ".join(byoyomi_moves),
         "engine_returncode": engine_returncode,
         "mate_len": mate_len,
         "proof_without_pv": root_only_proof,
@@ -1235,6 +1381,7 @@ def case_listing_row(
         "engine_opts": case["engine_opts"],
         "effective_options": effective_options(case, opts),
         "time_limit": case["time_limit"],
+        "go": case.get("go", "mate"),
         "mate_time_ms": mate_time_ms,
         "sfen": case["sfen"],
     }
@@ -1284,7 +1431,7 @@ def main() -> int:
     parser.add_argument(
         "--mate-time-ms",
         type=int,
-        help="USI go mate time in milliseconds. Defaults to the case time_limit or 7200000.",
+        help="USI go mate (or go byoyomi) time in milliseconds. Defaults to the case time_limit or 7200000.",
     )
     parser.add_argument("--threads", type=int, help="USI Threads (required; no implicit engine default).")
     parser.add_argument(
@@ -1323,6 +1470,18 @@ def main() -> int:
         help="USI option override as NAME=VALUE",
     )
     parser.add_argument(
+        "--setting",
+        action="append",
+        default=[],
+        help="SearchParameterFile key as KEY=JSON_VALUE, merged over each case's settings (e.g. root_retsq_line=false)",
+    )
+    parser.add_argument(
+        "--construction-margin",
+        type=int,
+        help="Relax expectations for the normal PV construction: allow mate_len/max_mate_len + N plies, "
+        "ignore exit/pv_prefix/forbidden_pv_moves, and fail on origin=fallback",
+    )
+    parser.add_argument(
         "--log-dir",
         type=Path,
         help="Write a full USI transcript for each case under this directory.",
@@ -1355,8 +1514,15 @@ def main() -> int:
         parser.error(str(exc))
     try:
         opts = option_overrides(args)
+        RUNNER_SETTINGS.update(parse_settings(args.setting))
     except ValueError as exc:
         parser.error(str(exc))
+    if args.construction_margin is not None:
+        if args.construction_margin < 0:
+            parser.error("--construction-margin must be non-negative")
+        for case in cases:
+            if case["expected"].get("result", "proven") == "proven":
+                case["expected"] = relax_for_construction(case["expected"], args.construction_margin)
     selected = [(i, case) for i, case in enumerate(cases) if args.indices is None or i in args.indices]
     if args.max_cases is not None:
         selected = selected[: args.max_cases]

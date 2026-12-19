@@ -9,13 +9,15 @@
 # search 直下にはファイルを置かず、責務ごとの下位ディレクトリを unit にする。
 # 対象は `#include "komori/..."` のみ。<...> と komori/ で始まらない "..." (YaneuraOu 本体・生成ヘッダ・標準ライブラリ)
 # は検査しない。
+# 各 unit の許可は、今 include している unit だけにする。新たに include するときは、
+# 下の層の順序で下にある unit だけを足す。
 #
 # 層の順序 (下 → 上) と根拠:
 #   common < shogi < tt < diagnostic < search/expansion < search/params
 #     < search/pv/budget < search/pv/types < search/pv/rule < search/pv/resolve < search/pv/certificate
 #     < search/pv/repair < search/pv < search/monitor < search/report
 #     < search/construct/port < search/construct/interposition < search/construct/resolve < search/construct/shorten
-#     < search/construct/certified < search/core < search/engine < ui/usi
+#     < search/construct/certified < search/construct/display < search/construct/refine < search/core < search/engine < ui/usi
 #   common           : 他に依存しない汎用部品 (型特性、ロック、配列など)。
 #   shogi            : 盤面・手の型。common のみ使う。
 #   tt               : 置換表。盤面型の上に載る。
@@ -33,11 +35,14 @@
 #   search/monitor   : 探索の進捗監視と停止判定。手順構築の作業予算を参照する。
 #   search/report    : 根の手の結果と探索情報の出力。
 #   search/construct/* : 手順構築の段。search/core の外に置き、下位から順に:
-#     port           : 段が詰み探索の本体を使う窓口 (PvCorePort) と、段が共有する session の型。
+#     port           : 段が詰み探索の本体を使う窓口 (PvCorePort)、段が共有する session の型、
+#                      手順構築専用の TT の読み書き (PvTtStore)。
 #     interposition  : 合駒の分類の段 (無駄合・無効合の印付けと、返却局面の詰みの読み)。
 #     resolve        : witness と ResolveMate の段。
 #     shorten        : ShortenMate の段。
 #     certified      : 認証付き修復と probe の段。
+#     display        : 表示の仕上げの段 (根の強制表示、メモ定義の反復の開始と復元、表示専用の候補探索)。
+#     refine         : 改善反復の段 (根の手順の再構築、候補の評価と採用)。
 #   上の段から下の段へは直接呼び、下の段から上の段や search/core に残る段へは port の仮想関数で呼ぶ。
 #   search/core      : 探索本体 (SearchCore)。展開・手順構築・監視・出力を使う。
 #   search/engine    : KomoringHeights、並列探索の調停、fixture の保存・再生と最終 PV の検証。
@@ -47,23 +52,25 @@
 unit common :
 unit shogi : common
 unit tt : common shogi
-unit diagnostic : common shogi tt
+unit diagnostic : common shogi
 unit search/expansion : common shogi tt
-unit search/params : common shogi tt search/expansion
-unit search/pv/budget : common shogi tt diagnostic search/params
-unit search/pv/types : common shogi tt diagnostic search/params search/pv/budget
-unit search/pv/rule : common shogi tt diagnostic search/params search/pv/budget search/pv/types
-unit search/pv/resolve : common shogi tt diagnostic search/params search/pv/budget search/pv/types search/pv/rule
-unit search/pv/certificate : common shogi tt diagnostic search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve
-unit search/pv/repair : common shogi tt diagnostic search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate
-unit search/pv : common shogi tt diagnostic search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair
-unit search/monitor : common shogi tt search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv
-unit search/report : common shogi tt search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor
-unit search/construct/port : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report
-unit search/construct/interposition : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/construct/port
-unit search/construct/resolve : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/construct/port search/construct/interposition
-unit search/construct/shorten : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/construct/port search/construct/interposition search/construct/resolve
-unit search/construct/certified : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/construct/port search/construct/interposition search/construct/resolve search/construct/shorten
-unit search/core : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/construct/port search/construct/interposition search/construct/resolve search/construct/shorten search/construct/certified
-unit search/engine : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/construct/port search/construct/interposition search/construct/resolve search/construct/shorten search/construct/certified search/core
-unit ui/usi : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/construct/port search/construct/interposition search/construct/resolve search/construct/shorten search/construct/certified search/core search/engine
+unit search/params : shogi search/expansion
+unit search/pv/budget : shogi
+unit search/pv/types : common shogi tt search/params search/pv/budget
+unit search/pv/rule : common shogi diagnostic
+unit search/pv/resolve : common shogi tt search/pv/budget search/pv/types search/pv/rule
+unit search/pv/certificate : common shogi tt search/pv/budget search/pv/types search/pv/rule search/pv/resolve
+unit search/pv/repair : common search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate
+unit search/pv : common shogi diagnostic search/params search/pv/budget search/pv/rule
+unit search/monitor : common shogi search/pv/budget
+unit search/report : common shogi tt search/expansion search/params search/pv/budget search/monitor
+unit search/construct/port : common shogi tt search/expansion search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv search/monitor search/report
+unit search/construct/interposition : shogi search/pv/budget search/pv/rule search/pv/resolve search/pv/certificate search/pv search/construct/port
+unit search/construct/resolve : shogi search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/construct/port search/construct/interposition
+unit search/construct/shorten : shogi search/pv/budget search/pv/types search/pv/resolve search/pv/certificate search/construct/port search/construct/interposition
+unit search/construct/certified : shogi tt search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/construct/port search/construct/interposition
+unit search/construct/display : common shogi tt search/expansion search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/construct/port search/construct/interposition search/construct/certified
+unit search/construct/refine : common shogi search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/construct/port search/construct/resolve search/construct/shorten search/construct/certified search/construct/display
+unit search/core : common shogi tt search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/construct/port search/construct/interposition search/construct/resolve search/construct/shorten search/construct/certified search/construct/display search/construct/refine
+unit search/engine : common shogi tt diagnostic search/expansion search/params search/pv/rule search/pv/certificate search/pv search/monitor search/report search/construct/port search/core
+unit ui/usi : common shogi tt search/params search/pv/budget search/report search/engine

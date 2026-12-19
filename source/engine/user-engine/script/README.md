@@ -41,7 +41,7 @@
 | ツール | 用途 | テスト |
 | --- | --- | --- |
 | `run_usi_cases.py` | YAML suite または `.sfen` を USI engine に流し、1 case 1 JSONL を出す。判定は `result`・`min_mate_len`・`max_mate_len`・手数の完全一致 `mate_len` | ○ (`usi_final_pv_test.py` も含む) |
-| `exact_memo_probe.cpp` | メモ定義の最短手数と手順を厳密に求める helper の C++ ソース(`build_pv_mate1_scan.sh` に `PROBE_SRC` を渡してビルド)。`tests/search/mate_length_oracle_test.cpp` が取り込むため、子ディレクトリでなく直下に置く。`--rule` で無駄合の定義の候補に切り替えて比べられる。`--mode classify` は AND 節点の各応手の L と、合の T(P)、T(P返却)、規則の判定を出す。無効合の `T(P)` は根から `--capture-mate-cap`(既定は `--max-cap`)手の地平まで探す。`--profile` は処理ごとの時間と回数を標準エラーに JSON で出す | |
+| `exact_memo_probe.cpp` | メモ定義の最短手数と手順を厳密に求める helper の C++ ソース(`build_pv_mate1_scan.sh` に `PROBE_SRC` を渡してビルド)。`tests/search/mate_length_oracle_test.cpp` が取り込むため、子ディレクトリでなく直下に置く。`--rule` で無駄合の定義の候補に切り替えて比べられる。`--mode classify` は AND 節点の各応手の L と、合の T(P)、T(P返却)、規則の判定を出す。無効合の `T(P)` は根から `--capture-mate-cap`(既定は `--max-cap`)手の地平まで探す。`--mode within --cap M` は根の cap を小さい順に M まで `Within` で読み(証明できた詰みが出たら止める)、`verdict`(yes・no・unknown・cutoff)を返す。結論は地平(`--max-cap`)に依る | |
 | `short1000_exact_length_test.py` | `tests/integration/short1000_exact_length.yaml`(short1000 で KH・DB・`exact_memo_probe` の手数が一致し、速く解ける問題)を通常 engine に流し、`mate_len` の完全一致で手数を固定する。9手以下の問題を `exact_memo_probe` の核と比べる gtest は `tests/search/mate_length_oracle_test.cpp` | |
 
 ## mate1 走査

@@ -13,6 +13,8 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -44,6 +46,8 @@ bool g_skip_drops = false;
 int g_capture_mate_horizon = 0;
 // 無効合の判定を残す表の上限(--inv-limit)。上限に達した後の判定は残さず毎回計算するので、値は変わらない。
 std::size_t g_inv_limit = std::size_t{1} << 22;
+// 捕獲後に詰まないことの証明(NoMateProven)1回の読みの上限(--nomate-budget)。超えたら不明とする。
+std::int64_t g_nomate_budget = 300;
 
 // 無駄合の定義の試作(--rule)。kMemo は定義文書どおりで、ほかは比較用の候補。
 // kDist: 無効合で L <= M + 2δ(δ は玉からの距離)。kGeom: kDist の候補に、玉方の利きの無い δ>=2 の合を足す。
@@ -56,7 +60,9 @@ std::size_t g_inv_limit = std::size_t{1} << 22;
 // kAirSq: kSq と kAir を両方使う。
 // kAirSqValid: kAirSq で、そろえるのを有効合だけにする。無効合は自分の L を保つ(駒の盤上の働きの差を数える)。
 // kAirSqUp: kAirSq で、L が升の無効合の L(最小)以下の有効合だけをその L に上げる。ほかの合は memo のまま。
-enum class Rule { kMemo, kDist, kGeom, kKept, kRet, kSq, kAir, kAirSq, kAirSqValid, kAirSqUp };
+// kRetSq: 返却則。升の打合に L > r(升) があれば升ごと無効合、r <= M なら無駄合。
+//         空中の合は kAir と同じく L <= max(M, A) + 2 でも無駄合。
+enum class Rule { kMemo, kDist, kGeom, kKept, kRet, kSq, kAir, kAirSq, kAirSqValid, kAirSqUp, kRetSq };
 Rule g_rule = Rule::kMemo;
 
 // --profile: piece-square 規則の処理ごとの時間を stderr に出す。入れ子では内側の処理に数える(self)。
@@ -142,12 +148,11 @@ struct ProfScope {
 };
 
 // 局面(盤面のキー)の集合の bloom。経路と、証明が依存した局面(Deps)の多いものに使う。詰みの再利用は、依存した
-// 局面が今の経路と重ならないときに限る。64 ビットでは経路の十数局面と偽に重なることが多く、詰みの記録の大半を
-// 読み直していた(512 ビットで数倍速い)。1手詰の記録をやめて空いた分で 960 ビットにし、詰みの記録
-// (ExactSolver::YesRecord)を経路の識別子と合わせて 128 B に収める。
+// 局面が今の経路と重ならないときに限る。数百局面の証明では 960 ビットの bit が埋まって経路と偽に重なり、詰みの
+// 記録を読み直していたので、製品の返却則の solver(memo_exact_bloom.hpp)と同じ 4096 ビットにする。
 class Bloom {
  public:
-  static constexpr int kWords = 15;
+  static constexpr int kWords = 64;
   static constexpr int kBits = 64 * kWords;
   static Bloom Of(Key k) { return OfBit(IndexOf(k)); }
   static Bloom OfBit(int i) {
@@ -157,6 +162,9 @@ class Bloom {
   }
   bool Test(int i) const { return ((w_[i / 64] >> (i % 64)) & 1U) != 0; }
   void Set(int i) { w_[i / 64] |= 1ULL << (i % 64); }
+  void Reset(int i) { w_[i / 64] &= ~(1ULL << (i % 64)); }
+  std::uint64_t Word(int i) const { return w_[i]; }
+  void OrWord(int i, std::uint64_t w) { w_[i] |= w; }
   int Count() const {
     int c = 0;
     for (const std::uint64_t w : w_) {
@@ -200,10 +208,10 @@ class Bloom {
   std::array<std::uint64_t, kWords> w_{};
 };
 
-// 局面の 32 ビットの指紋。上位 10 ビットは Bloom の番号なので、指紋から bloom を作れる。最下位ビットは 1 にし、
+// 局面の 32 ビットの指紋。上位 12 ビットは Bloom の番号なので、指紋から bloom を作れる。最下位ビットは 1 にし、
 // Deps の空きの 0 と区別する。
 using Fingerprint = std::uint32_t;
-constexpr int kFingerprintLowBits = 22;
+constexpr int kFingerprintLowBits = 20;
 static_assert(Bloom::kBits <= (1 << (32 - kFingerprintLowBits)));
 inline Fingerprint FingerprintOf(Key k) {
   return static_cast<Fingerprint>(Bloom::IndexOf(k)) << kFingerprintLowBits |
@@ -215,10 +223,9 @@ inline int BloomIndexOf(Fingerprint f) {
 
 // 証明が依存した局面。局面が kMaxKeys 以下なら指紋を並べ、それより多ければ bloom にする。詰みの記録を今の経路と
 // 照合するとき、bloom は cap 2・3 の小さな証明でも偽に重なることが多い。指紋の並びなら偽の重なりは 2^-32 程度になる。
-// 並びと bloom を同じ 120 B に置き、WithinResult の写しを bloom だけのときより重くしない。
+// 並びと bloom を同じ語に置く。表には DepsStore で詰めて置く。
 class Deps {
  public:
-  // YesRecord の 120 B に指紋と個数が入る数。
   static constexpr int kMaxKeys = 2 * Bloom::kWords - 1;
   using Words = std::array<std::uint64_t, Bloom::kWords>;
 
@@ -227,12 +234,10 @@ class Deps {
     d.Push(FingerprintOf(k));
     return d;
   }
-  static Deps FromKeys(const Words& w, int n) {
+  static Deps FromKeys(const Fingerprint* f, int n) {
     Deps d;
-    d.w_ = w;
-    d.n_ = static_cast<std::uint8_t>(n);
     for (int i = 0; i < n; ++i) {
-      d.sig_ |= SigOf(d.At(i));
+      d.Push(f[i]);
     }
     return d;
   }
@@ -246,8 +251,6 @@ class Deps {
   // 以下の 2 つは HasKeys() のときだけ使う。
   int Size() const { return n_; }
   Fingerprint At(int i) const { return static_cast<Fingerprint>(w_[i / 2] >> (32 * (i % 2))); }
-  // 指紋の並びか bloom の語。
-  const Words& Raw() const { return w_; }
   void OrInto(Bloom& b) const {
     if (HasKeys()) {
       for (int i = 0; i < n_; ++i) {
@@ -288,12 +291,13 @@ class Deps {
       Push(f);
     }
   }
-  // 空きは 0 で、指紋は 0 にならないので、全語を個数に依らず比べてよい。
+  // 空きは 0 で、指紋は 0 にならないので、使っている語の全体を比べてよい。
   bool Contains(Fingerprint f) const {
     constexpr std::uint64_t kLo = 0xffffffffULL;
     const std::uint64_t hi = static_cast<std::uint64_t>(f) << 32;
     bool hit = false;
-    for (const std::uint64_t w : w_) {
+    for (int i = 0; i < (n_ + 1) / 2; ++i) {
+      const std::uint64_t w = w_[i];
       hit |= ((w & kLo) == f) | ((w & ~kLo) == hi);
     }
     return hit;
@@ -317,6 +321,131 @@ class Deps {
   Words w_{};
   std::uint32_t sig_{0};
   std::uint8_t n_{0};
+};
+
+// 表に残す Deps の置き場。多くは指紋が数個か bloom の bit が数個なので、指紋か bit の番号を並べ、bit の多い
+// bloom だけ語を並べる。置き換えた記録の領域は表を捨てるまで残す。vector の伸長のように一時に 2 倍のメモリを
+// 使わないよう、固定の大きさの塊に置き、記録は塊をまたがない。
+class DepsStore {
+ public:
+  using Handle = std::uint32_t;
+
+  Handle Add(Key tag, const Deps& d) {
+    std::array<std::uint32_t, kMaxRecordWords> buf;
+    int len = 0;
+    buf[len++] = static_cast<std::uint32_t>(tag);
+    buf[len++] = static_cast<std::uint32_t>(tag >> 32);
+    if (d.HasKeys()) {
+      buf[len++] = kKeys << kKindShift | static_cast<std::uint32_t>(d.Size());
+      for (int i = 0; i < d.Size(); ++i) {
+        buf[len++] = d.At(i);
+      }
+    } else {
+      Bloom b;
+      d.OrInto(b);
+      const int count = b.Count();
+      if (count < kDense) {
+        buf[len++] = kSparse << kKindShift | static_cast<std::uint32_t>(count);
+        int j = 0;
+        b.ForEachBit([&](int i) {
+          if (j % 2 == 0) {
+            buf[len++] = static_cast<std::uint32_t>(i);
+          } else {
+            buf[len - 1] |= static_cast<std::uint32_t>(i) << 16;
+          }
+          ++j;
+        });
+      } else {
+        buf[len++] = kDenseKind << kKindShift;
+        for (const std::uint64_t w : b.Words()) {
+          buf[len++] = static_cast<std::uint32_t>(w);
+          buf[len++] = static_cast<std::uint32_t>(w >> 32);
+        }
+      }
+    }
+    return Push(buf.data(), len);
+  }
+
+  Key Tag(Handle h) const {
+    const std::uint32_t* p = At(h);
+    return static_cast<Key>(p[0]) | static_cast<Key>(p[1]) << 32;
+  }
+  bool HasKeys(Handle h) const { return Kind(At(h)) == kKeys; }
+  // HasKeys(h) のときだけ使う。
+  const Fingerprint* Keys(Handle h, int& n) const {
+    const std::uint32_t* p = At(h);
+    n = Count(p);
+    return p + 3;
+  }
+  Deps Get(Handle h) const {
+    const std::uint32_t* p = At(h);
+    if (Kind(p) == kKeys) {
+      return Deps::FromKeys(p + 3, Count(p));
+    }
+    Bloom b;
+    OrInto(h, b);
+    return Deps::FromBloom(b);
+  }
+  // 以下の 2 つは bloom の記録(!HasKeys(h))だけに使う。
+  bool Intersects(Handle h, const Bloom& o) const {
+    bool hit = false;
+    Visit(h, [&](int i) { hit |= o.Test(i); }, [&](int i, std::uint64_t w) { hit |= (o.Word(i) & w) != 0; });
+    return hit;
+  }
+  void OrInto(Handle h, Bloom& o) const {
+    Visit(h, [&](int i) { o.Set(i); }, [&](int i, std::uint64_t w) { o.OrWord(i, w); });
+  }
+  std::size_t Bytes() const { return chunks_.size() * kChunkWords * sizeof(std::uint32_t); }
+
+ private:
+  static constexpr int kKindShift = 16;
+  static constexpr std::uint32_t kKeys = 0;
+  static constexpr std::uint32_t kSparse = 1;
+  static constexpr std::uint32_t kDenseKind = 2;
+  // bit の番号の並び(2 個で 1 語)が語の並び(2 * kWords 語)より長くならない bit の数。
+  static constexpr int kDense = 4 * Bloom::kWords;
+  static constexpr int kMaxRecordWords = 3 + 2 * Bloom::kWords;
+  static constexpr int kChunkBits = 20;
+  static constexpr std::size_t kChunkWords = std::size_t{1} << kChunkBits;
+  static_assert(Bloom::kBits <= (1 << 16));
+  static_assert(Deps::kMaxKeys + 3 <= kMaxRecordWords);
+
+  static std::uint32_t Kind(const std::uint32_t* p) { return p[2] >> kKindShift; }
+  static int Count(const std::uint32_t* p) { return static_cast<int>(p[2] & ((1U << kKindShift) - 1)); }
+  const std::uint32_t* At(Handle h) const { return chunks_[h >> kChunkBits].get() + (h & (kChunkWords - 1)); }
+
+  template <typename Sparse, typename Dense>
+  void Visit(Handle h, Sparse sparse, Dense dense) const {
+    const std::uint32_t* p = At(h);
+    if (Kind(p) == kSparse) {
+      const int n = Count(p);
+      for (int j = 0; j < n; ++j) {
+        sparse(static_cast<int>((p[3 + j / 2] >> (16 * (j % 2))) & 0xffffU));
+      }
+      return;
+    }
+    for (int i = 0; i < Bloom::kWords; ++i) {
+      dense(i, static_cast<std::uint64_t>(p[3 + 2 * i]) | static_cast<std::uint64_t>(p[4 + 2 * i]) << 32);
+    }
+  }
+
+  Handle Push(const std::uint32_t* buf, int len) {
+    if (chunks_.empty() || used_ + static_cast<std::size_t>(len) > kChunkWords) {
+      if (chunks_.size() >= (std::size_t{1} << (32 - kChunkBits))) {
+        std::cerr << "DepsStore is full\n";
+        std::abort();
+      }
+      chunks_.push_back(std::make_unique<std::uint32_t[]>(kChunkWords));
+      used_ = 0;
+    }
+    const auto h = static_cast<Handle>((chunks_.size() - 1) << kChunkBits | used_);
+    std::copy(buf, buf + len, chunks_.back().get() + used_);
+    used_ += static_cast<std::size_t>(len);
+    return h;
+  }
+
+  std::vector<std::unique_ptr<std::uint32_t[]>> chunks_;
+  std::size_t used_{0};
 };
 
 // 駒種ごとの (先手, 後手) の枚数を、先手 + 後手 <= kTotal の三角形の番号に kWeight を掛けた値へ写す表。
@@ -408,7 +537,7 @@ struct TtKeyHash {
 };
 
 // 16 B に詰める。キーは分割表が決める board_key の上位 8 ビットを除いて持つ(TtTable)。証明が依存した局面は
-// 詰みの項目にだけ要るので、項目に持たず ExactSolver::yes_blooms_ に置く。1手詰の項目は記録を持たない
+// 詰みの項目にだけ要るので、項目に持たず ExactSolver::yes_store_ に置く。1手詰の項目は記録を持たない
 // (ExactSolver::StoreYes)。
 // cap は 8 ビットに詰める(StoreNo・StoreYes で kMaxTtCap 以下を確かめる)。
 struct TtEntry {
@@ -692,7 +821,7 @@ class TtTable {
   std::size_t shards_at_cap_{0};
 };
 
-// 詰みの項目から ExactSolver::yes_blooms_ の番号を引く表。番号を TtEntry に持つと 16 B に収まらない。
+// 詰みの項目から ExactSolver::yes_store_ の記録の位置を引く表。番号を TtEntry に持つと 16 B に収まらない。
 // 記録を持つ項目は TT 件数の一部なので、別の表に置くほうが小さい。詰みの項目は捨てない(ExactSolver::Collect)
 // ので、この表の項目も消さない。
 class YesIndex {
@@ -716,8 +845,8 @@ class YesIndex {
     }
   }
 
-  // k の番号と、新しく fresh を入れたか。
-  std::pair<std::uint32_t, bool> Insert(const TtKey& k, std::uint32_t fresh) {
+  // k の位置を idx にする。前の位置を返し、無ければ nullopt。
+  std::optional<std::uint32_t> Assign(const TtKey& k, std::uint32_t idx) {
     if (size_ + 1 > slots_.size() / 4 * 3) {
       Grow();
     }
@@ -725,15 +854,16 @@ class YesIndex {
     for (std::size_t i = Home(k.board_key, code);; i = (i + 1) & mask_) {
       Slot& s = slots_[i];
       if (s.code == 0) {
-        s = Slot{k.board_key, code, fresh};
+        s = Slot{k.board_key, code, idx};
         ++size_;
-        return {fresh, true};
+        return std::nullopt;
       }
       if (s.code == code && s.board_key == k.board_key) {
-        return {s.idx, false};
+        return std::exchange(s.idx, idx);
       }
     }
   }
+  std::size_t size() const { return size_; }
 
  private:
   struct Slot {
@@ -769,8 +899,8 @@ class YesIndex {
 };
 
 // IsDropInvalidGeneral の結果の表。std::unordered_map は 1 項目が約 150 B で、重い問題では数百 MiB になっていた。
-// 開番地法で 1 項目を 32 B に詰める。結果が依存した経路の局面(bloom)は、多くが数ビットなので、6 ビットまでは
-// 番号を項目に並べ、それより多ければ別の列に置く。項目は消さない。
+// 開番地法で 1 項目を 32 B に詰める。結果が依存した経路の局面(bloom)は、多くが数ビットなので、5 ビットまでは
+// 番号を項目に並べ、それより多ければ DepsStore に置く。項目は消さない。
 struct InvKey {
   TtKey key;
   int tp_cap;
@@ -795,7 +925,7 @@ class InvTable {
   static_assert(sizeof(Slot) == 32);
 
   std::size_t size() const { return size_; }
-  std::size_t Bytes() const { return slots_.size() * sizeof(Slot) + overflow_.size() * sizeof(Bloom); }
+  std::size_t Bytes() const { return slots_.size() * sizeof(Slot) + overflow_.Bytes(); }
 
   const Slot* Find(const InvKey& k) const {
     const std::uint64_t bits = KeyBits(k);
@@ -815,7 +945,7 @@ class InvTable {
 
   bool PathIntersects(const Slot& s, const Bloom& b) const {
     if (Overflowed(s.path_)) {
-      return overflow_[s.path_ & 0xffffffffU].Intersects(b);
+      return overflow_.Intersects(OverflowHandle(s.path_), b);
     }
     for (int j = 0; j < PathCount(s.path_); ++j) {
       if (b.Test(PathBit(s.path_, j))) {
@@ -826,7 +956,7 @@ class InvTable {
   }
   void OrPathInto(const Slot& s, Bloom& b) const {
     if (Overflowed(s.path_)) {
-      b |= overflow_[s.path_ & 0xffffffffU];
+      overflow_.OrInto(OverflowHandle(s.path_), b);
       return;
     }
     for (int j = 0; j < PathCount(s.path_); ++j) {
@@ -860,8 +990,9 @@ class InvTable {
   }
 
  private:
-  static_assert(Bloom::kBits <= 1024);
-  static constexpr int kInlineBits = 6;
+  static constexpr int kIndexBits = 12;
+  static_assert(Bloom::kBits <= (1 << kIndexBits));
+  static constexpr int kInlineBits = 60 / kIndexBits;
   static constexpr std::uint64_t kOverflow = 7;
   static constexpr std::uint64_t kInvBit = 1ULL << 63U;
 
@@ -876,21 +1007,24 @@ class InvTable {
            static_cast<std::uint64_t>(k.ret_depth) << 45U | static_cast<std::uint64_t>(k.tp_cap) << 49U |
            static_cast<std::uint64_t>(k.eff_depth) << 55U | 1ULL << 62U;
   }
-  // 下位 60 ビットに 10 ビットの番号を 6 個まで、上位 4 ビットに個数を置く。個数が kOverflow なら下位 32 ビットが
-  // overflow_ の添字。
+  // 下位 60 ビットに 12 ビットの番号を 5 個まで、上位 4 ビットに個数を置く。個数が kOverflow なら下位 32 ビットが
+  // overflow_ の位置。
   std::uint64_t PackPath(const Bloom& b) {
     if (b.Count() > kInlineBits) {
-      overflow_.push_back(b);
-      return kOverflow << 60U | (overflow_.size() - 1);
+      return kOverflow << 60U | overflow_.Add(0, Deps::FromBloom(b));
     }
     std::uint64_t v = 0;
     int c = 0;
-    b.ForEachBit([&](int i) { v |= static_cast<std::uint64_t>(i) << (10 * c++); });
+    b.ForEachBit([&](int i) { v |= static_cast<std::uint64_t>(i) << (kIndexBits * c++); });
     return static_cast<std::uint64_t>(c) << 60U | v;
   }
+  static_assert(kInlineBits < kOverflow);
   static bool Overflowed(std::uint64_t p) { return (p >> 60U) == kOverflow; }
+  static DepsStore::Handle OverflowHandle(std::uint64_t p) { return static_cast<DepsStore::Handle>(p); }
   static int PathCount(std::uint64_t p) { return static_cast<int>(p >> 60U); }
-  static int PathBit(std::uint64_t p, int j) { return static_cast<int>((p >> (10 * j)) & 0x3ffU); }
+  static int PathBit(std::uint64_t p, int j) {
+    return static_cast<int>((p >> (kIndexBits * j)) & ((1U << kIndexBits) - 1));
+  }
 
   static std::size_t MaxLoad(std::size_t n_slots) { return n_slots / 4 * 3; }
   std::size_t Home(Key board_key, std::uint64_t bits) const {
@@ -915,7 +1049,7 @@ class InvTable {
   }
 
   std::vector<Slot> slots_;
-  std::deque<Bloom> overflow_;
+  DepsStore overflow_;
   std::size_t size_{0};
 };
 
@@ -1211,8 +1345,8 @@ class ExactSolver {
   // 指紋の並びで使えた数。
   void ReportYesChecks(std::ostream& os) const {
     os << "\"yes_check\":{\"rejects\":" << yes_key_rejects_ + yes_bloom_rejects_
-       << ",\"key_rejects\":" << yes_key_rejects_ << ",\"key_passes\":" << yes_key_passes_ << ",\"key_records\":"
-       << std::count_if(yes_blooms_.begin(), yes_blooms_.end(), [](const YesRecord& r) { return r.HasKeys(); }) << "}";
+       << ",\"key_rejects\":" << yes_key_rejects_ << ",\"key_passes\":" << yes_key_passes_
+       << ",\"key_records\":" << yes_key_records_ << "}";
   }
   int RootCap() const { return root_cap_; }
   std::size_t YesEntries() const { return yes_entries_; }
@@ -1223,11 +1357,11 @@ class ExactSolver {
   void ReportMemory(std::ostream& os) const {
     constexpr double kMiB = 1 << 20;
     os << "\"mem_mib\":{\"tt\":" << static_cast<int>(tt_.Bytes() / kMiB)
-       << ",\"yes_bloom\":" << static_cast<int>(yes_blooms_.size() * sizeof(YesRecord) / kMiB)
+       << ",\"yes_bloom\":" << static_cast<int>(yes_store_.Bytes() / kMiB)
        << ",\"yes_index\":" << static_cast<int>(yes_index_.Bytes() / kMiB)
        << ",\"inv\":" << static_cast<int>(inv_tt_.Bytes() / kMiB)
        << ",\"cut_no\":" << static_cast<int>(cut_no_.Bytes() / kMiB) << "},\"tt_size\":" << tt_.size()
-       << ",\"yes_size\":" << yes_blooms_.size();
+       << ",\"yes_size\":" << yes_index_.size();
   }
   void AddBaseBloom(Key bk) {
     base_bloom_ |= BitOf(bk);
@@ -1243,46 +1377,41 @@ class ExactSolver {
     deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds{timeout_ms};
   }
 
+  // sure は、結果が打ち切り(地平、返却の入れ子、評価中の返却局面)に依らず証明できたこと。偽なら ok は「不明」。
   struct WithinResult {
     bool ok;
     int min_anc;
     Move best{MOVE_NONE};
     Deps deps;
+    bool sure{false};
   };
 
   static Bloom BitOf(Key bk) { return Bloom::Of(bk); }
 
-  // 証明が依存した局面と、証明を求めた経路。同じ経路で読み直すなら証明はその経路の千日手を避けているので、
-  // 依存した局面を今の経路と照合せずに使える。依存した局面は、指紋の並び(最後の 32 ビットが個数)か bloom を
-  // data に置き、どちらかを path_tag の最下位ビットで区別する。
-  class YesRecord {
-   public:
-    YesRecord(const Deps& d, Key path_id) : data_{d.Raw()}, path_tag_{path_id | 1} {
-      if (d.HasKeys()) {
-        data_.back() = (data_.back() & 0xffffffffULL) | static_cast<std::uint64_t>(d.Size()) << 32;
-      } else {
-        path_tag_ &= ~Key{1};
-      }
+  // 不明の発生元。kUnkNoMateMate は地平の先に捕獲の詰みがあり、kUnkNoMateBudget は不詰の証明が予算切れ。
+  enum UnknownKind { kUnkRetDepth, kUnkGuard, kUnkCutNo, kUnkNoMateMate, kUnkNoMateBudget, kUnkCached, kUnkNum };
+  void Unknown(UnknownKind k) {
+    ++cutoffs_;
+    ++unknowns_[k];
+  }
+  void ReportUnknowns(std::ostream& os) const {
+    static constexpr const char* kNames[kUnkNum] = {"ret_depth",      "ret_guard",     "cut_no",
+                                                    "beyond_horizon", "nomate_budget", "cached"};
+    os << "\"unknowns\":{";
+    for (int k = 0; k < kUnkNum; ++k) {
+      os << (k ? "," : "") << "\"" << kNames[k] << "\":" << unknowns_[k];
     }
-    bool SamePath(Key path_id) const { return ((path_id ^ path_tag_) & ~Key{1}) == 0; }
-    bool HasKeys() const { return (path_tag_ & 1) != 0; }
-    // HasKeys() のときだけ使う。
-    Deps Keys() const { return Deps::FromKeys(KeyWords(), static_cast<int>(data_.back() >> 32)); }
-    // !HasKeys() のときだけ使う。
-    Bloom Bits() const { return Bloom::FromWords(data_); }
-    Deps Get() const { return HasKeys() ? Keys() : Deps::FromBloom(Bits()); }
-
-   private:
-    Deps::Words KeyWords() const {
-      Deps::Words w = data_;
-      w.back() &= 0xffffffffULL;
-      return w;
+    os << "},\"both\":{";
+    static constexpr const char* kBothNames[kBothNum] = {"tries", "yes", "no", "unknown_l", "split", "many"};
+    for (int k = 0; k < kBothNum; ++k) {
+      os << (k ? "," : "") << "\"" << kBothNames[k] << "\":" << both_[k];
     }
+    os << "},\"ret_cycles\":" << ret_cycles_;
+  }
+  // 不明の無効合を両方の値で試した回数と結果(ResolveUnknownInvalid)。
+  enum BothKind { kBothTry, kBothYes, kBothNo, kBothUnknownL, kBothSplit, kBothMany, kBothNum };
+  std::array<std::uint64_t, kBothNum> both_{};
 
-    Deps::Words data_;
-    Key path_tag_;
-  };
-  static_assert(sizeof(YesRecord) == 128);
   // 読みの根と根からの手順の識別子。同じなら千日手の履歴も同じ。
   Key PathId(const Node& n) const { return root_id_ ^ n.GetPathKey(); }
   // 根(返却局面など)から読む間、root_id_ をその根の局面と、結果に効く文脈(地平の深さ、返却の入れ子、
@@ -1310,12 +1439,20 @@ class ExactSolver {
   };
 
   // 返却局面は毎回新しい Node なので履歴では循環を検出できない。評価中の (キー, cap) を記録し、
-  // 再び入ったら不明(打ち切りと同じ扱い)にする。
+  // 再び入ったら不明(打ち切りと同じ扱い)にする。返却則では不明にせず、千日手と同じく「その道では詰まない」とし
+  // (cycle)、その結果に依る局面は、評価中の外側の返却局面を出るまで TT に保存しない。
   struct RetGuard {
     RetGuard(ExactSolver& s, const TtKey& k, int cap) : solver{s} {
-      for (const auto& a : solver.ret_active_) {
+      for (std::size_t i = 0; i < solver.ret_active_.size(); ++i) {
+        const auto& a = solver.ret_active_[i];
         if (a.first == k && a.second == cap) {
-          ++solver.cutoffs_;
+          if (g_rule == Rule::kRetSq) {
+            solver.cycle_low_ = std::min(solver.cycle_low_, i);
+            ++solver.ret_cycles_;
+            cycle = true;
+          } else {
+            solver.Unknown(kUnkGuard);
+          }
           return;
         }
       }
@@ -1326,13 +1463,23 @@ class ExactSolver {
     ~RetGuard() {
       if (entered) {
         solver.ret_active_.pop_back();
+        if (solver.cycle_low_ >= solver.ret_active_.size()) {
+          solver.cycle_low_ = kNoCycle;
+        }
       }
     }
     RetGuard(const RetGuard&) = delete;
     RetGuard& operator=(const RetGuard&) = delete;
     ExactSolver& solver;
     bool entered{false};
+    bool cycle{false};
   };
+  static constexpr std::size_t kNoCycle = ~std::size_t{0};
+  // 今読んでいる局面の部分木が循環で「詰まない」とした返却局面のうち、最も外側のものの ret_active_ の添字。
+  // その返却局面の評価を終えるまで、部分木の結果は循環に依りうるので TT に残さない。
+  std::size_t cycle_low_{kNoCycle};
+  std::uint64_t ret_cycles_{0};
+  bool CycleDependent() const { return cycle_low_ < ret_active_.size(); }
 
   // 予算、時間、TT の上限のどれかを超えたら exhausted_ を立てて false を返す。
   bool CountRead() {
@@ -1347,13 +1494,60 @@ class ExactSolver {
     return true;
   }
 
+  // 3値の判定。打ち切り(cutoffs_ の増加)に触れた結果は不明とし、TT に残さない。証明できた結果を返すときは
+  // cutoffs_ を戻すので、呼び出し側は cutoffs_ の増加だけで不明の子に依ったかを知る。
+  // 不明の結果は、地平の残りが多い文脈か返却の入れ子が浅い文脈で出したものを、それ以下の文脈で使い回す(不明は何も
+  // 主張しないので、使い回しても誤らない)。使い回さないと、不明の部分木を何度も読み直す。
   WithinResult Within(Node& n, int cap, bool memo_rule, int ret_depth = 0) {
+    const std::uint64_t cut0 = cutoffs_;
+    const UnkKey ukey{MakeKey(n, memo_rule), cap};
+    const int rem = g_capture_mate_horizon - EffectiveDepth(n);
+    if (const auto it = unknown_.find(ukey);
+        it != unknown_.end() && rem <= it->second.rem && ret_depth >= it->second.ret_depth) {
+      Unknown(kUnkCached);
+      return {false, kNoAncDep, MOVE_NONE, {}};
+    }
+    // cycle_low_ はこの局面の部分木が触れた循環だけを表すようにし、兄弟の循環で保存を止めない。
+    const std::size_t cycle_saved = std::exchange(cycle_low_, kNoCycle);
+    WithinResult r = WithinBody(n, cap, memo_rule, ret_depth);
+    cycle_low_ = std::min(cycle_low_, cycle_saved);
+    if (r.sure || cutoffs_ == cut0) {
+      cutoffs_ = cut0;
+      r.sure = true;
+    } else if (!exhausted_) {
+      if (unknown_.size() >= tt_limit_ / 4) {
+        unknown_.clear();
+      }
+      auto& u = unknown_[ukey];
+      if (rem > u.rem || (rem == u.rem && ret_depth < u.ret_depth)) {
+        u = UnkCtx{rem, ret_depth};
+      }
+    }
+    return r;
+  }
+  struct UnkKey {
+    TtKey key;
+    int cap;
+    bool operator==(const UnkKey& o) const { return key == o.key && cap == o.cap; }
+  };
+  struct UnkKeyHash {
+    std::size_t operator()(const UnkKey& k) const noexcept {
+      return TtKeyHash{}(k.key) ^ (static_cast<std::size_t>(k.cap) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+  struct UnkCtx {
+    int rem{-1000};
+    int ret_depth{1000};
+  };
+  std::unordered_map<UnkKey, UnkCtx, UnkKeyHash> unknown_;
+
+  WithinResult WithinBody(Node& n, int cap, bool memo_rule, int ret_depth) {
     if (!CountRead()) {
       return {false, 0, MOVE_NONE, {}};
     }
-    if (ret_depth > 8) {
+    if (ret_depth > RetDepthLimit()) {
       // 返却局面の入れ子の打ち切りは「不明」。この結果に依る不詰を TT に保存しない。
-      ++cutoffs_;
+      Unknown(kUnkRetDepth);
       return {false, 0, MOVE_NONE, {}};
     }
     const std::uint64_t cut0 = cutoffs_;
@@ -1394,7 +1588,7 @@ class ExactSolver {
             mate1_absent = false;
             if (!n.RepetitionStartOrInferiorAfter(m1)) {
               const Deps bl = self_dep | Deps::Of(n.BoardKeyAfter(m1));
-              StoreYes(n, key, 1, m1, bl);
+              StoreYes(n, key, 1, m1, bl, true);
               return {true, kNoAncDep, m1, bl};
             }
           }
@@ -1407,9 +1601,9 @@ class ExactSolver {
       }
       // 1手詰は上で調べた。ここに来るのは、その手の後が千日手のときである。
       if (cap >= it->MinYes() && it->MinYes() != 1) {
-        const YesRecord& rec = yes_blooms_[*yes_index_.Find(key)];
-        if (rec.SamePath(PathId(n)) || !OverlapsPath(rec)) {
-          return {true, kNoAncDep, it->BestMove(), rec.Get()};
+        const DepsStore::Handle rec = *yes_index_.Find(key);
+        if (yes_store_.Tag(rec) == PathId(n) || !OverlapsPath(rec)) {
+          return {true, kNoAncDep, it->BestMove(), yes_store_.Get(rec)};
         }
       }
     }
@@ -1419,7 +1613,7 @@ class ExactSolver {
     // 呼び出し側にも TT へ保存させない。
     if (!attack && memo_rule && cut_no_.Contains(key, cap, cur_depth, root_id_)) {
       ++cut_no_hits_;
-      ++cutoffs_;
+      Unknown(kUnkCutNo);
       return {false, kNoAncDep, MOVE_NONE, {}};
     }
 
@@ -1429,11 +1623,15 @@ class ExactSolver {
       return {mated, kNoAncDep, MOVE_NONE, self_dep};
     }
 
-    const Bloom saved_bloom = path_bloom_;
-    path_bloom_.Set(BloomIndexOf(self_dep.At(0)));
+    // bloom の写しは 512 B なので、自分の bit だけを戻す。読みの途中で path_bloom_ を変える処理は元へ戻す。
+    const int self_bit = BloomIndexOf(self_dep.At(0));
+    const bool had_self_bit = path_bloom_.Test(self_bit);
+    path_bloom_.Set(self_bit);
     path_keys_.push_back(self_dep.At(0));
     const auto restore_bloom = Defer([&] {
-      path_bloom_ = saved_bloom;
+      if (!had_self_bit) {
+        path_bloom_.Reset(self_bit);
+      }
       path_keys_.pop_back();
     });
 
@@ -1446,6 +1644,8 @@ class ExactSolver {
           std::rotate(moves.begin(), hit, hit + 1);
         }
       }
+      // 不明の詰みは返さずに残りの手を読む。証明できた詰みがあれば、それだけで yes が決まる。
+      std::optional<WithinResult> unsure_yes;
       for (const Move m : moves) {
         if (const auto rep = n.RepetitionStartOrInferiorAfter(m)) {
           min_anc = std::min(min_anc, static_cast<int>(*rep));
@@ -1456,12 +1656,18 @@ class ExactSolver {
         if (exhausted_) {
           return {false, 0, MOVE_NONE, {}};
         }
-        if (child.ok) {
+        if (child.ok && child.sure) {
           const Deps bl = self_dep | child.deps;
-          StoreYes(n, key, cap, m, bl);
-          return {true, kNoAncDep, m, bl};
+          StoreYes(n, key, cap, m, bl, true);
+          return {true, kNoAncDep, m, bl, true};
+        }
+        if (child.ok && !unsure_yes) {
+          unsure_yes = WithinResult{true, kNoAncDep, m, self_dep | child.deps};
         }
         min_anc = std::min(min_anc, child.min_anc);
+      }
+      if (unsure_yes) {
+        return *unsure_yes;
       }
       if (min_anc >= cur_depth) {
         if (cutoffs_ == cut0) {
@@ -1501,20 +1707,21 @@ class ExactSolver {
         }
         min_anc = std::min(min_anc, child.min_anc);
         if (!child.ok) {
-          if (child.min_anc >= cur_depth) {
-            if (cutoffs_ == cut0) {
-              StoreNo(key, cap);
-            }
+          if (child.min_anc >= cur_depth && (child.sure || cutoffs_ == cut0)) {
+            StoreNo(key, cap);
           }
-          return {false, child.min_anc, e, {}};
+          return {false, child.min_anc, e, {}, child.sure};
         }
         union_bl |= child.deps;
       }
-      StoreYes(n, key, cap, raw_moves.front(), union_bl);
+      StoreYes(n, key, cap, raw_moves.front(), union_bl, cutoffs_ == cut0);
       return {true, kNoAncDep, raw_moves.front(), union_bl};
     }
 
     // AND局面 (Memo rule)
+    if (g_rule == Rule::kRetSq) {
+      return WithinReturnAnd(n, cap, ret_depth, key, cur_depth, cut0, moves, self_dep);
+    }
     if (IsPieceSquareRule()) {
       return WithinPieceSquareAnd(n, cap, ret_depth, key, cur_depth, cut0, moves, self_dep);
     }
@@ -1540,6 +1747,9 @@ class ExactSolver {
       return {false, kNoAncDep, non_drops.front(), {}};
     }
 
+    // 非合は除かれないので、証明できた不詰が1つあれば不詰が決まる。不明の不詰は残りを読んでから返す。
+    Move unsure_no = MOVE_NONE;
+    int unsure_no_anc = kNoAncDep;
     for (const Move e : non_drops) {
       const auto scope = n.DoMoveScoped(e);
       const auto child = Within(n, cap - 1, true, ret_depth);
@@ -1547,19 +1757,27 @@ class ExactSolver {
         return {false, 0, MOVE_NONE, {}};
       }
       min_anc = std::min(min_anc, child.min_anc);
-      if (!child.ok) {
+      if (!child.ok && child.sure) {
         if (child.min_anc >= cur_depth) {
-          if (cutoffs_ == cut0) {
-            StoreNo(key, cap);
-          }
+          StoreNo(key, cap);
         }
-        return {false, child.min_anc, e, {}};
+        return {false, child.min_anc, e, {}, true};
+      }
+      if (!child.ok) {
+        if (unsure_no == MOVE_NONE) {
+          unsure_no = e;
+        }
+        unsure_no_anc = std::min(unsure_no_anc, child.min_anc);
+        continue;
       }
       union_bl |= child.deps;
     }
+    if (unsure_no != MOVE_NONE) {
+      return {false, unsure_no_anc, unsure_no, {}};
+    }
 
     if (drop_blocks.empty()) {
-      StoreYes(n, key, cap, moves.front(), union_bl);
+      StoreYes(n, key, cap, moves.front(), union_bl, cutoffs_ == cut0);
       return {true, kNoAncDep, moves.front(), union_bl};
     }
 
@@ -1640,6 +1858,7 @@ class ExactSolver {
     }
 
     std::vector<Move> long_drops;
+    std::vector<Move> unsure_long_drops;
     std::vector<Move> short_drops;
     for (const Move d : drop_blocks) {
       if (sq_covered[to_sq(d)]) {
@@ -1658,17 +1877,24 @@ class ExactSolver {
       if (child.ok) {
         short_drops.push_back(d);
         union_bl |= child.deps;
-      } else {
+      } else if (child.sure) {
         long_drops.push_back(d);
+      } else {
+        unsure_long_drops.push_back(d);
       }
     }
+    const std::size_t num_sure_long = long_drops.size();
+    long_drops.insert(long_drops.end(), unsure_long_drops.begin(), unsure_long_drops.end());
 
     if (long_drops.empty()) {
-      StoreYes(n, key, cap, moves.front(), union_bl);
+      StoreYes(n, key, cap, moves.front(), union_bl, cutoffs_ == cut0);
       return {true, kNoAncDep, moves.front(), union_bl};
     }
 
-    for (const Move d : long_drops) {
+    // 長い合は、L が cap+2 を超えるか有効合なら1つで不詰が決まる。cap-1 手の読みが不明だった合を後に回し、
+    // 証明できた合で決まった不詰は、ほかの合の分類で出た不明に依らず証明済みとして返す。
+    for (std::size_t i = 0; i < long_drops.size(); ++i) {
+      const Move d = long_drops[i];
       {
         const auto scope = n.DoMoveScoped(d);
         const auto child_plus2 = Within(n, cap + 1, true, ret_depth);
@@ -1677,33 +1903,32 @@ class ExactSolver {
         }
         min_anc = std::min(min_anc, child_plus2.min_anc);
         if (!child_plus2.ok) {
-          if (min_anc >= cur_depth) {
-            if (cutoffs_ == cut0) {
-              StoreNo(key, cap);
-            }
+          if (min_anc >= cur_depth && (child_plus2.sure || cutoffs_ == cut0)) {
+            StoreNo(key, cap);
           }
-          return {false, min_anc, d, {}};
+          return {false, min_anc, d, {}, child_plus2.sure};
         }
         union_bl |= child_plus2.deps;
       }
       int dep_inv = kNoAncDep;
+      const std::uint64_t inv_cut0 = cutoffs_;
       const bool inv = IsDropInvalidGeneral(n, d, cap + 2, dep_inv, ret_depth);
       if (exhausted_) {
         return {false, 0, MOVE_NONE, {}};
       }
       min_anc = std::min(min_anc, dep_inv);
       if (!inv) {
-        if (min_anc >= cur_depth) {
-          if (cutoffs_ == cut0) {
-            StoreNo(key, cap);
-          }
+        // L > cap と有効合の両方が証明できれば、cap+2 手の読みの成否に依らず不詰が決まる。
+        const bool sure = i < num_sure_long && cutoffs_ == inv_cut0;
+        if (min_anc >= cur_depth && (sure || cutoffs_ == cut0)) {
+          StoreNo(key, cap);
         }
-        return {false, min_anc, d, {}};
+        return {false, min_anc, d, {}, sure};
       }
     }
 
     if (cap == 0) {
-      StoreYes(n, key, 0, MOVE_NONE, union_bl);
+      StoreYes(n, key, 0, MOVE_NONE, union_bl, cutoffs_ == cut0);
       return {true, kNoAncDep, MOVE_NONE, union_bl};
     }
 
@@ -1739,7 +1964,7 @@ class ExactSolver {
     }
 
     if (has_M_eq_cap) {
-      StoreYes(n, key, cap, moves.front(), union_bl);
+      StoreYes(n, key, cap, moves.front(), union_bl, cutoffs_ == cut0);
       return {true, kNoAncDep, moves.front(), union_bl};
     }
     if (min_anc >= cur_depth) {
@@ -1921,7 +2146,6 @@ class ExactSolver {
   // より先まで求める必要は無い。
   bool ClassifyPieceSquare(Node& n, int cap, int ret_depth, std::vector<RespInfo>& out, int& min_anc, Deps& bl) {
     out.clear();
-    const bool by_sq = BySquare();
     const bool by_air = ByAir();
     for (const Move e : LegalMovesOrdered(n)) {
       RespInfo r;
@@ -1955,7 +2179,13 @@ class ExactSolver {
       }
       min_anc = std::min(min_anc, dep);
     }
-    if (by_sq) {
+    ApplyPieceSquareRule(out);
+    return true;
+  }
+
+  // L と合そのものの判定(cand)が決まった応手に、升と空中の合の規則を当てて futile を決める。
+  static void ApplyPieceSquareRule(std::vector<RespInfo>& out) {
+    if (BySquare()) {
       std::array<int, SQ_NB> sq_l;
       sq_l.fill(-1);
       for (const auto& r : out) {
@@ -2004,6 +2234,362 @@ class ExactSolver {
         r.futile = true;
       }
     }
+  }
+
+  // 返却則では返却局面の入れ子が cap を減らさない。循環は RetGuard が止めるので、上限はスタックを守るためだけにある。
+  static int RetDepthLimit() { return g_rule == Rule::kRetSq ? 60 : 8; }
+
+  // 打合 d の升 s の r(s) <= cap か。1 はい、0 いいえ、-1 不明、-2 打切。r(s) は打った駒の種類に依らない。
+  int RetWithin(Node& n, Move d, int cap, int ret_depth, int& min_anc) {
+    const Square sq = to_sq(d);
+    const PieceType pt = move_dropped_piece(d);
+    const auto d_scope = n.DoMoveScoped(d);
+    bool unk = false;
+    for (const auto& ext : MoveList<CHECKS_ALL>(n.Pos())) {
+      const Move x = ext.move;
+      if (is_drop(x) || to_sq(x) != sq || !n.Pos().legal(x)) {
+        continue;
+      }
+      if (const auto rep = n.RepetitionStartOrInferiorAfter(x)) {
+        min_anc = std::min(min_anc, static_cast<int>(*rep));
+        continue;
+      }
+      const auto x_scope = n.DoMoveScoped(x);
+      const TtKey rkey = ReturnedKey(n, pt);
+      if (const TtEntry* e = tt_.Find(rkey); e != nullptr) {
+        if (cap <= e->MaxNo()) {
+          continue;
+        }
+        if (cap >= e->MinYes()) {
+          return 1;
+        }
+      }
+      const std::uint64_t c0 = cutoffs_;
+      ReturnedNodePool::Lease ret{ret_pool_, n, pt};
+      Node& ret_node = ret.Get();
+      const Bloom sub_saved = path_bloom_;
+      path_bloom_ = Bloom{};
+      const std::size_t sub_begin = std::exchange(path_begin_, path_keys_.size());
+      WithinResult r{false, kNoAncDep, MOVE_NONE, {}};
+      if (const RetGuard guard{*this, rkey, cap}; guard.entered) {
+        const ReturnDepthScope depth_scope{*this, n};
+        const RootIdScope root_scope{*this, ret_node, ret_depth + 1};
+        r = Within(ret_node, cap, true, ret_depth + 1);
+      } else if (guard.cycle) {
+        r.sure = true;
+      }
+      path_bloom_ = sub_saved;
+      path_begin_ = sub_begin;
+      if (exhausted_) {
+        return -2;
+      }
+      if (r.ok && r.sure) {
+        // 証明できた yes は、ほかの返却局面の不明に依らない。
+        cutoffs_ = unk ? cutoffs_ : c0;
+        return 1;
+      }
+      unk = unk || !r.sure;
+    }
+    return unk ? -1 : 0;
+  }
+
+  // 返却則の判定に使う応手ごとの値。L は cap + 2 まで(超えれば cap + 4)、r は cap まで(超えれば cap + 2)。
+  // cap 以下かを問うだけなら、この打ち切った値で定義どおりに計算した答えは正しい(超えた値どうしの比較が
+  // 答えを変えるのは、どちらにしても cap を超える応手が残るときだけである)。
+  struct RetResp {
+    Move move;
+    bool drop;
+    bool air;
+    bool adjacent;
+    int L;
+    int r;
+    bool inv{false};
+    bool futile{false};
+  };
+
+  // 定義どおりに無効合と無駄合の印を付け、残る応手の L の最大を返す。
+  static int ReturnRuleValue(std::vector<RetResp>& rs) {
+    for (auto& x : rs) {
+      x.inv = false;
+      for (const auto& o : rs) {
+        x.inv = x.inv || (x.drop && o.drop && to_sq(o.move) == to_sq(x.move) && o.L > o.r);
+      }
+    }
+    int m = 0;
+    for (const auto& x : rs) {
+      if (!x.inv && !x.air) {
+        m = std::max(m, x.L);
+      }
+    }
+    int a = 0;
+    for (auto& x : rs) {
+      x.futile = x.inv && x.r <= m;
+      if (x.drop && x.adjacent && !x.futile) {
+        a = std::max(a, x.L);
+      }
+    }
+    int m2 = m;
+    for (auto& x : rs) {
+      if (x.air) {
+        x.futile = x.futile || x.L <= std::max(m, a) + 2 || (x.inv && x.r <= std::max(m, a));
+        if (!x.futile && !x.inv) {
+          m2 = std::max(m2, x.L);
+        }
+      }
+    }
+    int v = 0;
+    for (auto& x : rs) {
+      x.futile = x.futile || (x.inv && x.r <= m2);
+      if (!x.futile) {
+        v = std::max(v, x.L);
+      }
+    }
+    return v;
+  }
+
+  bool IsAirDrop(const Node& n, Move d, bool& adjacent) const {
+    const int delta = std::max(1, komori::search::detail::InterpositionDistanceFromKing(n, d).value_or(1));
+    adjacent = delta == 1;
+    return delta >= 2 && !komori::search::detail::HasUnpinnedDefenderEffectTo(n, to_sq(d));
+  }
+
+  // 玉方の局面 n の応手ごとに、打ち切った L(l_max まで、超えれば l_max + 2)と r を求める。
+  // false なら打ち切り(exhausted_)。
+  bool
+  CollectReturnValues(Node& n, int cap, int l_max, int ret_depth, int& min_anc, Deps& bl, std::vector<RetResp>& rs) {
+    std::array<int, SQ_NB> r_sq;
+    r_sq.fill(-1);
+    for (const Move e : LegalMovesOrdered(n)) {
+      RetResp x{e, is_drop(e) && IsInterposition(n, e), false, false, l_max + 2, cap + 2};
+      if (x.drop) {
+        x.air = IsAirDrop(n, e, x.adjacent);
+      }
+      {
+        const auto scope = n.DoMoveScoped(e);
+        for (int l = 2; l <= l_max; l += 2) {
+          const auto c = Within(n, l - 1, true, ret_depth);
+          if (exhausted_) {
+            return false;
+          }
+          min_anc = std::min(min_anc, c.min_anc);
+          if (c.ok) {
+            bl |= c.deps;
+            x.L = l;
+            break;
+          }
+        }
+      }
+      if (x.drop) {
+        int& r = r_sq[to_sq(e)];
+        if (r < 0) {
+          r = cap + 2;
+          for (int c = 0; c <= cap; c += 2) {
+            const int w = RetWithin(n, e, c, ret_depth, min_anc);
+            if (w == -2) {
+              return false;
+            }
+            if (w == 1) {
+              r = c;
+              break;
+            }
+          }
+        }
+        x.r = r;
+      }
+      rs.push_back(x);
+    }
+    return true;
+  }
+
+  // 玉方の局面は cap を超えた応手で読みを止めるので、後ろの応手は小さい cap で読まれないまま大きい cap で読まれる。
+  // 直接読むと短い詰みがあっても長い詰みの木を広く読む(v6 unsound rank 379)ので、表の不詰の次の cap から順に読む。
+  // 途中の cap の不明は結論に使わないので、cutoffs_ を戻して親の結果を不明にしない。
+  WithinResult WithinDeepening(Node& n, int cap, int ret_depth) {
+    int c = cap % 2;
+    if (const TtEntry* const it = tt_.Find(MakeKey(n, true)); it != nullptr) {
+      const int above = it->MaxNo() + 1;
+      c = std::max(c, above + ((above - cap) & 1));
+    }
+    const std::uint64_t cut0 = cutoffs_;
+    for (; c < cap; c += 2) {
+      const auto r = Within(n, c, true, ret_depth);
+      if (exhausted_ || (r.ok && r.sure)) {
+        return r;
+      }
+      cutoffs_ = cut0;
+    }
+    return Within(n, cap, true, ret_depth);
+  }
+
+  // 返却則の玉方の局面。r(s) は升 s の打合を取って駒を返した局面の最短手数である。
+  // 先に安い問い(合以外の応手の L、升ごとの r(s) <= cap)で決まる場合を除き、残りは CollectReturnValues の値から
+  // 定義どおりに求める。
+  WithinResult WithinReturnAnd(Node& n,
+                               int cap,
+                               int ret_depth,
+                               const TtKey& key,
+                               int cur_depth,
+                               std::uint64_t cut0,
+                               const std::vector<Move>& moves,
+                               const Deps& self_dep) {
+    int min_anc = kNoAncDep;
+    Deps bl = self_dep;
+    const WithinResult cut{false, 0, MOVE_NONE, {}};
+    auto fail = [&](Move m, bool sure = false) -> WithinResult {
+      if (min_anc >= cur_depth) {
+        if (sure) {
+          StoreNo(key, cap);
+        } else {
+          StoreAndNodeNo(key, cap, cur_depth, cut0);
+        }
+      }
+      return {false, min_anc, m, {}, sure};
+    };
+    auto yes = [&]() -> WithinResult {
+      StoreYes(n, key, cap, moves.front(), bl, cutoffs_ == cut0);
+      return {true, kNoAncDep, moves.front(), bl};
+    };
+    // L(e) <= l か。1 はい、0 いいえ、-2 打切。
+    auto len_le = [&](Move e, int l) -> int {
+      const auto scope = n.DoMoveScoped(e);
+      const auto r = WithinDeepening(n, l - 1, ret_depth);
+      if (exhausted_) {
+        return -2;
+      }
+      min_anc = std::min(min_anc, r.min_anc);
+      if (r.ok) {
+        bl |= r.deps;
+      }
+      return r.ok ? 1 : 0;
+    };
+    std::vector<Move> non_drops, drops;
+    for (const Move e : moves) {
+      (is_drop(e) && IsInterposition(n, e) ? drops : non_drops).push_back(e);
+    }
+    // 合以外の応手は無駄合にならないので、どれかが cap を超えれば値も超える。
+    Move unsure_no = MOVE_NONE;
+    for (const Move e : non_drops) {
+      const auto scope = n.DoMoveScoped(e);
+      const auto c = WithinDeepening(n, cap - 1, ret_depth);
+      if (exhausted_) {
+        return cut;
+      }
+      min_anc = std::min(min_anc, c.min_anc);
+      if (!c.ok && c.sure) {
+        return fail(e, true);
+      }
+      if (!c.ok) {
+        unsure_no = e;
+        continue;
+      }
+      bl |= c.deps;
+    }
+    if (unsure_no != MOVE_NONE) {
+      return fail(unsure_no);
+    }
+    if (drops.empty()) {
+      return yes();
+    }
+    // 合以外に L == cap の応手があれば M == cap なので、r(s) <= cap の升の打合は L <= cap か無駄合である。
+    bool m_cap = cap <= 0;
+    for (const Move e : non_drops) {
+      if (m_cap || cap <= 2) {
+        m_cap = true;
+        break;
+      }
+      const int r = len_le(e, cap - 2);
+      if (r == -2) {
+        return cut;
+      }
+      m_cap = r == 0;
+    }
+    // 升ごとに、L > cap の打合が無駄合になりうるかを安い問いで調べる。M と A に依る升が残れば need_exact。
+    std::array<bool, SQ_NB> seen{};
+    bool need_exact = false;
+    for (const Move d0 : drops) {
+      const Square sq = to_sq(d0);
+      if (seen[sq]) {
+        continue;
+      }
+      seen[sq] = true;
+      int rw = -3;
+      if (m_cap) {
+        rw = RetWithin(n, d0, cap, ret_depth, min_anc);
+        if (rw == -2) {
+          return cut;
+        }
+        if (rw == 1) {
+          continue;
+        }
+      }
+      bool adjacent = false;
+      const bool air = IsAirDrop(n, d0, adjacent);
+      for (const Move d : drops) {
+        if (to_sq(d) != sq) {
+          continue;
+        }
+        const int s = cap <= 0 ? 0 : len_le(d, cap);
+        if (s == -2) {
+          return cut;
+        }
+        if (s == 1) {
+          continue;
+        }
+        if (rw == -3) {
+          rw = RetWithin(n, d0, cap, ret_depth, min_anc);
+          if (rw == -2) {
+            return cut;
+          }
+        }
+        if (rw == 1) {
+          // 無効合。r(s) <= M かは M を求めないと決まらない(m_cap なら上で通している)。
+          need_exact = true;
+          break;
+        }
+        // r(s) > cap なので、無駄合になりうるのは空中の合の L <= max(M, A) + 2 だけで、L == cap + 2 に限る。
+        // r(s) が不明なら cutoffs_ が増えているので、ここで返す no は保存されない。
+        if (!air) {
+          return fail(d);
+        }
+        const int s2 = len_le(d, cap + 2);
+        if (s2 == -2) {
+          return cut;
+        }
+        if (s2 == 0) {
+          return fail(d);
+        }
+        need_exact = need_exact || !m_cap;
+      }
+    }
+    if (!need_exact) {
+      return yes();
+    }
+    std::vector<RetResp> rs;
+    if (!CollectReturnValues(n, cap, cap + 2, ret_depth, min_anc, bl, rs)) {
+      return cut;
+    }
+    if (ReturnRuleValue(rs) <= cap) {
+      return yes();
+    }
+    return fail(drops.front());
+  }
+
+  // 手順の復元用。値が rem の玉方の局面で、無駄合の応手を futile に返す。false なら打ち切り(exhausted_)。
+  // 値が rem なので L > rem の打合はどれも無駄合(r(s) <= rem の無効合か、L == rem + 2 の空中の有効合)であり、
+  // L を rem で打ち切っても印は変わらない。
+  bool ReturnFutileMoves(Node& n, int rem, std::vector<Move>& futile) {
+    int anc = kNoAncDep;
+    Deps bl;
+    std::vector<RetResp> rs;
+    if (!CollectReturnValues(n, rem, rem, 0, anc, bl, rs)) {
+      return false;
+    }
+    ReturnRuleValue(rs);
+    for (const auto& x : rs) {
+      if (x.futile) {
+        futile.push_back(x.move);
+      }
+    }
     return true;
   }
 
@@ -2015,17 +2601,175 @@ class ExactSolver {
                                     std::uint64_t cut0,
                                     const std::vector<Move>& moves,
                                     const Deps& self_dep) {
+    const WithinResult r = WithinPieceSquareAndFast(n, cap, ret_depth, key, cur_depth, cut0, moves, self_dep);
+    if (exhausted_ || r.sure || cutoffs_ == cut0) {
+      return r;
+    }
+    if (const auto both = ResolveUnknownInvalid(n, cap, ret_depth, key, cur_depth, moves, self_dep)) {
+      return *both;
+    }
+    return exhausted_ ? WithinResult{false, 0, MOVE_NONE, {}} : r;
+  }
+
+  // ExactL の3値版。-2 は打ち切り、-3 は不明。
+  int ExactLSure(Node& n, Move e, int hi, int ret_depth, int& min_anc, Deps& bl) {
+    const auto scope = n.DoMoveScoped(e);
+    auto probe = [&](int l) -> int {
+      const std::uint64_t c0 = cutoffs_;
+      const auto r = Within(n, l - 1, true, ret_depth);
+      if (exhausted_) {
+        return -2;
+      }
+      if (cutoffs_ != c0) {
+        return -3;
+      }
+      min_anc = std::min(min_anc, r.min_anc);
+      if (r.ok) {
+        bl |= r.deps;
+        return 1;
+      }
+      return 0;
+    };
+    // 上限で不明なら下を読まない。上限の結果は速い判定で読んだものを表から引けることが多い。
+    if (hi >= 2) {
+      const int top = probe(hi);
+      if (top <= 0) {
+        return top == 0 ? -1 : top;
+      }
+    }
+    for (int l = 2; l < hi; l += 2) {
+      const int r = probe(l);
+      if (r < 0) {
+        return r;
+      }
+      if (r == 1) {
+        return l;
+      }
+    }
+    return hi >= 2 ? hi : -1;
+  }
+
+  // 速い判定が不明に終わった玉方の局面で、全応手の L を証明できた値で求め、不明の無効合の判定だけを無効合と有効合の
+  // 両方の値で試す。全組み合わせで結論が同じときだけ証明済みの結果を返す。L に不明があれば諦める(参照実装と同じ)。
+  std::optional<WithinResult> ResolveUnknownInvalid(Node& n,
+                                                    int cap,
+                                                    int ret_depth,
+                                                    const TtKey& key,
+                                                    int cur_depth,
+                                                    const std::vector<Move>& moves,
+                                                    const Deps& self_dep) {
+    constexpr std::size_t kMaxUnknownInvalid = 12;
+    ++both_[kBothTry];
     int min_anc = kNoAncDep;
     Deps union_bl = self_dep;
-    auto fail = [&](Move m) -> WithinResult {
+    const bool by_air = ByAir();
+    auto proven_no = [&](Move m) -> WithinResult {
+      ++both_[kBothNo];
+      if (min_anc >= cur_depth) {
+        StoreNo(key, cap);
+      }
+      return {false, min_anc, m, {}, true};
+    };
+    std::vector<RespInfo> out;
+    out.reserve(moves.size());
+    for (const Move e : moves) {
+      RespInfo r;
+      r.move = e;
+      r.block = is_drop(e) && IsInterposition(n, e);
+      if (r.block) {
+        r.delta = std::max(1, komori::search::detail::InterpositionDistanceFromKing(n, e).value_or(1));
+        r.air = by_air && r.delta >= 2 && !komori::search::detail::HasUnpinnedDefenderEffectTo(n, to_sq(e));
+      }
+      r.L = ExactLSure(n, e, r.block ? cap + 2 : cap, ret_depth, min_anc, union_bl);
+      if (r.L == -2) {
+        return std::nullopt;
+      }
+      if (r.L == -3) {
+        ++both_[kBothUnknownL];
+        return std::nullopt;
+      }
+      if (r.L < 0 && !r.block) {
+        return proven_no(e);
+      }
+      out.push_back(r);
+    }
+    std::vector<std::size_t> unknown_idx;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      auto& r = out[i];
+      if (!r.block || (r.L < 0 && g_rule != Rule::kAirSqValid)) {
+        continue;
+      }
+      int dep = kNoAncDep;
+      const std::uint64_t c0 = cutoffs_;
+      r.cand = IsDropInvalidGeneral(n, r.move, r.L < 0 ? cap + 2 : r.L, dep, ret_depth);
+      if (exhausted_) {
+        return std::nullopt;
+      }
+      min_anc = std::min(min_anc, dep);
+      if (cutoffs_ != c0) {
+        unknown_idx.push_back(i);
+      }
+    }
+    if (unknown_idx.size() > kMaxUnknownInvalid) {
+      ++both_[kBothMany];
+      return std::nullopt;
+    }
+    int seen = 0;
+    Move over = MOVE_NONE;
+    std::vector<RespInfo> trial;
+    for (std::uint32_t mask = 0; mask < (1U << unknown_idx.size()); ++mask) {
+      trial = out;
+      for (std::size_t k = 0; k < unknown_idx.size(); ++k) {
+        trial[unknown_idx[k]].cand = ((mask >> k) & 1U) != 0;
+      }
+      ApplyPieceSquareRule(trial);
+      const auto it = std::find_if(trial.begin(), trial.end(),
+                                   [&](const RespInfo& r) { return !r.futile && (r.L < 0 || r.L > cap); });
+      if (it == trial.end()) {
+        seen |= 2;
+      } else {
+        seen |= 1;
+        over = it->move;
+      }
+      if (seen == 3) {
+        ++both_[kBothSplit];
+        return std::nullopt;
+      }
+    }
+    if (seen == 1) {
+      return proven_no(over);
+    }
+    ++both_[kBothYes];
+    StoreYes(n, key, cap, moves.front(), union_bl, true);
+    return WithinResult{true, kNoAncDep, moves.front(), union_bl, true};
+  }
+
+  WithinResult WithinPieceSquareAndFast(Node& n,
+                                        int cap,
+                                        int ret_depth,
+                                        const TtKey& key,
+                                        int cur_depth,
+                                        std::uint64_t cut0,
+                                        const std::vector<Move>& moves,
+                                        const Deps& self_dep) {
+    int min_anc = kNoAncDep;
+    Deps union_bl = self_dep;
+    // sure: 証明できた不詰の非合 m だけで不詰が決まる(ほかの応手の不明に依らない)。
+    auto fail = [&](Move m, bool sure = false) -> WithinResult {
       if (exhausted_) {
         return {false, 0, MOVE_NONE, {}};
       }
       if (min_anc >= cur_depth) {
-        StoreAndNodeNo(key, cap, cur_depth, cut0);
+        if (sure) {
+          StoreNo(key, cap);
+        } else {
+          StoreAndNodeNo(key, cap, cur_depth, cut0);
+        }
       }
-      return {false, min_anc, m, {}};
+      return {false, min_anc, m, {}, sure};
     };
+    // 不明の不詰だった非合。証明できた不詰の非合を探して残りも読む。
+    Move unsure_no = MOVE_NONE;
     // 規則は応手を除くか、升の打合の L を同じ升の無効合の L にそろえるだけなので、値は全応手の L の最大を超えない。
     // 全応手が cap 以内で詰めば分類を省ける。非合は除かれないので、cap を超えれば値も cap を超える。
     std::vector<Move> drops;
@@ -2042,10 +2786,17 @@ class ExactSolver {
         return {false, 0, MOVE_NONE, {}};
       }
       min_anc = std::min(min_anc, child.min_anc);
+      if (!child.ok && child.sure) {
+        return fail(e, true);
+      }
       if (!child.ok) {
-        return fail(e);
+        unsure_no = unsure_no == MOVE_NONE ? e : unsure_no;
+        continue;
       }
       union_bl |= child.deps;
+    }
+    if (unsure_no != MOVE_NONE) {
+      return fail(unsure_no);
     }
     for (const Move d : drops) {
       const auto scope = n.DoMoveScoped(d);
@@ -2061,7 +2812,7 @@ class ExactSolver {
       }
     }
     if (long_drops.empty()) {
-      StoreYes(n, key, cap, moves.front(), union_bl);
+      StoreYes(n, key, cap, moves.front(), union_bl, cutoffs_ == cut0);
       return {true, kNoAncDep, moves.front(), union_bl};
     }
 
@@ -2362,7 +3113,7 @@ class ExactSolver {
             return fail(r.move);
           }
         }
-        StoreYes(n, key, cap, moves.front(), union_bl);
+        StoreYes(n, key, cap, moves.front(), union_bl, cutoffs_ == cut0);
         return {true, kNoAncDep, moves.front(), union_bl};
       }
     }
@@ -2414,7 +3165,7 @@ class ExactSolver {
     if (!witness) {
       return fail(long_drops.front());
     }
-    StoreYes(n, key, cap, moves.front(), union_bl);
+    StoreYes(n, key, cap, moves.front(), union_bl, cutoffs_ == cut0);
     return {true, kNoAncDep, moves.front(), union_bl};
   }
 
@@ -2428,15 +3179,22 @@ class ExactSolver {
                                 const Deps& self_dep) {
     int min_anc = kNoAncDep;
     Deps union_bl = self_dep;
-    auto fail = [&](Move m) -> WithinResult {
+    // sure: 証明できた不詰の非合 m だけで不詰が決まる(ほかの応手の不明に依らない)。
+    auto fail = [&](Move m, bool sure = false) -> WithinResult {
       if (exhausted_) {
         return {false, 0, MOVE_NONE, {}};
       }
       if (min_anc >= cur_depth) {
-        StoreAndNodeNo(key, cap, cur_depth, cut0);
+        if (sure) {
+          StoreNo(key, cap);
+        } else {
+          StoreAndNodeNo(key, cap, cur_depth, cut0);
+        }
       }
-      return {false, min_anc, m, {}};
+      return {false, min_anc, m, {}, sure};
     };
+    // 不明の不詰だった非合。証明できた不詰の非合を探して残りも読む。
+    Move unsure_no = MOVE_NONE;
     const bool by_dist = g_rule == Rule::kDist || g_rule == Rule::kGeom;
     std::vector<Move> non_drops;
     std::vector<Move> drops;
@@ -2453,10 +3211,17 @@ class ExactSolver {
         return {false, 0, MOVE_NONE, {}};
       }
       min_anc = std::min(min_anc, child.min_anc);
+      if (!child.ok && child.sure) {
+        return fail(e, true);
+      }
       if (!child.ok) {
-        return fail(e);
+        unsure_no = unsure_no == MOVE_NONE ? e : unsure_no;
+        continue;
       }
       union_bl |= child.deps;
+    }
+    if (unsure_no != MOVE_NONE) {
+      return fail(unsure_no);
     }
     // 非合に L == cap があれば M >= cap。返却局面が cap 以内で詰む升の合は、短いか L == cap+2 の無効合なので
     // どの規則でも値を cap より大きくしない(返却局面は駒種によらず升ごとに同じ)。
@@ -2507,7 +3272,7 @@ class ExactSolver {
       long_drops.push_back(d);
     }
     if (long_drops.empty()) {
-      StoreYes(n, key, cap, moves.front(), union_bl);
+      StoreYes(n, key, cap, moves.front(), union_bl, cutoffs_ == cut0);
       return {true, kNoAncDep, moves.front(), union_bl};
     }
 
@@ -2692,8 +3457,25 @@ class ExactSolver {
         return fail(long_drops.front());
       }
     }
-    StoreYes(n, key, cap, moves.front(), union_bl);
+    StoreYes(n, key, cap, moves.front(), union_bl, cutoffs_ == cut0);
     return {true, kNoAncDep, moves.front(), union_bl};
+  }
+
+  // Shortest の 1 段(cap だけ)を根として呼ぶ。
+  // 根の cap を小さい順に読む。小さい cap で証明した攻方の詰みの手(TT の最善手)を大きい cap で先に読むので、
+  // cap だけを読むより読みが減る(v6 unsound 4773 の25手以内の問いは、TT の上限 4e7 件で止まっていたのが
+  // 約3,000万読みで答えが出る)。cap より小さい cap の詰みは cap 以内の詰みなので、証明できた詰みで止める。
+  WithinResult WithinRoot(Node& n, int cap) {
+    const RootIdScope root_scope{*this, n, 0};
+    WithinResult res{false, kNoAncDep, MOVE_NONE, {}};
+    for (int c = cap % 2; c <= cap; c += 2) {
+      root_cap_ = c;
+      res = Within(n, c, true);
+      if (exhausted_ || (res.ok && res.sure)) {
+        break;
+      }
+    }
+    return res;
   }
 
   int Shortest(Node& n, int max_cap, bool memo_rule, Move* best_out = nullptr, int ret_depth = 0) {
@@ -2709,7 +3491,7 @@ class ExactSolver {
         // 根の cap ごとの進み(打ち切りの内訳に使う)。
         std::cerr << "{\"root_cap\":" << cap << ",\"ok\":" << (res.ok ? "true" : "false")
                   << ",\"exhausted\":" << (exhausted_ ? "true" : "false") << ",\"reads\":" << reads_
-                  << ",\"tt_size\":" << tt_.size() << ",\"yes_size\":" << yes_blooms_.size() << ",";
+                  << ",\"tt_size\":" << tt_.size() << ",\"yes_size\":" << yes_index_.size() << ",";
         ReportReplace(std::cerr);
         std::cerr << "}\n";
       }
@@ -2726,19 +3508,51 @@ class ExactSolver {
     return -1;
   }
 
+  // 根の最短手数の3値版。lower は証明できた下界(lower 未満の cap はすべて不詰と証明済み)、upper は証明できた
+  // 詰みの最小の cap(無ければ -1)。lower == upper なら値が決まる。upper が無く lower > max_cap なら上限外。
+  struct ShortestBounds {
+    int lower;
+    int upper;
+    Move best{MOVE_NONE};
+  };
+  ShortestBounds ShortestProven(Node& n, int max_cap, bool memo_rule) {
+    const RootIdScope root_scope{*this, n, 0};
+    const bool attack = n.GetNodeType() == NodeType::kOrNode;
+    ShortestBounds b{attack ? 1 : 0, -1};
+    bool lower_open = true;
+    for (int cap = b.lower; cap <= max_cap; cap += 2) {
+      root_cap_ = cap;
+      const auto res = Within(n, cap, memo_rule);
+      if (exhausted_) {
+        return b;
+      }
+      if (res.sure && res.ok) {
+        b.upper = cap;
+        b.best = res.best;
+        return b;
+      }
+      lower_open = lower_open && res.sure;
+      if (lower_open) {
+        b.lower = cap + 2;
+      }
+    }
+    return b;
+  }
+
   // 定義は T(P) に上限を置かない。最短の続きに捕獲が無い合(T(P) > L(d)-2)も無効合になりうるので、
-  // L(d)-2 ではなく根からの地平まで探し、それを超える捕獲は詰まないとみなす。地平を局面ごとの固定の手数に
+  // L(d)-2 ではなく根からの地平まで探し、地平までに捕獲の詰みが無ければ不明とする。地平を局面ごとの固定の手数に
   // すると、T(P) の探索の中の合でまた同じ手数を読み、入れ子が際限なく深くなる。
   bool IsDropInvalidGeneral(Node& n, Move d, int max_L_cap, int& min_anc, int ret_depth = 0) {
     if (ret_depth > 8) {
-      ++cutoffs_;
+      Unknown(kUnkRetDepth);
       return false;
     }
     const auto d_scope = n.DoMoveScoped(d);
     const int tp_cap = std::max(max_L_cap - 2, g_capture_mate_horizon - EffectiveDepth(n));
     // 同じ AND 局面は cap を変えて何度も分類し直すので、同じ合の判定を繰り返す。経路と返却局面の入れ子に依らない
     // 結果だけを残し、TT の詰みと同じく、依存した局面(bloom)が今の経路と重なれば計算し直す。
-    const InvKey ikey{MakeKey(n, true), tp_cap, EffectiveDepth(n), ret_depth};
+    // 表には打ち切りに依らない結果だけを残す。その結果は地平と入れ子の深さに依らないので、キーに入れない。
+    const InvKey ikey{MakeKey(n, true), 0, 0, 0};
     if (const auto* it = inv_tt_.Find(ikey); it != nullptr) {
       if (!inv_tt_.PathIntersects(*it, path_bloom_) && (it->RetBloom() & ActiveRetBloom()) == 0) {
         ++inv_hits_;
@@ -2761,6 +3575,13 @@ class ExactSolver {
   }
 
  private:
+  static constexpr int kNoMateMaxPly = 64;
+  std::unordered_set<TtKey, TtKeyHash> nomate_;
+  std::unordered_set<TtKey, TtKeyHash> nomate_failed_;
+  std::int64_t nm_left_{0};
+  int nm_limit_{0};
+  bool nm_limit_hit_{false};
+
   // IsDropInvalidGeneral の本体。n は合を打った局面。path_free は結果が今の経路の千日手に依らないか。
   bool DropInvalidAfter(Node& n, Square sq, PieceType pt, int tp_cap, int& min_anc, int ret_depth, bool& path_free) {
     std::vector<Move> captures;
@@ -2822,7 +3643,114 @@ class ExactSolver {
         return false;
       }
     }
+    // 地平までに捕獲の詰みが無い。T(P) = ∞ は手数を増やしても示せないので、手数の上限の無い不詰の証明が
+    // すべての捕獲で立つときだけ有効合とし、それ以外は不明とする。
+    for (const Move x : captures) {
+      const auto x_scope = n.DoMoveScoped(x);
+      int anc = kNoAncDep;
+      if (!NoMateProven(n, anc)) {
+        Unknown(nm_left_ <= 0 ? kUnkNoMateBudget : kUnkNoMateMate);
+        return false;
+      }
+      path_free = path_free && anc >= static_cast<int>(n.GetDepth());
+    }
     return false;
+  }
+
+  // 玉方手番の局面 n が、手数に依らず詰まないことを示す。玉方は合駒以外の応手だけを使う(合駒は無駄合として除かれうる
+  // が、ほかの応手は除かれない)。千日手と劣等局面に戻る手は攻方の失敗とする(最短手数が手順に沿って減り続けることに
+  // 反する)。予算(--nomate-budget)を使い切るか詰みが見つかれば false。min_anc は依存した経路上の局面の深さ。
+  // 追い回しの長い手順に入り込まないよう、手数の上限を浅い方から広げる。上限に当たった枝は失敗として別の応手を試す。
+  bool NoMateProven(Node& n, int& min_anc) {
+    const TtKey key = MakeKey(n, true);
+    if (nomate_failed_.count(key) != 0) {
+      nm_left_ = 0;
+      return false;
+    }
+    nm_left_ = g_nomate_budget;
+    const int base_depth = static_cast<int>(n.GetDepth());
+    for (const int limit : {4, 8, 12, 16, 24, 32, 48, kNoMateMaxPly}) {
+      nm_limit_ = base_depth + limit;
+      nm_limit_hit_ = false;
+      int anc = kNoAncDep;
+      if (NoMateAnd(n, anc)) {
+        min_anc = std::min(min_anc, anc);
+        return true;
+      }
+      if (exhausted_ || nm_left_ <= 0 || !nm_limit_hit_) {
+        break;
+      }
+    }
+    if (nm_limit_hit_) {
+      nm_left_ = 0;
+    }
+    if (!exhausted_) {
+      nomate_failed_.insert(key);
+    }
+    return false;
+  }
+
+  bool NoMateAnd(Node& n, int& min_anc) {
+    for (const Move r : LegalMovesOrdered(n)) {
+      if (is_drop(r)) {
+        continue;
+      }
+      if (const auto rep = n.RepetitionStartOrInferiorAfter(r)) {
+        min_anc = std::min(min_anc, static_cast<int>(*rep));
+        return true;
+      }
+      const auto scope = n.DoMoveScoped(r);
+      int anc = kNoAncDep;
+      if (NoMateOr(n, anc)) {
+        min_anc = std::min(min_anc, anc);
+        return true;
+      }
+      if (exhausted_ || nm_left_ <= 0) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  bool NoMateOr(Node& n, int& min_anc) {
+    if (--nm_left_ < 0 || !CountRead()) {
+      return false;
+    }
+    const TtKey key = MakeKey(n, true);
+    if (nomate_.count(key) != 0) {
+      return true;
+    }
+    if (const TtEntry* e = tt_.Find(key); e != nullptr && e->HasYes()) {
+      return false;
+    }
+    if (!n.Pos().in_check()) {
+      const Move m1 = Mate::mate_1ply(n.Pos());
+      if (m1 != MOVE_NONE && n.Pos().pseudo_legal_s<true>(m1) && n.Pos().legal(m1) && n.Pos().gives_check(m1)) {
+        return false;
+      }
+    }
+    const int depth = static_cast<int>(n.GetDepth());
+    const auto checks = LegalMovesOrdered(n);
+    if (!checks.empty() && depth >= nm_limit_) {
+      nm_limit_hit_ = true;
+      return false;
+    }
+    int anc = kNoAncDep;
+    for (const Move c : checks) {
+      if (const auto rep = n.RepetitionStartOrInferiorAfter(c)) {
+        anc = std::min(anc, static_cast<int>(*rep));
+        continue;
+      }
+      const auto scope = n.DoMoveScoped(c);
+      if (!NoMateAnd(n, anc)) {
+        return false;
+      }
+    }
+    if (anc >= depth) {
+      nomate_.insert(key);
+    }
+    min_anc = std::min(min_anc, anc);
+    return true;
   }
 
   // MakeKey(ReturnedNode(p, pt), true) と同じ。盤面と手番は p のままで、pt が攻方から玉方の持駒へ移る。
@@ -2849,7 +3777,7 @@ class ExactSolver {
   std::optional<int> ReturnedShortestByTt(const TtKey& key, int tp, int ret_depth) {
     for (const auto& a : ret_active_) {
       if (a.first == key && a.second == tp) {
-        ++cutoffs_;
+        Unknown(kUnkGuard);
         ++ret_tt_hits_;
         return -1;
       }
@@ -2879,7 +3807,7 @@ class ExactSolver {
         return -2;
       }
       if (ret_depth > 8) {
-        ++cutoffs_;
+        Unknown(kUnkRetDepth);
       } else if (cap == yes_cap) {
         return cap;
       }
@@ -2953,6 +3881,9 @@ class ExactSolver {
   }
 
   void StoreNo(const TtKey& key, int cap) {
+    if (CycleDependent()) {
+      return;
+    }
     CheckTtCap(cap);
     MakeRoomFor(key);
     auto& e = tt_[key];
@@ -2965,8 +3896,11 @@ class ExactSolver {
   // 1手詰の証明が依るのは、その手の後が千日手でないことだけである。Within はそれを千日手の判定で直接調べるので、
   // 記録を作らない。詰みの項目の 7〜9 割が 1手詰なので、記録のメモリが数分の 1 になる。
   // cap が記録と同じなら、記録が経路との照合で弾かれて読み直した証明である。今の経路で読み直すときに照合せずに
-  // 使えるよう、置き換える。
-  void StoreYes(const Node& n, const TtKey& key, int cap, Move m, const Deps& deps) {
+  // 使えるよう、置き換える。不明の詰み(!proven)は残さない。地平に依らない値だけを残すので、TT のキーに地平は要らない。
+  void StoreYes(const Node& n, const TtKey& key, int cap, Move m, const Deps& deps, bool proven) {
+    if (!proven || CycleDependent()) {
+      return;
+    }
     CheckTtCap(cap);
     MakeRoomFor(key);
     auto& e = tt_[key];
@@ -2978,12 +3912,12 @@ class ExactSolver {
       ++yes_entries_;
     }
     if (cap != 1) {
-      const YesRecord rec{deps, PathId(n)};
-      if (const auto [idx, fresh] = yes_index_.Insert(key, static_cast<std::uint32_t>(yes_blooms_.size())); fresh) {
-        yes_blooms_.push_back(rec);
-      } else {
-        yes_blooms_[idx] = rec;
+      // 置き換えた記録の領域は残る。
+      const DepsStore::Handle rec = yes_store_.Add(PathId(n), deps);
+      if (const auto old = yes_index_.Assign(key, rec)) {
+        yes_key_records_ -= yes_store_.HasKeys(*old);
       }
+      yes_key_records_ += deps.HasKeys();
     }
     e.SetMinYes(cap);
     e.SetBestMove(m);
@@ -2996,21 +3930,22 @@ class ExactSolver {
   }
 
   // 記録の証明が依存した局面が今の経路にあるか。指紋の並びを持つ記録は、bloom が重なった指紋だけを経路と照合する。
-  bool OverlapsPath(const YesRecord& rec) {
-    if (!rec.HasKeys()) {
-      const bool hit = rec.Bits().Intersects(path_bloom_);
+  bool OverlapsPath(DepsStore::Handle rec) {
+    if (!yes_store_.HasKeys(rec)) {
+      const bool hit = yes_store_.Intersects(rec, path_bloom_);
       yes_bloom_rejects_ += hit;
       return hit;
     }
-    const Deps keys = rec.Keys();
+    int n_keys = 0;
+    const Fingerprint* keys = yes_store_.Keys(rec, n_keys);
     const auto path_first = path_keys_.begin() + static_cast<std::ptrdiff_t>(path_begin_);
     bool bloom_hit = false;
-    for (int i = 0; i < keys.Size(); ++i) {
-      if (!path_bloom_.Test(BloomIndexOf(keys.At(i)))) {
+    for (int i = 0; i < n_keys; ++i) {
+      if (!path_bloom_.Test(BloomIndexOf(keys[i]))) {
         continue;
       }
       bloom_hit = true;
-      if (std::find(path_first, path_keys_.end(), keys.At(i)) != path_keys_.end()) {
+      if (std::find(path_first, path_keys_.end(), keys[i]) != path_keys_.end()) {
         ++yes_key_rejects_;
         return true;
       }
@@ -3086,6 +4021,7 @@ class ExactSolver {
   bool exhausted_{false};
   bool tt_full_{false};
   std::uint64_t cutoffs_{0};
+  std::array<std::uint64_t, kUnkNum> unknowns_{};
   std::size_t tt_limit_{~std::size_t{0}};
   bool tt_replace_{false};
   TtTable tt_;
@@ -3093,9 +4029,11 @@ class ExactSolver {
   std::uint64_t evicted_{0};
   std::int64_t gc_ms_{0};
   int root_cap_{-1};
-  // 詰みの項目が増えても、vector の伸長のように一時に 2 倍のメモリを使わない。
-  std::deque<YesRecord> yes_blooms_;
+  // 詰みの記録(証明が依存した局面)。タグは証明を求めた経路(PathId)で、同じ経路で読み直すなら証明はその経路の
+  // 千日手を避けているので、依存した局面を今の経路と照合せずに使える。
+  DepsStore yes_store_;
   YesIndex yes_index_;
+  std::size_t yes_key_records_{0};
   std::size_t yes_entries_{0};
   // PathId の根の部分。Shortest と返却局面の読みで設定する。Within を直接呼ぶ使い方は 1 つの Node の系列だけを
   // 読むので、0 のままでよい。
@@ -3105,6 +4043,14 @@ class ExactSolver {
   std::uint64_t cut_no_clears_{0};
   ReturnedNodePool ret_pool_;
 };
+
+// T_memo の出力。証明できた値、上限外の証明は -1、不明(証明できた上下の限界が離れる)は -3。
+int ShortestValue(const ExactSolver::ShortestBounds& b, int max_cap) {
+  if (b.upper >= 0) {
+    return b.lower == b.upper ? b.upper : -3;
+  }
+  return b.lower > max_cap ? -1 : -3;
+}
 
 int SelfTest() {
   struct Ex {
@@ -3120,6 +4066,8 @@ int SelfTest() {
       // 応手がすべて無駄合(M の候補が無く M = 0)。
       {"BS-Q", "7bk/9/7PP/7+P1/9/9/9/1B7/9 w 2r4g4s4n4l15p 4", 0},
   }};
+  // 地平は例の手数より十分深くし、値がすべて証明できることも確かめる。
+  g_capture_mate_horizon = 10;
   ExactSolver solver{5000000, 10000};
   for (const auto& ex : exs) {
     auto pos = std::make_unique<Position>();
@@ -3128,12 +4076,24 @@ int SelfTest() {
     pos->set(ex.sfen, st.get(), Threads[0]);
     pos->set_nodes(&nodes);
     auto n = std::make_unique<Node>(*pos, NodeType::kAndNode);
-    const int trule = solver.Shortest(*n, 10, true);
+    const int trule = ShortestValue(solver.ShortestProven(*n, 10, true), 10);
     if (trule != ex.T_rule) {
       std::cerr << "FAIL " << ex.label << " T_rule=" << trule << " expected=" << ex.T_rule << "\n";
       return 1;
     }
     std::cout << "PASS " << ex.label << " T_rule=" << trule << " reads=" << solver.Reads() << "\n";
+    // WithinRoot の結論が Shortest と食い違わない: T 以上で yes、T-2 以下で no(T < 0 は Shortest の cap 外)。
+    if (trule >= 0) {
+      for (int cap = 0; cap <= 10; cap += 2) {
+        ExactSolver w{5000000, 10000};
+        const auto r = w.WithinRoot(*n, cap);
+        const bool yes = r.ok;
+        if (w.Exhausted() || !r.sure || yes != (cap >= trule)) {
+          std::cerr << "FAIL " << ex.label << " within cap=" << cap << " yes=" << yes << " T_rule=" << trule << "\n";
+          return 1;
+        }
+      }
+    }
   }
   // 置き換えで値が変わらないことの確認。TT の上限を、詰みの項目に不詰の項目の半分を足した件数にして解き直す。
   for (const auto& ex : exs) {
@@ -3144,12 +4104,12 @@ int SelfTest() {
     pos->set_nodes(&nodes);
     auto n = std::make_unique<Node>(*pos, NodeType::kAndNode);
     ExactSolver full{5000000, 10000};
-    full.Shortest(*n, 10, true);
+    full.ShortestProven(*n, 10, true);
     const std::size_t n_yes = full.YesEntries();
     ExactSolver small{5000000, 10000};
     small.SetTtLimit(n_yes + std::max<std::size_t>(1, (full.TtSize() - n_yes) / 2));
     small.SetTtReplace(true);
-    const int trule = small.Shortest(*n, 10, true);
+    const int trule = ShortestValue(small.ShortestProven(*n, 10, true), 10);
     if (trule != ex.T_rule) {
       std::cerr << "FAIL " << ex.label << " (replace) T_rule=" << trule << " expected=" << ex.T_rule << "\n";
       return 1;
@@ -3245,6 +4205,7 @@ struct LineConstructor {
       const auto moves = LegalMovesOrdered(n);
       bool classified = false;
       std::vector<ExactSolver::RespInfo> infos;
+      std::vector<Move> ret_futile;
       for (int pass = 0; pass < 2; ++pass) {
         for (const Move e : moves) {
           const bool drop_block = is_drop(e) && IsInterposition(n, e);
@@ -3270,7 +4231,19 @@ struct LineConstructor {
           if (!reaches) {
             continue;
           }
-          if (drop_block && g_rule != Rule::kMemo) {
+          if (drop_block && g_rule == Rule::kRetSq) {
+            if (!classified) {
+              classified = true;
+              sv->ResetBudget(budget, timeout_ms);
+              if (!sv->ReturnFutileMoves(n, rem, ret_futile)) {
+                note = "budget exhausted while checking interposition";
+                return false;
+              }
+            }
+            if (std::find(ret_futile.begin(), ret_futile.end(), e) != ret_futile.end()) {
+              continue;
+            }
+          } else if (drop_block && g_rule != Rule::kMemo) {
             if (!classified) {
               classified = true;
               int dep = kNoAncDep;
@@ -3360,6 +4333,7 @@ int main(int argc, char* argv[]) {
   int capture_mate_cap = -1;
   std::uint64_t budget = 2000000;
   int timeout_ms = 2500;
+  int within_cap = -1;
   bool self_test = false;
   bool profile = false;
   std::size_t tt_limit = ~std::size_t{0};
@@ -3379,6 +4353,8 @@ int main(int argc, char* argv[]) {
       targets.push_back(argv[++i]);
     } else if (a == "--mode" && i + 1 < argc) {
       mode = argv[++i];
+    } else if (a == "--cap" && i + 1 < argc) {
+      within_cap = std::atoi(argv[++i]);
     } else if (a == "--max-cap" && i + 1 < argc) {
       max_cap = std::atoi(argv[++i]);
     } else if (a == "--capture-mate-cap" && i + 1 < argc) {
@@ -3413,10 +4389,14 @@ int main(int argc, char* argv[]) {
         g_rule = Rule::kAirSqValid;
       } else if (r == "airsqup") {
         g_rule = Rule::kAirSqUp;
+      } else if (r == "retsq") {
+        g_rule = Rule::kRetSq;
       } else {
         std::cerr << "unknown --rule " << r << "\n";
         return 2;
       }
+    } else if (a == "--nomate-budget" && i + 1 < argc) {
+      g_nomate_budget = std::strtoll(argv[++i], nullptr, 10);
     } else if (a == "--skip-drops") {
       g_skip_drops = true;
     } else if (a == "--timeout-ms" && i + 1 < argc) {
@@ -3514,7 +4494,7 @@ int main(int argc, char* argv[]) {
     return 0;
   }
 
-  if (tt_limit != ~std::size_t{0} && (mode == "shortest" || mode == "shortest-line")) {
+  if (tt_limit != ~std::size_t{0} && (mode == "shortest" || mode == "shortest-line" || mode == "within")) {
     solver.SetTtLimit(tt_limit);
     solver.SetTtReplace(tt_replace);
     // 件数の判定は読み 4096 回ごとなので、上限を少し超えて入る。
@@ -3523,8 +4503,9 @@ int main(int argc, char* argv[]) {
 
   if (mode == "shortest-line") {
     // 最短手数 T と、メモ定義の手順(攻方は最短、玉方は有効な応手のうち最長)を 1 本求める。
-    Move best_memo = MOVE_NONE;
-    const int t_memo = solver.Shortest(n, max_cap, true, &best_memo);
+    const auto bounds = solver.ShortestProven(n, max_cap, true);
+    const Move best_memo = bounds.best;
+    const int t_memo = ShortestValue(bounds, max_cap);
     const bool ex_memo = solver.Exhausted();
     const bool tt_full = solver.TtFull();
     const auto reads_memo = solver.Reads();
@@ -3535,12 +4516,15 @@ int main(int argc, char* argv[]) {
     }
     std::cout << "{\"sfen\":";
     WriteJsonStr(std::cout, sfen);
-    std::cout << ",\"T_memo\":" << t_memo << ",\"exhausted_memo\":" << (ex_memo ? "true" : "false")
+    std::cout << ",\"T_memo\":" << t_memo << ",\"T_lower\":" << bounds.lower << ",\"T_upper\":" << bounds.upper
+              << ",\"exhausted_memo\":" << (ex_memo ? "true" : "false")
               << ",\"tt_full\":" << (tt_full ? "true" : "false") << ",\"best_move\":";
     // 手順の再構成は別の同値最短手を選ぶことがあるので、best_move は出力する line の先頭に合わせる。
     WriteJsonStr(std::cout, !line.empty() ? line.front() : best_memo == MOVE_NONE ? "" : USI::move(best_memo));
     std::cout << ",\"reads\":" << reads_memo << ",\"tt_size\":" << solver.TtSize() << ",";
     solver.ReportReplace(std::cout);
+    std::cout << ",";
+    solver.ReportUnknowns(std::cout);
     std::cout << ",\"line\":[";
     for (std::size_t i = 0; i < line.size(); ++i) {
       if (i) {
@@ -3555,9 +4539,114 @@ int main(int argc, char* argv[]) {
     return 0;
   }
 
+  if (mode == "check-def") {
+    // 返却則の検査。玉方の局面で、応手ごとの L と升の r を別々に最短手数として求め、定義どおりに計算した値
+    // (ReturnRuleValue)を Within の値と比べる。same、DIFF、unknown(どれかの値が証明できない)、cutoff、skip。
+    if (g_rule != Rule::kRetSq || n.GetNodeType() != NodeType::kAndNode) {
+      std::cerr << "check-def needs --rule retsq and a defender node\n";
+      Threads.set(0);
+      return 2;
+    }
+    const int v = ShortestValue(solver.ShortestProven(n, max_cap, true), max_cap);
+    std::string res = "skip";
+    int dv = -9;
+    std::vector<ExactSolver::RetResp> rs;
+    auto value_of = [&](Node& c, int cap, int big) {
+      const int t = ShortestValue(solver.ShortestProven(c, cap, true), cap);
+      return t == -3 ? -3 : t < 0 ? big : t;
+    };
+    bool unknown = false;
+    if (v >= 0) {
+      std::array<int, SQ_NB> r_sq;
+      r_sq.fill(-1);
+      for (const Move e : LegalMovesOrdered(n)) {
+        ExactSolver::RetResp x{e, is_drop(e) && IsInterposition(n, e), false, false, v + 4, v + 2};
+        if (x.drop) {
+          x.air = solver.IsAirDrop(n, e, x.adjacent);
+        }
+        {
+          const auto sc = n.DoMoveScoped(e);
+          const int t = value_of(n, v + 1, v + 3);
+          unknown = unknown || t == -3;
+          x.L = t + 1;
+        }
+        if (x.drop) {
+          int& r = r_sq[to_sq(e)];
+          if (r < 0) {
+            r = v + 2;
+            const auto ds = n.DoMoveScoped(e);
+            for (const auto& cext : MoveList<CHECKS_ALL>(n.Pos())) {
+              const Move c = cext.move;
+              if (is_drop(c) || to_sq(c) != to_sq(e) || !n.Pos().legal(c) || n.RepetitionStartOrInferiorAfter(c)) {
+                continue;
+              }
+              const auto cs = n.DoMoveScoped(c);
+              ReturnedNode ret{n, move_dropped_piece(e)};
+              const int t = value_of(ret.Get(), v, v + 2);
+              unknown = unknown || t == -3;
+              r = std::min(r, t < 0 ? r : t);
+            }
+          }
+          x.r = r;
+        }
+        rs.push_back(x);
+      }
+      dv = ExactSolver::ReturnRuleValue(rs);
+      res = solver.Exhausted() ? "cutoff" : unknown ? "unknown" : dv == v ? "same" : "DIFF";
+    } else if (v == -3) {
+      res = solver.Exhausted() ? "cutoff" : "unknown";
+    }
+    std::cout << "{\"res\":\"" << res << "\",\"v\":" << v << ",\"dv\":" << dv << ",\"resp\":[";
+    for (std::size_t i = 0; i < rs.size(); ++i) {
+      const auto& x = rs[i];
+      std::cout << (i ? "," : "") << "{\"move\":\"" << USI::move(x.move) << "\",\"L\":" << x.L;
+      if (x.drop) {
+        std::cout << ",\"r\":" << x.r << ",\"inv\":" << (x.inv ? "true" : "false")
+                  << ",\"air\":" << (x.air ? "true" : "false");
+      }
+      std::cout << ",\"futile\":" << (x.futile ? "true" : "false") << "}";
+    }
+    std::cout << "],\"reads\":" << solver.Reads() << "}\n";
+    Threads.set(0);
+    return 0;
+  }
+
+  if (mode == "within") {
+    // WithinRoot(n, cap) を呼ぶ。yes(cap 手以内の詰みがある)、no(無い)、unknown(地平や返却の入れ子の
+    // 打ち切りに依り証明できない)、cutoff(予算・時間・TT 件数の打ち切り)。yes と no は地平に依らない。
+    // 根の手番と偶奇が合わない cap は 1 手小さくする(Shortest が踏む cap と同じ偶奇にそろえる)。
+    const bool attack = n.GetNodeType() == NodeType::kOrNode;
+    int cap = within_cap;
+    if (cap >= 0 && (cap % 2 == 1) != attack) {
+      --cap;
+    }
+    std::string verdict = "no";
+    if (cap >= (attack ? 1 : 0)) {
+      const auto res = solver.WithinRoot(n, cap);
+      verdict = solver.Exhausted() ? "cutoff" : !res.sure ? "unknown" : res.ok ? "yes" : "no";
+    }
+    if (g_prof) {
+      std::cerr << "{";
+      solver.ReportYesChecks(std::cerr);
+      std::cerr << ",";
+      solver.ReportMemory(std::cerr);
+      std::cerr << "}\n";
+    }
+    std::cout << "{\"sfen\":";
+    WriteJsonStr(std::cout, n.Pos().sfen());
+    std::cout << ",\"cap\":" << within_cap << ",\"eff_cap\":" << cap << ",\"verdict\":\"" << verdict << "\""
+              << ",\"tt_full\":" << (solver.TtFull() ? "true" : "false") << ",\"reads\":" << solver.Reads()
+              << ",\"tt_size\":" << solver.TtSize() << ",";
+    solver.ReportUnknowns(std::cout);
+    std::cout << "}\n";
+    Threads.set(0);
+    return 0;
+  }
+
   if (mode == "shortest") {
-    Move best_memo = MOVE_NONE;
-    const int t_memo = solver.Shortest(n, max_cap, true, &best_memo);
+    const auto bounds = solver.ShortestProven(n, max_cap, true);
+    const Move best_memo = bounds.best;
+    const int t_memo = ShortestValue(bounds, max_cap);
     const bool ex_memo = solver.Exhausted();
     const bool tt_full = solver.TtFull();
     const auto reads_memo = solver.Reads();
@@ -3574,12 +4663,15 @@ int main(int argc, char* argv[]) {
     std::cout << "{\"sfen\":";
     WriteJsonStr(std::cout, n.Pos().sfen());
     std::cout << ",\"node_type\":\"" << (n.GetNodeType() == NodeType::kOrNode ? "or" : "and") << "\""
-              << ",\"T_memo\":" << t_memo << ",\"exhausted_memo\":" << (ex_memo ? "true" : "false")
+              << ",\"T_memo\":" << t_memo << ",\"T_lower\":" << bounds.lower << ",\"T_upper\":" << bounds.upper
+              << ",\"exhausted_memo\":" << (ex_memo ? "true" : "false")
               << ",\"tt_full\":" << (tt_full ? "true" : "false") << ",\"best_move\":";
     WriteJsonStr(std::cout, best_memo == MOVE_NONE ? "" : USI::move(best_memo));
     std::cout << ",\"reads\":" << reads_memo << ",\"root_cap\":" << solver.RootCap()
               << ",\"tt_size\":" << solver.TtSize() << ",";
     solver.ReportReplace(std::cout);
+    std::cout << ",";
+    solver.ReportUnknowns(std::cout);
     std::cout << "}\n";
     Threads.set(0);
     return 0;

@@ -21,12 +21,15 @@ KOMORI_DIR = USER_ENGINE_DIR / "srcs" / "komori"
 CXX_SUFFIXES = {".cpp", ".hpp", ".h"}
 
 # 列 0 から始まり `;` で終わらない、関数の定義の先頭行。
+STRING_LITERAL_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 FUNCTION_HEAD_RE = re.compile(r"^[A-Za-z][^;(]*?\b(?:\w+::)*(\w+)\(")
 
 
 @dataclass(frozen=True)
 class Item:
-    """kind: matches=一致の数、names=現れる名前の数、functions=本体が一致を含む関数の数、identifiers=一致した識別子の種類。"""
+    """kind: matches=一致の数、names=現れる名前の数、functions=本体が一致を含む関数の数、identifiers=一致した識別子の種類、
+    calls_per_name=名前ごとの呼び出しの数の最大 (`X::名前(` の定義は数えない)、text_matches=行をまたぐ一致の数。identifiers は文字列リテラルの中を数えない
+    (出力の key は名前でない)。"""
 
     key: str
     title: str
@@ -77,8 +80,18 @@ ITEMS = (
         "静的な無効合の条件",
         ("**/*",),
         "names",
-        names=("NeedsVirtualCaptureCheck", "ReturnedCaptureCanBeInvalid"),
-        limit=2,
+        names=("NeedsVirtualCaptureCheck", "ReturnedCaptureCanBeInvalid", "ClassifyDropInvalidity"),
+        limit=1,
+        goal="1",
+    ),
+    Item(
+        "static_invalid_condition",
+        "静的な無効合の条件 (距離 2 の cross-point 候補を仮想捕獲で比べる式) を書く箇所 "
+        "(証明書の記録からも `ClassifyDropInvalidity` を呼ぶ)",
+        ("**/*",),
+        "matches",
+        pattern=r"==\s*2\s*&&\s*(?:\w+\.)?(?:cross_point|MayNeedCrossPointCheck)\b",
+        limit=1,
         goal="1",
     ),
     Item(
@@ -88,6 +101,16 @@ ITEMS = (
         "functions",
         pattern=r"\.ConstructPv\(",
         exclude_functions=("ImproveRootPv",),
+        limit=1,
+        goal="1",
+    ),
+    Item(
+        "engine_post_construction_checks",
+        "engine 層で構築した手順を `ValidatePvSuffix` で直に検証する箇所 "
+        "(`HandleFinalizedChild` は局所の関数を使う。残るのは fixture の結果の出力 1 つ)",
+        ("search/engine/*.cpp",),
+        "matches",
+        pattern=r"ValidatePvSuffix\(n, \*suffix, &",
         limit=1,
         goal="1",
     ),
@@ -115,7 +138,7 @@ ITEMS = (
         ("**/*.cpp",),
         "matches",
         pattern=r"(?<![\w:])FinalizeRestoringDisplay\(",
-        limit=3,
+        limit=1,
         goal="段の表 1 つ",
     ),
     Item(
@@ -124,16 +147,78 @@ ITEMS = (
         ("**/*.cpp",),
         "matches",
         pattern=r"(?<![\w:])SearchDisplayOnlyShortCandidates\(",
-        limit=4,
+        limit=1,
         goal="段の表 1 つ",
     ),
     Item(
+        "display_stage_calls",
+        "表示の仕上げの段の関数ごとの呼び出しの数の最大 (`FinishDisplay` の外から呼ぶと増える)",
+        ("**/*.cpp",),
+        "calls_per_name",
+        names=(
+            "FinalizeRestoringDisplay",
+            "SearchRetSqForcedRootDisplay",
+            "ComposePartialInterpositionDisplay",
+            "SearchDisplayOnlyShortCandidates",
+            "TryLengthFirstPv",
+        ),
+        limit=1,
+        goal="1",
+    ),
+    Item(
+        "exit_reason_literals",
+        "手順構築の終了の理由を文字列で代入する箇所 (`PvExitReason` を使わない)",
+        ("**/*.cpp",),
+        "matches",
+        pattern=r"\bexit_reason\s*=\s*\"",
+        limit=0,
+        goal="0",
+    ),
+    Item(
+        "and_response_classification",
+        "`MarkInvalidInterpositions` の呼び出し (応手の分類の 3 手順は `ClassifyAndResponses` を使う。"
+        "間に別の処理が入る箇所だけが直接呼ぶ)",
+        ("**/*.cpp",),
+        "matches",
+        pattern=r"(?<![\w:])MarkInvalidInterpositions\(",
+        limit=6,
+        goal="`ClassifyAndResponses` 1 つと間に処理が入る箇所",
+    ),
+    Item(
+        "independent_probe_cores",
+        "補正局面の証明を読むために通常 TT の上に別の探索本体を作る箇所 (`ReadWithIndependentCore` を使う)",
+        ("**/*.cpp",),
+        "matches",
+        pattern=r"MakeProbeCore\(core_\.Tt\(\)",
+        limit=1,
+        goal="`ReadWithIndependentCore` 1 つ",
+    ),
+    Item(
+        "strict_valid_pv_pairs",
+        "`ValidatePvSuffix` と `IsStrictPvTerminal` を並べて書く箇所 (`IsStrictValidPv` を使う)",
+        ("**/*",),
+        "text_matches",
+        pattern=r"ValidatePvSuffix\([^;{}]*?nullptr\)\s*(?:&&|\|\|)\s*!?IsStrictPvTerminal\(",
+        limit=1,
+        goal="`IsStrictValidPv` 1 つ",
+    ),
+    Item(
+        "manual_hand_steal",
+        "持駒を `steal_hand` で取り上げて手で戻す箇所 (`StealHandScoped` を使う。"
+        "`script/exact_memo_probe.cpp` の写しである厳密探索器だけが残る)",
+        ("search/**/*",),
+        "matches",
+        pattern=r"\.steal_hand\(",
+        limit=1,
+        goal="厳密探索器の写し 1 箇所",
+    ),
+    Item(
         "limit_hit_names",
-        "上限に達したことを表す `*limit_hit*` の名前の種類",
+        "上限に達したことを表す `*limit_hit*` の名前の種類 (`PvStopReasons` の理由で表す)",
         ("**/*",),
         "identifiers",
         pattern=r"\b\w*limit_hit\w*\b",
-        limit=24,
+        limit=0,
         goal="停止理由の型 1 つ",
     ),
 )
@@ -148,11 +233,19 @@ def count_item(item: Item, root: Path) -> tuple[int, list[str]]:
     """(数, 場所の一覧) を返す。場所は `相対パス:行` に数えた対象を添える。"""
     pattern = re.compile(item.pattern) if item.pattern else None
     names_re = re.compile(r"\b(" + "|".join(item.names) + r")\(") if item.names else None
+    calls_re = re.compile(r"(?<![\w:])(" + "|".join(item.names) + r")\(") if item.names else None
+    calls: dict[str, list[str]] = {}
     hits: dict[str, str] = {}
     for path in source_files(root, item.globs):
         rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if item.kind == "text_matches":
+            for match in pattern.finditer(text):
+                where = f"{rel}:{text.count(chr(10), 0, match.start()) + 1}"
+                hits[f"{where}#{len(hits)}"] = where
+            continue
         function = None
-        for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        for number, line in enumerate(text.splitlines(), 1):
             head = FUNCTION_HEAD_RE.match(line)
             if head:
                 function = head.group(1)
@@ -161,18 +254,24 @@ def count_item(item: Item, root: Path) -> tuple[int, list[str]]:
                 for name in names_re.findall(line):
                     hits.setdefault(name, where)
             elif item.kind == "identifiers":
-                for name in pattern.findall(line):
+                for name in pattern.findall(STRING_LITERAL_RE.sub('""', line)):
                     hits.setdefault(name, where)
             elif item.kind == "functions":
                 if pattern.search(line) and not head and function and function not in item.exclude_functions:
                     hits.setdefault(function, where)
+            elif item.kind == "calls_per_name":
+                for name in calls_re.findall(line):
+                    calls.setdefault(name, []).append(where)
             elif item.kind == "matches":
                 for _ in pattern.finditer(line):
                     hits[f"{where}#{len(hits)}"] = where
             else:
                 raise ValueError(f"{item.key}: 不明な kind です: {item.kind}")
-    if item.kind == "matches":
+    if item.kind in ("matches", "text_matches"):
         return len(hits), sorted(set(hits.values()), key=_location_key)
+    if item.kind == "calls_per_name":
+        located = [f"{where} {name}" for name, wheres in calls.items() for where in wheres]
+        return max((len(w) for w in calls.values()), default=0), sorted(located, key=_location_key)
     return len(hits), [f"{where} {name}" for name, where in sorted(hits.items(), key=lambda kv: _location_key(kv[1]))]
 
 

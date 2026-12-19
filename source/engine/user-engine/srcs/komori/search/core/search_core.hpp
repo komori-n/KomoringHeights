@@ -25,8 +25,10 @@
 #include "komori/common/inline_stack.hpp"
 #include "komori/common/span.hpp"
 #include "komori/search/construct/certified/certified_stage.hpp"
+#include "komori/search/construct/display/display_stage.hpp"
 #include "komori/search/construct/interposition/interposition_stage.hpp"
 #include "komori/search/construct/port/pv_core_port.hpp"
+#include "komori/search/construct/refine/refine_stage.hpp"
 #include "komori/search/construct/resolve/resolve_stage.hpp"
 #include "komori/search/construct/shorten/shorten_stage.hpp"
 #include "komori/search/core/busy_table.hpp"
@@ -54,14 +56,6 @@ namespace komori::search {
 inline constexpr std::uint64_t kShortenSliceCandidateMs = 50;
 
 class SearchCore;
-
-/// airsqv で無駄合になる合を含む手順の作り直し方。`line` の先頭 `prefix_len` 手は変えず、その先の防御から
-/// `replies`(局面の key と応手の組)を除く。
-struct AirFutileAvoidance {
-  MovesFromRoot line;
-  std::size_t prefix_len{0};
-  std::vector<std::pair<Key, Move>> replies;
-};
 
 /// `SearchCore` の展開スタックへ `LocalExpansion` を積み、破棄時に取り除く RAII ガード。
 // コピーは禁止し、参照メンバを持つRAIIオブジェクトのムーブも暗黙に禁止する。
@@ -106,7 +100,7 @@ class alignas(64) SearchCore final : public PvCorePort {
     inc_flag_ = snapshot.inc_flag;
   }
 
-  std::size_t ExpansionDepth() const { return expansion_stack_.size(); }
+  std::size_t ExpansionDepth() const override { return expansion_stack_.size(); }
 
   CertifiedStage& Certified() override { return certified_; }
 
@@ -123,8 +117,8 @@ class alignas(64) SearchCore final : public PvCorePort {
   /// 所有者は SearchCoordinator（nullptr で無効）。
   void SetBusyTable(BusyTable* busy_table) { busy_table_ = busy_table; }
   void SetPvOptions(const EngineOption& option) {
-    enable_pv_length_first_ = option.enable_pv_length_first;
-    pv_iteration_extend_max_ = option.pv_iteration_extend_max;
+    display_.SetLengthFirstEnabled(option.enable_pv_length_first);
+    refine_.SetIterationExtendMax(option.pv_iteration_extend_max);
     tca_reset_min_depth_ = option.tca_reset_min_depth;
     pv_quality_ = {option.enable_pv_certified_repair};
     pv_diagnostics_ = option.diag;
@@ -135,13 +129,14 @@ class alignas(64) SearchCore final : public PvCorePort {
   void InheritPvSettings(const SearchCore& parent) {
     pv_env_ = parent.pv_env_;
     busy_table_ = parent.busy_table_;
-    enable_pv_length_first_ = parent.enable_pv_length_first_;
-    pv_iteration_extend_max_ = parent.pv_iteration_extend_max_;
-    pre_pv_proof_shortened_ = parent.pre_pv_proof_shortened_;
+    display_.SetLengthFirstEnabled(parent.display_.LengthFirstEnabled());
+    refine_.SetIterationExtendMax(parent.refine_.IterationExtendMax());
+    refine_.SetPrePvProofShortened(parent.refine_.PrePvProofShortened());
     tca_reset_min_depth_ = parent.tca_reset_min_depth_;
     pv_quality_ = parent.pv_quality_;
     pv_diagnostics_ = parent.pv_diagnostics_;
     pv_session_exits_ = parent.SessionExitSink();
+    pv_abort_ = parent.pv_abort_;
   }
 
   /// `reporter` は `nullptr` 可。GC サブスレッドには設定しない。
@@ -155,9 +150,7 @@ class alignas(64) SearchCore final : public PvCorePort {
   void SetKeepProvenOnGc(bool keep) { keep_proven_on_gc_ = keep; }
 
   /// 手順構築の前の短い証明の探索が根の証明を縮めたことを伝える。メモ定義の反復に足す回数の上限を上げる。
-  void MarkPrePvProofShortened() { pre_pv_proof_shortened_ = true; }
-  /// 根 OR `n` のメモ定義の最短の詰みを `max_len` 手以内から読む。読み切れたら手数と最初の手を返す。
-  std::optional<std::pair<int, Move>> FindMemoShortestRootMate(Node& n, int max_len);
+  void MarkPrePvProofShortened() { refine_.SetPrePvProofShortened(true); }
 
   /// `n` に対して `LocalExpansion` が展開済みであること。
   /// 反復深化そのものではなく、定期的に探索情報を info string として出力するために用いる。
@@ -205,6 +198,10 @@ class alignas(64) SearchCore final : public PvCorePort {
   bool IsOrdinaryStopState() const;
   /// 診断設定 `diag_pv_work_limits` を反映した手順構築全体の node 上限。
   std::uint64_t PvTotalNodeLimit() const override;
+  /// 手順構築の PV のメモリの予算。構築と並行に読む返却則の表もここへ数える。構築が予算を使わない設定なら nullptr。
+  std::shared_ptr<PvMemoryBudget> SharedPvMemoryBudget();
+  /// `abort` が真になったら、このcoreと作業用coreの探索を止める。nullptr で外す。
+  void SetPvAbort(const std::atomic_bool* abort) { pv_abort_ = abort; }
   void SignalSolutionFound();
   void ResetSolutionFound();
   /// 先頭の応手が不詰と確認できたときだけ手を返す。停止や確定で抜けたときは `std::nullopt`。
@@ -264,67 +261,12 @@ class alignas(64) SearchCore final : public PvCorePort {
                                 const std::optional<MovesFromRoot>& last_successful_pv,
                                 bool selected_line_validated,
                                 std::uint64_t& display_reserved_calls);
-  /// strict 選択の初期化、完成 PV の node 上限、continuation の準備を行い、改善の反復へ渡す状態を整える。
-  void PrepareRefinementEntry(Node& n,
-                              const PvConstructionRequest& request,
-                              PvConstructionSession& session,
-                              RefinementEntryState& st);
-  void RefinePvConstruction(ConstructPvFrame& f, std::uint32_t first_iteration, std::uint32_t end_iteration);
-  /// 打合をメモ定義で判定する反復を、いま始められるとき true。
-  bool IsMemoConstructionRoot(const ConstructPvFrame& f);
-  bool CanStartMemoExactProbe(const ConstructPvFrame& f);
-  /// 構築の根でメモ定義の手数を調べ、打合をメモ定義で判定する反復を足すべきなら true。
-  bool NeedsMemoExactProbe(ConstructPvFrame& f);
-  void FindAirSqShorterRoot(ConstructPvFrame& f, int max_len);
-  bool LineIsShortestUnderAirSq(Node& n, const MovesFromRoot& line);
-  /// 通常の反復が止まったとき、打合をメモ定義で判定する反復を始める。始めたら true。
-  bool StartMemoExactProbe(ConstructPvFrame& f,
-                           std::optional<MemoExactProbeSnapshot>& snapshot,
-                           std::uint32_t iteration,
-                           std::uint32_t& end_iteration);
-  void RestoreUnshortenedMemoExactProbe(ConstructPvFrame& f, std::optional<MemoExactProbeSnapshot>& snapshot);
-  /// メモ定義の手数へ縮まないとき、厳密探索の根の手に限ってその手数の表示候補を探す。見つけたら true。
-  bool SearchMemoForcedRootDisplay(ConstructPvFrame& f, std::optional<MovesFromRoot>& result);
-  /// 完成した手順に airsqv で無駄合になる空中の合があれば、同じ手数の手順を作り直して置き換える。置き換えたら true。
-  bool ReplaceAirSqFutileDrop(ConstructPvFrame& f, std::optional<MovesFromRoot>& result);
-  /// `avoid.line` の玉方の合に airsqv で無駄合になるものがあれば、最初の局面を `avoid` へ足して true を返す。
-  /// 読むのは、空中の合の局面と、作り直した範囲の合の局面である。
-  bool FindAirSqFutileDrop(Node& n, AirFutileAvoidance& avoid);
-  /// 根 OR `n` に `len` 手より 2 手以上短いメモ定義の詰みがないと読み切れたら true。
-  /// 根の別の手の証明が選択手と並んでも、これが true なら反復しても根の手数は縮まない。
   /// 長く戻らない処理の途中から呼ぶ進捗表示。主スレッドの core だけが表示する。
   void TickBlockingProgress();
   /// 読みの途中でも `PvInterval` ごとの進捗表示が出るようにした solver を作る。
   memo_exact::ExactSolver MakeMemoExactSolver(std::uint64_t read_limit,
                                               memo_exact::Rule rule = memo_exact::Rule::kAirSqValid) override;
-  bool RootHasNoShorterMemoMate(Node& n, PvConstructionSession& session, int len);
-  /// 根 OR `n` で選んだ手と同手数の witness を組める別の手を1つ探し、その手から始まる witness を返す。
-  /// 修復は選んだ witness の上だけで行うため、同じ frontier で止まった後に別の手の側も1段だけ修復する。
-  PvNodePtr<const PvWitnessNode> FindEqualRootAlternative(Node& n,
-                                                          PvConstructionSession& session,
-                                                          const MateResolution& selected);
-  // RefinePvConstruction の反復を工程ごとに分けた関数。
-  void PrepareRefinementSlice(ConstructPvFrame& f, RefinementIteration& it);
-  RefinementFlow RunRefinementShortenStage(ConstructPvFrame& f, RefinementIteration& it);
-  RefinementFlow ReconstructRefinementRoot(ConstructPvFrame& f, RefinementIteration& it);
-  RefinementCandidateVerdict EvaluateRefinementCandidate(ConstructPvFrame& f, RefinementIteration& it);
-  RefinementFlow AdoptRefinementCandidate(ConstructPvFrame& f,
-                                          RefinementIteration& it,
-                                          const RefinementCandidateVerdict& v);
-  void ReconstructStrictDisplayAfterRefinement(ConstructPvFrame& f);
-  void MeasureAndSeedCertificates(ConstructPvFrame& f);
   std::optional<MovesFromRoot> FinishPvConstruction(ConstructPvFrame& f);
-  // FinishPvConstruction の工程。`bool` を返す関数は、確定した表示を `result` へ書いたとき true を返す。
-  bool ComposePartialInterpositionDisplay(ConstructPvFrame& f, std::optional<MovesFromRoot>& result);
-  /// `max_len` を超える表示候補は探さない。`avoid` があれば、その作り直し方に従い、今の手順と同じ手数の候補も
-  /// 受け付ける。
-  bool SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
-                                        std::optional<MovesFromRoot>& result,
-                                        std::size_t max_len = std::numeric_limits<std::size_t>::max(),
-                                        Move forced_root = MOVE_NONE,
-                                        const AirFutileAvoidance* avoid = nullptr);
-  /// 根のメモ定義の最短手数が表示候補の手数と分かれば、反復の前にその手数の表示候補を探す。
-  bool SearchMemoShortDisplay(ConstructPvFrame& f, std::optional<MovesFromRoot>& result);
   void TracePvSelectionCandidate(Node& n,
                                  bool trace_enabled,
                                  const char* phase,
@@ -333,62 +275,7 @@ class alignas(64) SearchCore final : public PvCorePort {
                                  const MovesFromRoot& pv,
                                  bool valid,
                                  bool accepted,
-                                 const std::optional<NodeValue>& previous);
-  void UpdateWitnessReconstructReady(PvConstructionSession& session,
-                                     std::optional<MovesFromRoot>& last_successful_pv,
-                                     std::optional<MateResolution>& selected_root_result,
-                                     bool& selected_line_validated,
-                                     bool& continuation_active);
-  void EnablePvContinuation(std::optional<MovesFromRoot>& last_successful_pv,
-                            bool& continuation_active,
-                            bool validated);
-  std::optional<MateResolution> ReconstructStrictDisplay(Node& n,
-                                                         MateLen max_len,
-                                                         PvConstructionSession& session,
-                                                         std::optional<MovesFromRoot>& last_successful_pv,
-                                                         bool& strict_display_reconstruct_attempted);
-  void ArmCompletedPvNodeEnd(bool completed_pv_work_cap,
-                             std::atomic<std::uint64_t>* shared_completed_node_end,
-                             PvConstructionSession& session);
-  void UpdateStrictZeroSelection(MateLen max_len,
-                                 Node& n,
-                                 PvConstructionSession& session,
-                                 std::optional<MovesFromRoot>& last_successful_pv,
-                                 std::optional<NodeValue>& selected_root_update,
-                                 bool& selected_line_validated,
-                                 bool& selected_strict);
-  std::optional<MovesFromRoot> TryLengthFirstPv(const std::vector<Move>* root_baseline,
-                                                MovesFromRoot* audited_root_pv,
-                                                std::shared_ptr<const PvLengthFirstReceipt>* length_first,
-                                                const PvValidator& validator,
-                                                Node& n,
-                                                PieceCount* selected_unused,
-                                                PvConstructionSession& session,
-                                                std::optional<MovesFromRoot>& last_successful_pv);
-  bool FinalizeRestoringDisplay(bool final_restoring_loop_display,
-                                std::shared_ptr<const PvOrdinaryRuleResult>* ordinary_result,
-                                const PvValidator& validator,
-                                Node& n,
-                                PieceCount* selected_unused,
-                                PvConstructionSession& session,
-                                std::optional<MovesFromRoot>& last_successful_pv,
-                                std::optional<NodeValue>& selected_root_update,
-                                bool& restoring_attempted);
-  void ExportOrdinaryPvResult(std::shared_ptr<const PvOrdinaryRuleResult>* ordinary_result,
-                              const PvValidator& validator,
-                              Node& n,
-                              PvConstructionSession& session,
-                              std::optional<MovesFromRoot>& last_successful_pv,
-                              std::optional<NodeValue>& selected_root_update,
-                              std::optional<MateResolution>& selected_root_result);
-  bool HasReachedRefinementGoal(const PvValidator& validator,
-                                Node& n,
-                                std::optional<MovesFromRoot>& last_successful_pv,
-                                std::optional<NodeValue>& selected_root_update);
-  void CapturePvStopCertificate(std::optional<MovesFromRoot>* completed_on_stop,
-                                const PvValidator& validator,
-                                Node& n,
-                                MateLen max_len);
+                                 const std::optional<NodeValue>& previous) override;
 
   /// 終了済みPVの保持量とpool操作回数を観測する。探索判定には使わない。
   std::string PvStorageSummary() const;
@@ -404,12 +291,8 @@ class alignas(64) SearchCore final : public PvCorePort {
   friend class SearchCorePvFinalizationTest;
   friend class SearchCoreGetEvasionTest;
   void StopForPvHistoryFailure() override;
-  /// 初回とrootの追加node上限を共有する。全体stop・時間制限は変更しない。
-  static std::uint64_t PublishCompletedPvNodeEnd(std::atomic<std::uint64_t>* shared, std::uint64_t node_end);
   TimePoint RemainingPvTimeMs() const override;
   std::uint64_t RemainingPvWork() const override;
-  std::optional<std::uint64_t> completed_pv_node_end_;
-  bool completed_pv_shorten_active_ = false;
   /// `SearchWithinNodes` の探索を止める、取消しの区間の領域の上限（byte）。
   std::optional<std::uint64_t> undo_byte_end_;
   std::uint64_t private_gc_count_{};
@@ -426,10 +309,9 @@ class alignas(64) SearchCore final : public PvCorePort {
   // 偽の応答だけを間引く。停止応答の遅れは最大 `kPvStopCheckInterval - 1` 回の呼出し分に限る。
   static constexpr std::uint32_t kPvStopCheckInterval = 16;
   std::uint32_t pv_stop_check_count_{0};
-  CertifiedRepairState certified_repair_state_;
-  /// ShortenMate の証明の保存だけが使う状態。
-  ShortenStoreState shorten_store_;
   std::shared_ptr<PvMemoryBudget> pv_memory_budget_;  // sessionを越えて所有中のPV概算を数える。
+  const std::atomic_bool* pv_abort_{nullptr};
+  bool PvAborted() const { return pv_abort_ && pv_abort_->load(std::memory_order_relaxed); }
   // 最終応答の kh_pv_quality 用。探索判定へ戻さない。
   PvQualityInfo last_pv_quality_;
   // 入れ子sessionを持つ作業用coreと共有する。外側のsessionが開始時に空にする。
@@ -441,25 +323,13 @@ class alignas(64) SearchCore final : public PvCorePort {
     return pv_session_exits_;
   }
   std::string last_pv_canonical_pool_summary_;  // fixtureの終了後観測だけに使い、探索判定へ戻さない。
-  bool recompare_nonzero_unused_seeds_{false};
-  /// 厳密な表示の再構築(`ReconstructStrictDisplay`)の間だけ使う、根の深さと手数の上限。
-  struct StrictDisplayState {
-    bool reconstruct{false};
-    Depth root_depth{};
-    MateLen upper{MateLen::Zero()};
-  } strict_display_;
-  std::function<bool()> certified_seed_recompare_consume_;
-  bool StrictDisplayReconstructing() const override { return strict_display_.reconstruct; }
-  CertifiedRepairState& CertifiedRepair() override { return certified_repair_state_; }
-  std::function<bool()>& CertifiedSeedRecompareConsume() override { return certified_seed_recompare_consume_; }
-  ShortenStoreState& ShortenStore() override { return shorten_store_; }
   PvCoreUndoState SaveUndoState() const override {
-    return {pv_stop_check_count_, inc_flag_, certified_repair_state_, root_moves_};
+    return {pv_stop_check_count_, inc_flag_, CertifiedRepair(), root_moves_};
   }
   void RestoreUndoState(PvCoreUndoState&& state) override {
     pv_stop_check_count_ = state.pv_stop_check_count;
     inc_flag_ = state.inc_flag;
-    certified_repair_state_ = std::move(state.certified_repair_state);
+    CertifiedRepair() = std::move(state.certified_repair_state);
     root_moves_ = state.root_moves;
   }
   std::optional<MateShortening> ShortenMateAnd(Node& n,
@@ -470,6 +340,13 @@ class alignas(64) SearchCore final : public PvCorePort {
                                                bool* selection_changed = nullptr) override {
     return shorten_.ShortenMateAnd(n, max_len, probe_thpn_max, session, expected_witness, selection_changed);
   }
+  std::optional<MateShortening> ShortenMateOr(Node& n,
+                                              MateLen max_len,
+                                              MateLen node_max_len,
+                                              PnDn probe_thpn_max,
+                                              PvConstructionSession& session) override {
+    return shorten_.ShortenMateOr(n, max_len, node_max_len, probe_thpn_max, session);
+  }
   bool ProbeVirtualCaptureDrops(Node& n,
                                 const std::vector<ResolveCandidate>& candidates,
                                 bool on_pv,
@@ -479,7 +356,6 @@ class alignas(64) SearchCore final : public PvCorePort {
   bool IsShortenStoppedOrMemoryLimitHit(PvConstructionSession& session) override {
     return shorten_.IsShortenStoppedOrMemoryLimitHit(session);
   }
-  std::optional<MateResolution> LookupCertifiedRepairSeed(const Node& n, MateLen max_len) const override;
   std::optional<MateShortening> CertifiedBoundForParent(const Node& n,
                                                         const CertifiedRepairOutcome& outcome,
                                                         MateLen max_len,
@@ -500,7 +376,6 @@ class alignas(64) SearchCore final : public PvCorePort {
                                             std::uint32_t thread_id,
                                             bool is_gc_thread,
                                             bool enable_pv_redundant_interposition) const override;
-  std::size_t CoreBytes() const override { return sizeof(SearchCore); }
   tt::SearchResult SearchIsolatedProbe(Node& n,
                                        SearchThresholds thresholds,
                                        MateLen len,
@@ -510,28 +385,6 @@ class alignas(64) SearchCore final : public PvCorePort {
   friend class SearchCoreUndoGcTest;
   friend class SearchCoreCoverageTest;
   friend class SearchCoreInvalidInterpositionTest;
-
-  /// `max_len == 1` のOR局面を高速1手詰ルーチンで解き、親子を TT へ保護付きで保存する。
-  std::optional<LookupEntry> TryStoreOnePlyMate(Node& n, MateLen max_len, Move* mate_move = nullptr) override;
-
-  void StoreResolveMateEntry(const Node& n,
-                             MateLen resolved_len,
-                             Move move,
-                             const tt::SearchResult& result,
-                             const LookupEntry& lookup_entry,
-                             bool pv_chain_complete = false) override;
-
-  /// ResolveMate の結果を現局面へ書き戻す。
-  void StoreNodeValue(const Node& n,
-                      Move move,
-                      const NodeValue& update,
-                      bool pv_chain_complete = false,
-                      bool replace_complete = false) override;
-
-  void StoreProvenLookup(const Node& n, const LookupEntry& lookup_entry, Move move, bool is_protected = true);
-
-  /// ResolveMate 中の探索結果を TT へ保存する（1手詰め終端子も合わせて書く）。
-  tt::SearchResult StoreResolveMateSearchResult(const Node& n, const tt::SearchResult& result);
 
   /// ResolveMate 中の `LocalExpansion` 用に、通常 TT 結果へ保護済み証明を重ねる。
   static tt::SearchResult ApplyMateResolutionOverlay(const void* self,
@@ -546,45 +399,6 @@ class alignas(64) SearchCore final : public PvCorePort {
                                                    Move move,
                                                    MateLen len,
                                                    const tt::RetrieveResult& retrieved);
-
-  /// TT の entry から PV 用の値を選ぶ。
-  /// protected は手数と駒余りが同じ entry の tie-break に使う。
-  std::optional<LookupEntry> LookupBestEntry(const Node& n, bool resolved_from_protection = true) const override;
-
-  /// `move` 後の局面について、局面を進めずに TT の entry から PV 用の値を選ぶ。
-  /// protected は手数と駒余りが同じ entry の tie-break に使う。
-  std::optional<LookupEntry> LookupBestEntryAfter(const Node& n,
-                                                  Move move,
-                                                  bool resolved_from_protection = true) const override;
-  /// `move` 後の局面と同じ持駒の詰みの entry が、今のPV保護世代で保護されているか。
-  bool HasExactProtectedProofAfter(const Node& n, Move move) const override;
-
-  /// `move` 後について、同一持駒の保護済み証明だけを返す。
-  std::optional<LookupEntry> LookupProtectedEntryAfter(const Node& n, Move move) const override;
-  /// `LookupProtectedEntryAfter` のうち、TT と完成証明書だけを見る部分。
-  std::optional<LookupEntry> LookupProtectedEntryAfterInTt(const Node& n, Move move) const;
-  /// 完成済みentryに隠れた短い保護proofを記録する。`result` は直前に `n` へ保存した値。
-  void RecordHiddenShortProof(const Node& n, const tt::SearchResult& result);
-  /// `board_key`・`current_hand` に使える、記録済みの最短の隠れた保護proofを返す。
-  std::optional<LookupEntry> LookupHiddenShortProof(Key board_key, Hand current_hand) const override;
-
-  /// 現在局面から、指定手数の完成済み PV 鎖だけを参照する。
-  std::optional<LookupEntry> LookupCompletePvEntry(const Node& n, MateLen len, bool exact_len = true) const override;
-
-  /// 現在の持駒で使え、今のPV保護世代で保護された詰みの entry を、TT の取得結果に対応付けて取得する。
-  std::optional<LookupEntry> LookupProtectedResolveMateEntry(const Node& n,
-                                                             const tt::SearchResult& result,
-                                                             MateLen max_len) const override;
-
-  /// 診断・root無駄合判定用の候補の値を、千日手の判定、保護済みの証明、完成した証明書で上書きする。
-  void LookupResolveCandidatesFromTt(Node& n,
-                                     std::vector<ResolveCandidate>& candidates,
-                                     PvConstructionSession& session) override;
-
-  bool SearchAndUpdateCandidates(Node& n,
-                                 std::vector<ResolveCandidate>& candidates,
-                                 MateLen child_max_len,
-                                 PvConstructionSession& session) override;
 
   std::optional<MateShortening> RepairSelectedAndComparison(Node& n,
                                                             const ResolveCandidate& selected,
@@ -673,27 +487,22 @@ class alignas(64) SearchCore final : public PvCorePort {
                                  MateLen len,
                                  PvConstructionSession& session,
                                  TimePoint& stage_start_time,
-                                 std::uint64_t& stage_start_nodes);
+                                 std::uint64_t& stage_start_nodes) override;
 
-  // KomoringHeights が所有する参照。
-  RootMoves& root_moves_;
   InterpositionStage interposition_{*this};
   ResolveStage resolve_{*this, interposition_};
   ShortenStage shorten_{*this, interposition_};
   CertifiedStage certified_{*this, interposition_};
+  DisplayStage display_{*this, interposition_};
+  RefineStage refine_{*this, resolve_, shorten_, display_};
 
   bool is_main_thread_;
   bool is_gc_thread_;
   bool explore_to_len_{false};  ///< `SearchWithinNodes` の `explore_to_len`
-  /// メモ定義の打合の判定で手順を作り直している間か。保持した完成証拠は通常の打合の判定で作ったものなので使わない。
-  bool memo_exact_probe_running_{false};
   bool keep_proven_on_gc_{false};
-  bool pre_pv_proof_shortened_{false};
   std::uint32_t pv_construction_iteration_;
-  std::uint32_t pv_iteration_extend_max_{kDefaultPvIterationExtendMax};
   std::uint32_t tca_reset_min_depth_{kDefaultTcaResetMinDepth};
   BusyTable* busy_table_{nullptr};  ///< 非所有。nullptr なら無効
-  bool enable_pv_length_first_{true};
   PvWorkBudget::Settings pv_quality_;
   DiagnosticSettings pv_diagnostics_;  ///< SearchParameterFileの診断設定
   PnDn legacy_observed_max_thpn_{0};   ///< `Snapshot::legacy_observed_max_thpn` の保管場所。探索では読まない。
@@ -721,6 +530,7 @@ inline std::unique_ptr<PvCorePort> SearchCore::MakeProbeCore(tt::TranspositionTa
 }
 static_assert(alignof(SearchCore) >= 64);
 static_assert(sizeof(SearchCore) % 64 == 0);
+static_assert(sizeof(SearchCore) <= PvMemoryBudget::kProbeCoreEstimate);
 
 /// `ConstructFailSafePv` に渡す、`core` で局面を展開して子の一覧を `use` に渡す callable。
 /// ORの手は自局面の pv_move を先に試すため、`OwnPvMove` と `ProvenLenAfter` も持つ。pv_move の先で証明の欠けた

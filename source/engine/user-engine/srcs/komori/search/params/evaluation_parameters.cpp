@@ -55,7 +55,7 @@ void InitEvaluationParameters(std::uint32_t thread_id) {
       auto& param = detail::tl_dfpn_plus_parameters.*(metadata.member);
       const auto& p = parameters.dfpn_prob[i];
       std::discrete_distribution<int> dist({p[0], p[1], p[2]});
-      const int delta = dist(mt) - 1;
+      const int delta = (dist(mt) - 1) * static_cast<int>(kPnDnStep);
       const auto new_val = static_cast<std::int64_t>(param) + delta;
       param = static_cast<PnDn>(std::clamp<std::int64_t>(new_val, kMinSafeInitialPnDn, kMaxSafeInitialPnDn));
     }

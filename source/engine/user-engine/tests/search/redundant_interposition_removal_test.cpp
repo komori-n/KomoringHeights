@@ -108,5 +108,35 @@ TEST(RemoveRedundantInterpositionsTest, ReportsInvalidDropRemoval) {
   EXPECT_FALSE(Contains(candidates, 1));
 }
 
+TEST(RemoveRedundantInterpositionsTest, AirDropUsesKeptAdjacentDropLength) {
+  // valid_len = 4。玉の隣の無効合(上界 12 > 4+3)は残り、その手数 10 が空中の合の基準 A になる。
+  auto adjacent = MakeInvalid(2, 0, 12);
+  adjacent.lookup.len = MateLen{9};
+  adjacent.adjacent_drop = true;
+  auto air = MakeInvalid(3, 0, 12);
+  air.lookup.len = MateLen{11};
+  air.air_drop = true;
+  auto ground = MakeInvalid(4, 0, 12);
+  ground.lookup.len = MateLen{11};
+  std::vector<ResolveCandidate> candidates{MakeValid(1, 3), adjacent, air, ground};
+  RemoveRedundantInterpositions(candidates);
+  EXPECT_TRUE(Contains(candidates, 2));
+  EXPECT_FALSE(Contains(candidates, 3));
+  EXPECT_TRUE(Contains(candidates, 4));
+}
+
+TEST(RemoveRedundantInterpositionsTest, RemovedAdjacentDropDoesNotRaiseAirBase) {
+  auto adjacent = MakeInvalid(2, 0, 6);
+  adjacent.lookup.len = MateLen{9};
+  adjacent.adjacent_drop = true;
+  auto air = MakeInvalid(3, 0, 12);
+  air.lookup.len = MateLen{11};
+  air.air_drop = true;
+  std::vector<ResolveCandidate> candidates{MakeValid(1, 3), adjacent, air};
+  RemoveRedundantInterpositions(candidates);
+  EXPECT_FALSE(Contains(candidates, 2));
+  EXPECT_TRUE(Contains(candidates, 3));
+}
+
 }  // namespace
 }  // namespace komori::search

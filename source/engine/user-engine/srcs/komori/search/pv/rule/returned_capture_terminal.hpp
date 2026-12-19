@@ -20,12 +20,6 @@ struct ReturnedCaptureTerminalStats {
   bool other_capture{};
 };
 
-// 版1の分類でinvalidになり得る打合だけを受ける。仮想比較は後で全件検査する。
-// 玉方の利きがある遠い打合も仮想捕獲で無効合になりうるので、合駒の打合はすべて受ける。
-inline bool ReturnedCaptureCanBeInvalid(const Node& n, Move drop) {
-  return InterpositionDistanceFromKing(n, drop).has_value();
-}
-
 // 同じ合法捕獲について、捕獲駒を玉方に返した後も strict終端であることを検査する。
 template <typename Step>
 inline bool HasReturnedImmediateCapture(Node& n,
@@ -47,8 +41,7 @@ inline bool HasReturnedImmediateCapture(Node& n,
     if (!step() || !n.Pos().in_check() || MoveList<LEGAL_ALL>{n.Pos()}.size() != 0) {
       continue;
     }
-    n.Pos().steal_hand(captured);
-    const auto restore = Defer([&] { n.Pos().give_hand(captured); });
+    const auto restore = StealHandScoped(n, captured);
     if (!n.RepetitionStartOrInferior() && step() && n.Pos().in_check() && MoveList<LEGAL_ALL>{n.Pos()}.size() == 0) {
       stats.other_capture = stats.other_capture || from_sq(capture) != checker;
       return true;
@@ -77,8 +70,8 @@ inline std::optional<unsigned> ReadReturnedCaptureChild(Node& n,
     return std::nullopt;
   }
   for (const Move evasion : evasions) {
-    if (!step() || !is_drop(evasion) || !IsInterposition(n, evasion) || !ReturnedCaptureCanBeInvalid(n, evasion) ||
-        n.RepetitionStartOrInferiorAfter(evasion)) {
+    if (!step() || !is_drop(evasion) || !IsInterposition(n, evasion) ||
+        ClassifyDropInvalidity(n, evasion) == DropInvalidity::kNever || n.RepetitionStartOrInferiorAfter(evasion)) {
       return std::nullopt;
     }
     ++stats.evasions;
@@ -157,7 +150,8 @@ inline bool ReadReturnedMateAs(ReturnedMateKind<ReturnedMateRead::kCaptureTreeTe
   if (!checker) {
     return false;
   }
-  const auto type = type_of(n.Pos().piece_on(*checker));
+  const Square checker_sq = *checker;
+  const auto type = type_of(n.Pos().piece_on(checker_sq));
   if (type != ROOK && type != DRAGON && type != BISHOP && type != HORSE && type != LANCE) {
     return false;
   }
@@ -168,8 +162,8 @@ inline bool ReadReturnedMateAs(ReturnedMateKind<ReturnedMateRead::kCaptureTreeTe
   ReturnedCaptureTerminalStats complete;
   ++complete.states;
   for (const Move evasion : evasions) {
-    if (!step() || !is_drop(evasion) || !IsInterposition(n, evasion) || !ReturnedCaptureCanBeInvalid(n, evasion) ||
-        n.RepetitionStartOrInferiorAfter(evasion)) {
+    if (!step() || !is_drop(evasion) || !IsInterposition(n, evasion) ||
+        ClassifyDropInvalidity(n, evasion) == DropInvalidity::kNever || n.RepetitionStartOrInferiorAfter(evasion)) {
       return false;
     }
     ++complete.evasions;
@@ -194,13 +188,12 @@ inline bool ReadReturnedMateAs(ReturnedMateKind<ReturnedMateRead::kCaptureTreeTe
       if (!actual || (*actual == 2 && shorter_mate)) {
         continue;
       }
-      n.Pos().steal_hand(captured);
-      const auto restore = Defer([&] { n.Pos().give_hand(captured); });
+      const auto restore = StealHandScoped(n, captured);
       const auto returned = ReadReturnedCaptureChild(n, step, candidate);
       if (returned && *actual == *returned) {
         complete.states += candidate.states;
         complete.evasions += candidate.evasions;
-        complete.other_capture = complete.other_capture || candidate.other_capture || from_sq(capture) != *checker;
+        complete.other_capture = complete.other_capture || candidate.other_capture || from_sq(capture) != checker_sq;
         found = true;
         break;
       }

@@ -965,7 +965,7 @@ TEST_F(PvInterpositionCertificateTest, FiniteAdjustedRuleStopAndReadExhaustionKe
   ASSERT_TRUE(core_.Certified().ReadFinitePvVirtualProof(*n_, MateLen{5}, kAlwaysTrue, 250, 50000, read_limit, capped,
                                                          &tt_, nullptr, MateLen::Zero()));
   EXPECT_FALSE(capped.rule_certificate);
-  EXPECT_TRUE(capped.certificate_read_limit_hit);
+  EXPECT_TRUE(capped.stops.Has(PvStopReason::kCertificateReads));
   EXPECT_STREQ(capped.certificate_capacity_reason, "virtual_rule_read_limit");
   EXPECT_LE(capped.certificate_reads, read_limit);
   EXPECT_EQ(detail::InterpositionProofContext(*n_), context);
@@ -1411,7 +1411,7 @@ class PvFarCaptureTest : public PvInterpositionCertificateTest {
 
 TEST_F(PvFarCaptureTest, NativeRuleRemovesStaticInvalidRowOnBatch) {
   const auto& row = evidence_.candidates[index_];
-  ASSERT_TRUE(detail::IsStaticInvalidPvInterposition(row));
+  ASSERT_EQ(detail::ClassifyPvInterpositionDrop(row), detail::DropInvalidity::kStatic);
   ASSERT_NE(row.actual_child->Selected(), capture_);  // 実子の選択辺には捕獲がない。
   EXPECT_FALSE(row.removed);
   EXPECT_FALSE(detail::FixedCaptureInterpositionBranchUpper(row));

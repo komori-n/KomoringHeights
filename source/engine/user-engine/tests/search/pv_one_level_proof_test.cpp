@@ -283,8 +283,7 @@ TEST_F(PvOneLevelProofTest, FixedHighSupportDoesNotStartUnhelpfulAcquisition) {
     return std::nullopt;
   };
   const auto max_len = baseline_->rule_upper - 1;
-  EXPECT_EQ(ReadOneLevelOwnedPvRule(*n_, root, baseline_, max_len, budget, status, unknown, sizeof(SearchCore)),
-            baseline_);
+  EXPECT_EQ(ReadOneLevelOwnedPvRule(*n_, root, baseline_, max_len, budget, status, unknown), baseline_);
   EXPECT_EQ(calls, 0U);  // 固定支持自体がmax_len超過。無益なV取得を開始しない。
   EXPECT_EQ(status.requests, 0U);
   EXPECT_STREQ(status.reason, "no_eligible_completed_native");
@@ -365,16 +364,12 @@ TEST_F(PvOneLevelProofTest, EligibleRequestUnknownAttemptsOnceAndCannotRetry) {
     EXPECT_NE(request.native_proof, actual->root);
     return std::nullopt;
   };
-  EXPECT_EQ(
-      ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, unknown, sizeof(SearchCore)),
-      previous);
+  EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, unknown), previous);
   ASSERT_EQ(calls, 1U) << status.reason;
   ASSERT_TRUE(status.attempted);
   ASSERT_EQ(status.requests, 1U);
   EXPECT_TRUE(status.context_restored);
-  EXPECT_EQ(
-      ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, unknown, sizeof(SearchCore)),
-      previous);
+  EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, unknown), previous);
   EXPECT_EQ(calls, 1U);
 }
 
@@ -402,9 +397,7 @@ TEST_F(PvOneLevelProofTest, EligibleRequestReservesFinalizationBeforeWorkAndKeep
       fill = owner_->Remaining() - PvMemoryBudget::kNestedAuxiliary;
       ASSERT_TRUE(owner_->Reserve(fill));
     }
-    EXPECT_EQ(
-        ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, never, sizeof(SearchCore)),
-        previous);
+    EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, never), previous);
     ASSERT_EQ(status.requests, 1U) << status.reason;
     EXPECT_FALSE(status.attempted);
     EXPECT_EQ(calls, 0U);
@@ -440,8 +433,7 @@ TEST_F(PvOneLevelProofTest, CompleteVRecomposesWholeRootAndIndependentlyVerifies
     }
     return PvVirtualCaptureEvidence{request.capture, request.native_proof, proof->root, proof->root->Update().len};
   };
-  const auto result =
-      ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, acquire, sizeof(SearchCore));
+  const auto result = ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, acquire);
   ASSERT_TRUE(status.evidence_ready) << status.reason;
   ASSERT_GT(status.provider_hits, 0U);
   ASSERT_TRUE(status.verified) << status.reason;
@@ -486,9 +478,7 @@ TEST_F(PvOneLevelProofTest, CompleteVButRootAboveGoalOrIndependentVerifyStopKeep
       }
       return PvVirtualCaptureEvidence{request.capture, request.native_proof, proof->root, proof->root->Update().len};
     };
-    EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, acquire,
-                                      sizeof(SearchCore)),
-              previous);
+    EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, acquire), previous);
     ASSERT_TRUE(status.evidence_ready) << status.reason;
     EXPECT_GT(status.provider_hits, 0U);
     EXPECT_FALSE(status.improved);
@@ -566,8 +556,7 @@ TEST_F(PvOneLevelProofTest, TiedMaxMultipleRequestsCompleteBeforeWholeRootCertif
     }
     return PvVirtualCaptureEvidence{request.capture, request.native_proof, proof->root, proof->root->Update().len};
   };
-  const auto result = ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, acquire,
-                                              sizeof(SearchCore), 4);
+  const auto result = ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, acquire, 4);
   ASSERT_EQ(calls, 4U) << status.reason;
   ASSERT_TRUE(status.improved) << status.reason;
   EXPECT_EQ(status.max_ties, 4U);
@@ -623,8 +612,7 @@ TEST_F(PvOneLevelProofTest, TiedMaxPartialFailureStopOwnershipAndFinalVerifyKeep
       return PvVirtualCaptureEvidence{request.capture, failure == 3 ? actual->root : request.native_proof, proof->root,
                                       proof->root->Update().len};
     };
-    EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, acquire,
-                                      sizeof(SearchCore), 4),
+    EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, acquire, 4),
               previous);
     ASSERT_EQ(calls, 2U) << status.reason;
     EXPECT_FALSE(status.improved);
@@ -663,8 +651,7 @@ TEST_F(PvOneLevelProofTest, TiedMaxReserveRefusalInvalidLimitAndTooManyTiesNever
     PvOneLevelBudget budget{kAlwaysTrue, [] { return 0U; }, [] { return 0U; }, 250, failure == 2 ? 200ULL : 50000ULL,
                             16384};
     const auto limit = failure == 0 ? 0U : failure == 1 ? 5U : failure == 3 ? 2U : 4U;
-    EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, never,
-                                      sizeof(SearchCore), limit),
+    EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, never, limit),
               previous);
     EXPECT_EQ(calls, 0U);
     EXPECT_FALSE(status.improved);
@@ -899,9 +886,7 @@ TEST_F(PvOneLevelProofTest, FourRequestsOwnerReservationRefusalPreservesOldOwned
     ++calls;
     return std::nullopt;
   };
-  EXPECT_EQ(
-      ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, never, sizeof(SearchCore), 4),
-      previous);
+  EXPECT_EQ(ReadOneLevelOwnedPvRule(*fixed, actual->root, previous, MateLen{2}, budget, status, never, 4), previous);
   EXPECT_EQ(status.requests, 4U);
   EXPECT_FALSE(status.attempted);
   EXPECT_EQ(calls, 0U);

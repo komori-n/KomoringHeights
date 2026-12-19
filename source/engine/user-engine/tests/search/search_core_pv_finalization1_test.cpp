@@ -185,12 +185,12 @@ TEST(PvInlineRecovery, ShortenedDefenseRetryRejectsHiddenErrors) {
   status.stop_hit = true;
   EXPECT_FALSE(CanRetryShortenedDefense(status, diagnostics));
   status.stop_hit = false;
-  status.read_limit_hit = true;
+  status.stops.Set(PvStopReason::kCertificateReads);
   EXPECT_FALSE(CanRetryShortenedDefense(status, diagnostics));
-  status.read_limit_hit = false;
-  status.logical_limit_hit = true;
+  status.stops.Set(PvStopReason::kCertificateReads, false);
+  status.stops.Set(PvStopReason::kCertificateLogical);
   EXPECT_FALSE(CanRetryShortenedDefense(status, diagnostics));
-  status.logical_limit_hit = false;
+  status.stops.Set(PvStopReason::kCertificateLogical, false);
   status.capacity_reason = "fresh_nodes";
   EXPECT_FALSE(CanRetryShortenedDefense(status, diagnostics));
   status.capacity_reason = "none";

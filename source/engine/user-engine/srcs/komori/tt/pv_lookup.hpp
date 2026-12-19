@@ -111,8 +111,8 @@ class PvLookup {
   }
 
   void VisitUnknown(const EntrySnapshot& entry, bool exact, bool superior) {
-    const PnDn pn = std::max<PnDn>(1, entry.Pn());
-    const PnDn dn = std::max<PnDn>(1, entry.Dn());
+    const PnDn pn = std::max<PnDn>(kPnDnStep, entry.Pn());
+    const PnDn dn = std::max<PnDn>(kPnDnStep, entry.Dn());
     // 優等持駒の未確定は dn だけ、劣等持駒の未確定は pn だけを借りる。
     if (!superior) {
       unknown_pn_ = std::max(unknown_pn_, pn);
@@ -152,8 +152,8 @@ class PvLookup {
   std::optional<PvLookupResult> inferior_disproven_;
   std::optional<PvLookupResult> exact_disproven_;
   std::optional<PvLookupResult> exact_unknown_;
-  PnDn unknown_pn_{1};
-  PnDn unknown_dn_{1};
+  PnDn unknown_pn_{kPnDnStep};
+  PnDn unknown_dn_{kPnDnStep};
   bool saw_unknown_{false};
 };
 

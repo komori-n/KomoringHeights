@@ -24,7 +24,9 @@
 #include "komori/search/expansion/expansion_evaluator.hpp"
 #include "komori/search/expansion/local_expansion.hpp"
 #include "komori/search/expansion/search_thresholds.hpp"
+#include "komori/search/pv/budget/stop_reason.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
+#include "komori/search/pv/memo_exact_shortest_memo.hpp"
 #include "komori/search/pv/resolve/resolve_candidate.hpp"
 #include "komori/search/pv/types/repair_state.hpp"
 #include "komori/search/pv/types/witness_helpers.hpp"
@@ -123,14 +125,15 @@ struct NoBudgetPolicy {
 };
 
 inline PnDn IncrementPnDn(PnDn value) {
-  if (value >= kInfinitePnDn - 1) {
+  if (value >= kInfinitePnDn - kPnDnStep) {
     return kInfinitePnDn;
   }
-  return value + 1;
+  return value + kPnDnStep;
 }
 
-/// 未解決の子の pn を1だけ超えるしきい値。初期値に単位の半分があり pn は単位の倍数とは限らないので、子の pn が
-/// 今の値を超えた所で止まる最小の幅として、単位でなく 1 を足す。`probe_thpn_max` が 0 なら既存の証明だけを使う。
+/// 未解決の子の pn を1刻みだけ超えるしきい値。初期値に単位の半分があり pn は単位の倍数とは限らないので、子の pn が
+/// 今の値を超えた所で止まる最小の幅として、単位でなく `kPnDnStep` を足す。`probe_thpn_max` が 0
+/// なら既存の証明だけを使う。
 inline PnDn CalcProbeThpn(PnDn pn, PnDn probe_thpn_max) {
   return IncrementPnDn(std::min(pn, probe_thpn_max));
 }
@@ -271,20 +274,15 @@ struct CertifiedRepairProbeContext {
   const std::function<bool(std::size_t)>* consume_many{nullptr};  // consume のk回一括版。同じ停止意味論。
 };
 
-// 全幅探索で捕獲後の詰みが見つからないとき、厳密探索がTTの上界を超えて読む手数。
+// 返却則の打合の判定で、玉方の局面の値を TT の応手の手数の上界を超えて読む手数。
 constexpr int kMemoExactProbeBeyondTtPlies = 4;
-// 根の反復の前に表示候補を探す、メモ定義の最短手数。表示候補の探索で最も浅い手数に合わせる。
-constexpr int kMemoShortDisplayLen = 5;
 // 根の手をメモ定義の厳密探索の手に固定した表示候補の探索で調べる、最長の手数と手順の数の上限。
 constexpr std::size_t kMaxMemoForcedDisplayLen = 11;
-// 根の確認で airsqv を広い上限(読みは kPvLargeStageLimit)で読み直すときの探索器の TT の領域。
-// short1000 rank 776 は 535 万読み・78 MB で読み切る。
-constexpr std::uint64_t kMemoRootCheckTableBytes = 128ULL * 1024 * 1024;
 // メモ定義の反復で手順が縮んだ間と、根がメモ定義の手数に届かない間に足す反復の上限。
 constexpr std::uint32_t kMemoExactProbeExtraIterations = 2;
 // 手順構築の前の短い証明の探索で根の証明が縮んだときの上限。
 constexpr std::uint32_t kMemoExactProbeExtraIterationsAfterPrePvProof = 6;
-// 根の手ごとの構築で反復を足す、手順とメモ定義の手数の差の上限。
+// 根の手ごとの構築で反復を足す、手順と返却則の手数の差の上限。
 constexpr int kMemoExactProbeMaxRootMoveGap = 4;
 // 有限探索が長い証明を返したときに、捕獲後局面を短縮する1回の ShortenMate 呼出数上限。
 constexpr std::uint64_t kCaptureFreeShortenCallLimit = 1024;
@@ -431,6 +429,8 @@ struct ShortenStageState {
   // 目標より大きく長い旧証明を再帰して目標に届かなかった子局面(盤面・OR側持駒・旧証明長)と、届かなかった最長の目標。
   // 保護印を付けずに保存するので、同じ再帰の繰り返しをこの記録で省く。
   std::map<std::tuple<Key, std::uint32_t, std::uint16_t>, std::uint16_t> far_longer_proof_failures;
+  // 大きく長い旧証明を持つ子を目標の手数上限で読み直して届かなかった記録。鍵と値は far_longer_proof_failures と同じ。
+  std::map<std::tuple<Key, std::uint32_t, std::uint16_t>, std::uint16_t> far_longer_reprobe_failures;
   /// 仮想捕獲の有限探索を試した (ANDの局面key, 打つ升, 目標手数)。同じ試行は一度だけ行う。
   std::unordered_set<std::uint64_t> virtual_capture_probes;
 };
@@ -527,34 +527,32 @@ struct MemoExactRootState {
   int checked_len{0};
   /// `checked_len` 手の手順にメモ定義の反復を足すか。
   bool probe_needed{false};
-  /// 根のメモ定義の手数。厳密探索が最短を確定すればその手数、手順より短い詰みがないと確かめれば手順の手数。0は未確認。
+  /// 根の返却則の最短手数。読み切れれば最短の手数、手順より短い詰みがないと確かめれば手順の手数。0は未確認。
   int root_len{0};
-  /// 厳密探索が `root_len` 手の詰みで選んだ根の手。根の手順より短い詰みを見つけたときだけ持つ。
-  Move root_move{MOVE_NONE};
-  /// 旧メモ定義では根の手順より短い詰みが無いが、広い上限の airsqv で短く詰むと読めた手数と、その手数以内の根の手
-  /// (厳密探索の選んだ手が先頭)。0 は無し。強制表示が先頭から順に試す。
-  int airsq_len{0};
-  std::vector<Move> airsq_root_moves;
-  /// `root_len` が airsqv で確定した手数でなく、旧メモ定義の最短手順から立てた目安か。
-  bool root_hint{false};
+  /// 返却則で根の手順より短く詰むと読めた手数と、その手数以内の根の手(厳密探索の選んだ手が先頭)。0 は無し。
+  /// 強制表示が先頭から順に試す。
+  int retsq_len{0};
+  std::vector<Move> retsq_root_moves;
   /// メモ定義の反復を始める前に、根の手の強制表示が見つけた `root_len` 手の手順と駒余り。
   std::optional<MovesFromRoot> forced_display;
   PieceCount forced_display_unused{0};
-  /// 根の別の手が並ぶ収束判定で、メモ定義のより短い詰みの有無を調べた手順の手数。0は未確認。
+  /// 根の別の手が並ぶ収束判定で、返却則のより短い詰みの有無を調べた手順の手数。0は未確認。
   int tied_root_checked_len{0};
   /// `tied_root_checked_len` 手より短い詰みがないと読み切れたか。
   bool tied_root_no_shorter{false};
+  /// 未決の打合が無い根で、根の手の強制表示を試して見つからなかった手順の手数。0は未確認。
+  int root_only_checked_len{0};
 };
 
 /// PV の改善反復(`RefinePvConstruction`)と、その段を止める `ShouldStop` だけが使う状態。
 struct RefinementLoopState {
   bool strict_zero_shortened{false};  // 初期候補から検証済みのstrict・余り0短縮を採用済み。
-  // 改善反復中に calls 上限へ到達した事実。表示用予約の差し戻しで上限が増えても保持する。
-  bool certified_repair_calls_limit_hit{};
   bool deferred_frontier_yield_ready{false};
   bool deferred_frontier_yielded{false};
   std::optional<std::uint64_t> shorten_reconstruct_node_end;
   bool certified_frontier_reconstruct_due{false};
+  /// 改善反復を1段以上行い、最後の段で選んだ手順の手数も駒余りも変わらなかったか。
+  bool last_iteration_settled{false};
 };
 
 struct PvConstructionSession {
@@ -579,6 +577,8 @@ struct PvConstructionSession {
   bool root_construction{false};
   // 初回PVを基準にした根の改善(ImproveRootPv)の構築か。
   bool root_improvement{false};
+  // 根の改善で、子の証明を短縮し直さない根の手(`PvConstructionRequest::settled_root_move`)。
+  Move settled_root_move{MOVE_NONE};
   // 根の手順構築で、PV上の節点からPV外へ降りたときに合駒の分類probeを行う最深の深さ。-1 なら行わない。
   int off_pv_interposition_probe_depth{-1};
   PvSelectedRepairFrontier certified_frontier;
@@ -588,11 +588,12 @@ struct PvConstructionSession {
   // witness 要求、OR 局面か)。TT 読み直しの失敗記録は経路と epoch に依存して再利用されないので、経路に依らず記録する。
   // 合流の多い木で同じ子への失敗する読み直しを経路ごとに繰り返すと、読み直しの数が経路の数だけ増えるため。
   std::set<std::tuple<Key, std::uint64_t, MateLen, bool, bool>> tt_witness_through_failures;
-  bool repetition_or_stage_limit_hit{false};
+  /// 上限に達した理由。`kCertifiedRepairCalls` は改善反復中に calls 上限へ達した事実で、表示用予約の差し戻しで
+  /// 上限が増えても保持する。
+  PvStopReasons stops;
   std::optional<PvWorkBudget::Share> shorten_slice;
   // 通常経路を変えずに候補のnode/callだけを監視する。未完成結果は中断扱いにする。
   std::optional<PvWorkBudget::Share> shorten_pending_slice;
-  bool shorten_slice_limit_hit{false};
   // root短縮後だけ。finalization_nodesと同値から派生するが、監査枠と共有するledgerではない。
   // post_adoption_extra_shorten+監査は別々にglobal pv_nodesを消費し、既存shorten_calls上限も維持する。
   PvWorkBudget::ExtraShorten post_adoption_extra_shorten;
@@ -607,13 +608,12 @@ struct PvConstructionSession {
   /// 根の構築の根で、旧証明の再帰が根の手の証明を縮めた累計。選択が変わらない段の進展を収束判定へ伝える。
   std::uint64_t shortened_root_move_proofs{0};
   std::uint64_t resolve_mate_call_limit{std::numeric_limits<std::uint64_t>::max()};
-  bool resolve_mate_limit_hit{false};
   std::uint64_t tt_witness_read_limit{std::numeric_limits<std::uint64_t>::max()};
-  bool tt_witness_limit_hit{false};
   bool Consume();
   bool ShouldStop();
   bool TtWitnessReadsExhausted() const { return stats.tt_witness_read_calls >= tt_witness_read_limit; }
   bool ResolveMateCallsExhausted() const { return stats.or_calls + stats.and_calls >= resolve_mate_call_limit; }
+  bool ResolveLimitHit() const { return stops.HasAny(PvStopReason::kResolveMateCalls, PvStopReason::kTtWitnessReads); }
 
   /// resolve_mate_call_limit と tt_witness_read_limit を局所的に差し替え、破棄時に戻す RAII scope。
   class ScopedResolveLimits {
@@ -630,11 +630,11 @@ struct PvConstructionSession {
    private:
     PvConstructionSession& session_;
     std::uint64_t previous_call_limit_, previous_read_limit_;
-    bool previous_call_hit_, previous_read_hit_;
+    PvStopReasons previous_stops_;
     HitPolicy hit_policy_;
   };
 
-  /// shorten_slice / shorten_pending_slice / shorten_slice_limit_hit を局所的に差し替え、破棄時に戻す RAII scope。
+  /// shorten_slice / shorten_pending_slice / `kShortenSlice` を局所的に差し替え、破棄時に戻す RAII scope。
   class ScopedShortenSlice {
    public:
     ScopedShortenSlice(PvConstructionSession& session,
@@ -648,7 +648,7 @@ struct PvConstructionSession {
    private:
     PvConstructionSession* session_;
     std::optional<PvWorkBudget::Share> previous_slice_, previous_pending_;
-    bool previous_limit_hit_;
+    bool previous_slice_stopped_;
   };
   std::uint64_t tt_witness_epoch{};
   std::shared_ptr<const PvRepairScope> repair_scope;
@@ -679,7 +679,6 @@ struct PvConstructionSession {
   bool witness_reconstruct_ready{false};
   bool witness_reconstruct_due{false};
   bool shorten_budget_active{false};
-  bool shorten_limit_hit{false};
   // 段の ShortenMate を始めた節点の深さ。段の外では -1。
   int shorten_root_depth{-1};
   // 予約で止まった ShortenMate が根で出した短い提案の手数。shorten の結果には残らないので、
@@ -694,25 +693,26 @@ struct PvConstructionSession {
   std::unordered_set<CompleteChainReadKey, CompleteChainReadKeyHash> complete_chain_failures;
   /// 上の確認を試した (ANDの局面key, 打合, 捕獲, 目標手数)。同じ試行は一度だけ行う。
   std::unordered_set<std::uint64_t> capture_dependence_probes;
-  /// メモ定義の厳密探索で無効合と確かめた (ANDの局面key, 打合, 捕獲) の捕獲後の手数。
-  std::unordered_map<std::uint64_t, std::uint32_t> memo_invalid_capture_len;
-  /// 同じ厳密探索で有効合と確かめた打合の捕獲後の手数。
-  std::unordered_map<std::uint64_t, std::uint32_t> memo_valid_capture_len;
-  /// 同じ厳密探索で、取り駒を返した局面が合駒以外の最長の応手の手数以内に詰むと確かめた打合の、返した局面の手数。
-  std::unordered_map<std::uint64_t, std::uint32_t> memo_returned_capture_len;
-  /// 仮想捕獲で有効合とした打合のうち、メモ定義で無効合と確かめた (ANDの局面key, 打合) の捕獲と捕獲後の手数。
-  std::unordered_map<std::uint64_t, std::pair<Move, std::uint32_t>> memo_beyond_invalid_drops;
-  /// 上の判定を試した (ANDの局面key, 打合, 地平)。同じ判定は一度だけ行う。
-  std::unordered_set<std::uint64_t> memo_beyond_probes;
-  /// 上の判定で捕獲後の詰みを探す地平(根からの手数)。0なら判定しない。
-  int memo_capture_mate_horizon{0};
+  /// 返却則で無駄合と読んだ (ANDの局面key, 打合) の捕獲と、玉方の局面の返却則の値。
+  std::unordered_map<std::uint64_t, std::pair<Move, std::uint32_t>> retsq_futile_drops;
+  /// 返却則で残しても手数を延ばさないと読んだ (ANDの局面key, 打合) の、玉方の局面の返却則の値。
+  std::unordered_map<std::uint64_t, std::uint32_t> retsq_kept_drop_len;
+  /// 無駄合の基準の有効応手を縮めた (ANDの局面key, 応手, 目標手数) と、その証明。保護された上界を読む経路にも使う。
+  std::unordered_map<std::uint64_t, LookupEntry> valid_reply_tightened;
+  /// 上の読みで縮まなかった (ANDの局面key, 応手, 目標手数)。同じ読みは一度だけ行う。
+  std::unordered_set<std::uint64_t> valid_reply_tighten_failures;
+  /// 局面keyごとの返却則の最短手数の読み。無駄合の基準と捕獲後の上界の締め直しで使う。読みの上限が
+  /// kPvProbeLimit でない読みの尽きた段は、局面keyに上限を混ぜた key に置く。
+  std::unordered_map<std::uint64_t, memo_exact::ShortestMemo> retsq_shortest;
+  /// 仮想捕獲で有効合とした打合も返却則で判定するか。根の冗長な合の除去で使う。
+  bool retsq_judge_virtual_valid_drops{false};
   std::uint64_t memo_exact_reads{0};
+  /// 初回の ResolveMate の間だけ true。
+  bool initial_resolve{false};
   /// 上の厳密探索を使うか。通常の反復が終わった後の反復だけで使う(RefinePvConstruction)。
   bool memo_exact_probe_active{false};
   /// 上の厳密探索で判定し得る打合を見つけたか。なければメモ定義の反復を省く。
   bool memo_exact_probe_undecided_drop{false};
-  /// 打合の判定に使う規則。根の airsqv の判定を読み切れず目安も立たなければ、旧メモ定義に戻す。
-  memo_exact::Rule memo_exact_rule{memo_exact::Rule::kAirSqValid};
   ShortenStageState shorten;
   ResolveMateStageState resolve;
   WitnessStageState witness;
@@ -827,6 +827,52 @@ struct RefinementEntryState {
   bool& continuation_active;
 };
 
+/// 手順構築の終了の理由。`kh_pv_quality` の `exit` へは `PvExitReasonName` の名前で出す。
+enum class PvExitReason : std::uint8_t {
+  kNoRefinement,
+  kIterationLimit,
+  kRefinementGoal,
+  kFinalizedBeforeDeadline,
+  kFinalizationKeptValidatedFallback,
+  kShortenFailedWithFallback,
+  kResolveMateFailedOrBudgetWithFallback,
+  kAlternativesIncomplete,
+  kUnchangedSelection,
+  kRepeatedFrontier,
+  kPvMemoryCap,
+  kStop,
+};
+
+constexpr const char* PvExitReasonName(PvExitReason reason) {
+  switch (reason) {
+    case PvExitReason::kNoRefinement:
+      return "no_refinement";
+    case PvExitReason::kIterationLimit:
+      return "iteration_limit";
+    case PvExitReason::kRefinementGoal:
+      return "refinement_goal";
+    case PvExitReason::kFinalizedBeforeDeadline:
+      return "finalized_before_deadline";
+    case PvExitReason::kFinalizationKeptValidatedFallback:
+      return "finalization_kept_validated_fallback";
+    case PvExitReason::kShortenFailedWithFallback:
+      return "shorten_failed_with_fallback";
+    case PvExitReason::kResolveMateFailedOrBudgetWithFallback:
+      return "resolve_mate_failed_or_budget_with_fallback";
+    case PvExitReason::kAlternativesIncomplete:
+      return "alternatives_incomplete";
+    case PvExitReason::kUnchangedSelection:
+      return "unchanged_selection";
+    case PvExitReason::kRepeatedFrontier:
+      return "repeated_frontier";
+    case PvExitReason::kPvMemoryCap:
+      return "pv_memory_cap";
+    case PvExitReason::kStop:
+      return "stop";
+  }
+  return "unknown";
+}
+
 // ConstructPv の後半（refine と最終化）が使う局所変数への参照。変数の宣言と寿命は呼び出し元に残す。
 struct ConstructPvFrame {
   Node& n;
@@ -834,7 +880,7 @@ struct ConstructPvFrame {
   const PvConstructionOutputs& outputs;
   PvWorkBudget::Scope& work_scope;
   const bool& trace_enabled;
-  const char*& exit_reason;
+  PvExitReason& exit_reason;
   PvConstructionSession& session;
   std::uint64_t& display_reserved_calls;
   TimePoint& stage_start_time;
@@ -924,7 +970,7 @@ inline void NoteStoppedRootProposal(PvConstructionSession& session, MateLen len)
 }
 
 inline bool IsLocalSliceStopped(PvConstructionSession& session) {
-  return (session.shorten_slice || session.shorten_pending_slice || session.shorten_slice_limit_hit ||
+  return (session.shorten_slice || session.shorten_pending_slice || session.stops.Has(PvStopReason::kShortenSlice) ||
           PvWorkBudget::ExtraShorten::Active()) &&
          session.ShouldStop();
 }

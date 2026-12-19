@@ -28,6 +28,7 @@
 #include "komori/common/span.hpp"
 #include "komori/common/type_traits.hpp"
 #include "komori/search/pv/budget/memory_budget.hpp"
+#include "komori/search/pv/budget/stop_reason.hpp"
 #include "komori/search/pv/types/certificate.hpp"
 #include "komori/search/pv/types/fwd.hpp"
 #include "komori/search/pv/types/request_and_value.hpp"
@@ -215,7 +216,7 @@ struct CertifiedRepairProbeContext;  // search_core_internal.hpp
 /// 有限専有探索の結果。元履歴の全AND認証が成功した場合だけ再構築へ使う。
 struct CertifiedRepairProbe {
   std::unique_ptr<tt::TranspositionTable> table;
-  tt::SearchResult result{tt::SearchResult::MakeUnknown(1, 1, MateLen::Zero())};
+  tt::SearchResult result{tt::SearchResult::MakeUnknown(kPnDnStep, kPnDnStep, MateLen::Zero())};
   std::optional<PvProofCertificate> certificate;
   std::shared_ptr<const PvRuleProofNode> rule_certificate;  // Rと元Hを別の所有参照で維持。
   std::uint64_t rule_pool_remaining{}, rule_display_reserve{}, proof_reserved_bytes{};
@@ -223,7 +224,6 @@ struct CertifiedRepairProbe {
   std::uint64_t search_seed_hits{};
   std::uint64_t node_stop_limit{};
   MateLen actual_certificate_cap{MateLen::Zero()};
-  bool local_node_limit_hit{false};
   MateLen search_len{MateLen::Zero()};
   std::uint64_t validation_nodes{};
   std::uint64_t validation_ms{};
@@ -240,8 +240,8 @@ struct CertifiedRepairProbe {
   std::uint32_t stop_reason{};
   const char* certificate_reason{"not_proven"};
   const char* certificate_capacity_reason{"none"};
-  bool certificate_read_limit_hit{false};
-  bool certificate_logical_limit_hit{false};
+  /// 専有の探索本体の局面数(`kLocalNodes`)と、証明書の reader の上限(`kCertificateReads`、`kCertificateLogical`)。
+  PvStopReasons stops;
   bool certificate_stop_hit{false};
   PvWitnessContext certificate_failed_context{};
   std::uint64_t certificate_failed_logical_nodes{};
@@ -260,8 +260,7 @@ struct PvProofCertificateReadStatus {
   const char* reason{"unknown"};
   // 最初のguide拒否と、その後の代替探索による容量停止を分ける。
   const char* capacity_reason{"none"};
-  bool read_limit_hit{false};
-  bool logical_limit_hit{false};
+  PvStopReasons stops;
   bool stop_hit{false};
   std::uint64_t failed_logical_nodes{};
   std::uint64_t reads{};

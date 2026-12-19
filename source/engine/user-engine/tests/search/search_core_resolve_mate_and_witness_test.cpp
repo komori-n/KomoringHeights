@@ -864,7 +864,8 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, KeepsPvWhenSiblingTupleChangesDuring
   ASSERT_TRUE(pv.has_value());
   ASSERT_EQ(pv->size(), expected_pv_size);
   EXPECT_EQ(pv->front(), expected_first);
-  EXPECT_EQ(selected_unused, expected_unused);
+  // 基準より駒余りが少ない同手順の証明へ改善してよい。多い方へ落ちてはならない。
+  EXPECT_LE(selected_unused, expected_unused);
   EXPECT_LT(ResolveMateStageCounter(output, "resolve_mate_tt_witness_read_calls").value_or(100000), 100000U);
   EXPECT_EQ(ResolveMateStageCounter(output, "resolve_mate_tt_witness_budget_exhausted").value_or(1), 0U);
 }
@@ -1133,8 +1134,10 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, OptionalDuplicateCounterPreservesPro
     EXPECT_EQ(counted.fresh, skipped.fresh);
     EXPECT_EQ(counted.status.reads, skipped.status.reads);
     EXPECT_EQ(counted.status.context, skipped.status.context);
-    EXPECT_EQ(counted.status.read_limit_hit, skipped.status.read_limit_hit);
-    EXPECT_EQ(counted.status.logical_limit_hit, skipped.status.logical_limit_hit);
+    EXPECT_EQ(counted.status.stops.Has(PvStopReason::kCertificateReads),
+              skipped.status.stops.Has(PvStopReason::kCertificateReads));
+    EXPECT_EQ(counted.status.stops.Has(PvStopReason::kCertificateLogical),
+              skipped.status.stops.Has(PvStopReason::kCertificateLogical));
     EXPECT_EQ(counted.status.stop_hit, skipped.status.stop_hit);
     EXPECT_STREQ(counted.status.reason, skipped.status.reason);
     EXPECT_STREQ(counted.status.capacity_reason, skipped.status.capacity_reason);
@@ -1257,7 +1260,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, CompletedZeroUnusedGoalReuseAvoidsFr
                                              &bounded_fresh));
   EXPECT_EQ(bounded_fresh.fresh_certificate_nodes, 1U);
   EXPECT_STREQ(fresh_status.capacity_reason, "fresh_nodes");
-  EXPECT_FALSE(fresh_status.logical_limit_hit);
+  EXPECT_FALSE(fresh_status.stops.Has(PvStopReason::kCertificateLogical));
   EXPECT_EQ(diagnostic::PvFixture::TableDigest(tt_), digest);
 
   // 未達の有限目標は通常guideを隠さない。
@@ -2333,8 +2336,8 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, GuideUpperFailureKeepsLaterReadCapAn
   EXPECT_FALSE(
       ReadBoundedPvProofCertificate(*n, MateLen{1}, guide, kAlwaysTrue, std::nullopt, &status, &diagnostics, 2));
   EXPECT_STREQ(status.reason, "upper_cap");
-  EXPECT_TRUE(status.read_limit_hit);
-  EXPECT_FALSE(status.logical_limit_hit);
+  EXPECT_TRUE(status.stops.Has(PvStopReason::kCertificateReads));
+  EXPECT_FALSE(status.stops.Has(PvStopReason::kCertificateLogical));
   EXPECT_FALSE(status.stop_hit);
   std::uint64_t calls = 0;
   diagnostics.alternative_attempts = 0;
@@ -2342,7 +2345,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, GuideUpperFailureKeepsLaterReadCapAn
       *n, MateLen{1}, guide, [&] { return ++calls < 3; }, std::nullopt, &status, &diagnostics));
   EXPECT_STREQ(status.reason, "upper_cap");
   EXPECT_TRUE(status.stop_hit);
-  EXPECT_FALSE(status.read_limit_hit);
+  EXPECT_FALSE(status.stops.Has(PvStopReason::kCertificateReads));
 }
 
 TEST_F(SearchCoreResolveMateAndWitnessTest, PrivateSearchSeedRequiresCompletedRootHistoryAndStrictBoundary) {
@@ -2723,8 +2726,8 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, LocalRulePathReachesAncestorFinalPvO
   EXPECT_FALSE(physical) << physical_status.reason;
   EXPECT_STREQ(physical_status.reason, "upper_cap");
   EXPECT_FALSE(physical_status.stop_hit);
-  EXPECT_FALSE(physical_status.read_limit_hit);
-  EXPECT_FALSE(physical_status.logical_limit_hit);
+  EXPECT_FALSE(physical_status.stops.Has(PvStopReason::kCertificateReads));
+  EXPECT_FALSE(physical_status.stops.Has(PvStopReason::kCertificateLogical));
   EXPECT_GT(physical_status.reads, 0U);
 
   EXPECT_EQ(n.Pos().sfen(), before);

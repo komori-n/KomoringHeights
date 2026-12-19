@@ -328,8 +328,8 @@ class PvOrdinaryRuleResult {
   PvOrdinaryRuleResult() = default;
 
  private:
-  friend class SearchCore;
   friend class CertifiedStage;
+  friend class RefineStage;
   PvWitnessContext context_;
   NodeValue update_;
   PvNodePtr<const PvWitnessNode> witness_;

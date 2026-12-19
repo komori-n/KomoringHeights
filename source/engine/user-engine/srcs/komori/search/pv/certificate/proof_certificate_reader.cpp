@@ -85,7 +85,8 @@ bool HasCompletedPvProofRootContract(const Node& n,
 
 bool CanRetryShortenedDefense(const PvProofCertificateReadStatus& status,
                               const PvProofCertificateReadDiagnostics& diagnostics) {
-  if (status.stop_hit || status.read_limit_hit || status.logical_limit_hit || diagnostics.nonrecoverable_rejection ||
+  if (status.stop_hit || status.stops.Has(PvStopReason::kCertificateReads) ||
+      status.stops.Has(PvStopReason::kCertificateLogical) || diagnostics.nonrecoverable_rejection ||
       std::string_view{status.capacity_reason} != "none") {
     return false;
   }
@@ -196,7 +197,7 @@ struct BoundedProofReader {
       node_count += child.second->NodeCount();
     }
     if (node_count > node_limit) {
-      status.logical_limit_hit = true;
+      status.stops.Set(PvStopReason::kCertificateLogical);
       if (NoteCapacityReason("logical_nodes")) {
         status.failed_logical_nodes = node_count;
       }
@@ -237,7 +238,7 @@ struct BoundedProofReader {
     diagnostic_remaining = remaining;
     const auto restore_remaining = Defer([&] { diagnostic_remaining = previous_remaining; });
     if (reads >= node_limit) {
-      status.read_limit_hit = true;
+      status.stops.Set(PvStopReason::kCertificateReads);
       NoteCapacityReason("read_limit");
       return Reject("node_cap");
     }
@@ -408,8 +409,8 @@ struct BoundedProofReader {
   void RestoreStatusAfterTrial(const PvProofCertificateReadStatus& previous) {
     const auto observed = status;
     status = previous;
-    status.read_limit_hit = status.read_limit_hit || observed.read_limit_hit;
-    status.logical_limit_hit = status.logical_limit_hit || observed.logical_limit_hit;
+    status.stops.SetIf(PvStopReason::kCertificateReads, observed.stops.Has(PvStopReason::kCertificateReads));
+    status.stops.SetIf(PvStopReason::kCertificateLogical, observed.stops.Has(PvStopReason::kCertificateLogical));
     status.stop_hit = status.stop_hit || observed.stop_hit;
     if (status.capacity_reason == std::string_view{"none"}) {
       status.capacity_reason = observed.capacity_reason;
@@ -577,7 +578,7 @@ struct BoundedProofReader {
         return recovered;
       }
       RestoreStatusAfterTrial(previous_status);
-      if (status.read_limit_hit || status.logical_limit_hit) {
+      if (status.stops.Has(PvStopReason::kCertificateReads) || status.stops.Has(PvStopReason::kCertificateLogical)) {
         break;
       }
     }
@@ -597,7 +598,7 @@ struct BoundedProofReader {
     bool stopped = false;
     for (const auto alternative : diagnostics->alternative_guides(n, max_len)) {
       if (reads >= node_limit) {
-        status.read_limit_hit = true;
+        status.stops.Set(PvStopReason::kCertificateReads);
         NoteCapacityReason("read_limit");
         break;
       }
@@ -805,8 +806,7 @@ std::optional<PvProofCertificate> ReadReturnedPiecePvProof(Node& native,
     status.reads = work;
     return std::nullopt;
   }
-  native.Pos().steal_hand(piece);
-  const auto restore_hand = Defer([&] { native.Pos().give_hand(piece); });
+  const auto restore_hand = StealHandScoped(native, piece);
   const auto guide = [&](const Node& current) -> std::optional<Move> {
     if (!bounded()) {
       return std::nullopt;

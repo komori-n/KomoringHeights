@@ -24,29 +24,37 @@ class InitialEstimationTest : public ::testing::Test {
 TEST_F(InitialEstimationTest, InitialOrNode) {
   TestNode n{"2p1k1g2/1s3p1s1/4PP3/2R1L1R2/9/9/9/9/9 b L2b3g2s4n2l14p 1", NodeType::kOrNode};
 
-  EXPECT_EQ(InitialPnDn(*n, make_move_promote(SQ_43, SQ_42, B_PAWN)).first, 5);
-  EXPECT_EQ(InitialPnDn(*n, make_move_promote(SQ_43, SQ_42, B_PAWN)).second, 2);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_53, SQ_52, B_PAWN)).first, 6);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_53, SQ_52, B_PAWN)).second, 2);
-  EXPECT_EQ(InitialPnDn(*n, make_move_drop(LANCE, SQ_52, BLACK)).first, 2);
-  EXPECT_EQ(InitialPnDn(*n, make_move_drop(LANCE, SQ_52, BLACK)).second, 4);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_74, SQ_71, B_ROOK)).first, 4);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_74, SQ_71, B_ROOK)).second, 2);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_34, SQ_31, B_ROOK)).first, 2);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_34, SQ_31, B_ROOK)).second, 4);
+  EXPECT_EQ(InitialPnDn(*n, make_move_promote(SQ_43, SQ_42, B_PAWN)).first, 5 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move_promote(SQ_43, SQ_42, B_PAWN)).second, 2 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_53, SQ_52, B_PAWN)).first, 6 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_53, SQ_52, B_PAWN)).second, 2 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move_drop(LANCE, SQ_52, BLACK)).first, 2 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move_drop(LANCE, SQ_52, BLACK)).second, 4 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_74, SQ_71, B_ROOK)).first, 4 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_74, SQ_71, B_ROOK)).second, 2 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_34, SQ_31, B_ROOK)).first, 2 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_34, SQ_31, B_ROOK)).second, 4 * kPnDnStep);
+}
+
+TEST_F(InitialEstimationTest, InitialOrNodeContestedSquare) {
+  // 52 には玉方の玉と金2枚、攻方の飛と香と打つ金の3つが利く。
+  TestNode n{"3gkg3/1R7/9/9/9/9/9/9/4L4 b Gr2bg4s4n3l18p 1", NodeType::kOrNode};
+
+  EXPECT_EQ(InitialPnDn(*n, make_move_drop(GOLD, SQ_52, BLACK)).first, 9 * kPnDnStep / 2);
+  EXPECT_EQ(InitialPnDn(*n, make_move_drop(GOLD, SQ_52, BLACK)).second, 2 * kPnDnStep);
 }
 
 TEST_F(InitialEstimationTest, InitialAndNode) {
   TestNode n{"4k4/3s1s3/1r7/3NLN3/4g4/9/9/9/9 w r2b3g2s2n3l18p 1", NodeType::kAndNode};
 
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_55, SQ_54, W_GOLD)).first, 4);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_55, SQ_54, W_GOLD)).second, 2);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_51, SQ_41, W_KING)).first, 2);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_51, SQ_41, W_KING)).second, 3);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_83, SQ_53, W_ROOK)).first, 4);
-  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_83, SQ_53, W_ROOK)).second, 2);
-  EXPECT_EQ(InitialPnDn(*n, make_move_drop(PAWN, SQ_52, WHITE)).first, 2);
-  EXPECT_EQ(InitialPnDn(*n, make_move_drop(PAWN, SQ_52, WHITE)).second, 4);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_55, SQ_54, W_GOLD)).first, 4 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_55, SQ_54, W_GOLD)).second, 2 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_51, SQ_41, W_KING)).first, 2 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_51, SQ_41, W_KING)).second, 3 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_83, SQ_53, W_ROOK)).first, 4 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move(SQ_83, SQ_53, W_ROOK)).second, 2 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move_drop(PAWN, SQ_52, WHITE)).first, 2 * kPnDnStep);
+  EXPECT_EQ(InitialPnDn(*n, make_move_drop(PAWN, SQ_52, WHITE)).second, 4 * kPnDnStep);
 }
 
 TEST_F(InitialEstimationTest, InitialAttackCachePreservesResultsAcrossDestinations) {
@@ -103,5 +111,14 @@ TEST_F(InitialEstimationTest, EvaluateRoughlyUsesMovePieceAndExplicitState) {
             -detail::tl_pt_values[PRO_PAWN] + dist(SQ_59, SQ_72) * detail::kEvaluateRoughlyDistanceWeight);
   EXPECT_EQ(evaluate(WHITE, SQ_51, make_move(SQ_17, SQ_18, W_DRAGON)),
             -detail::tl_pt_values[DRAGON] + dist(SQ_51, SQ_18) * detail::kEvaluateRoughlyDistanceWeight);
+}
+
+TEST_F(InitialEstimationTest, EvaluateRoughlyDistanceTermsMatchDist) {
+  for (Square king_sq = SQ_ZERO; king_sq < SQ_NB_PLUS1; king_sq = static_cast<Square>(king_sq + 1)) {
+    for (Square to = SQ_ZERO; to < SQ_NB; to = static_cast<Square>(to + 1)) {
+      EXPECT_EQ(detail::kEvaluateRoughlyDistanceTerms[king_sq][to],
+                dist(king_sq, to) * detail::kEvaluateRoughlyDistanceWeight);
+    }
+  }
 }
 }  // namespace komori::search

@@ -67,8 +67,10 @@ enum class VisitState : bool {
 using PnDn = std::uint32_t;
 /// pn/dn の最大値。オーバーフローを避けるために、max() より少し小さな値を設定する。
 inline constexpr PnDn kInfinitePnDn = std::numeric_limits<PnDn>::max() - 2 * kMaxMovesPerNode;
-/// pn/dn 値の単位。df-pn+ では「評価値0.5」のような小数を扱いたいので1より大きな値を用いれるようにする。
-inline constexpr PnDn kPnDnUnit = 2;
+/// しきい値の +1 や丸めに使う pn/dn の刻み（旧来の 1）。初期値はこれより細かい差も持てる。
+inline constexpr PnDn kPnDnStep = 4;
+/// pn/dn 値の単位。df-pn+ では「評価値0.5」のような小数を扱いたいので刻みの2倍にする。
+inline constexpr PnDn kPnDnUnit = 2 * kPnDnStep;
 constexpr PnDn ClampPnDn(PnDn val, PnDn min = 0, PnDn max = kInfinitePnDn) {
   return std::clamp(val, min, max);
 }

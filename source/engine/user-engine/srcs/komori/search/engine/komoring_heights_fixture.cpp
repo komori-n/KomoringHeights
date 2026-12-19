@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -254,6 +255,19 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
     option.tca_reset_min_depth = usi_option->tca_reset_min_depth;
     option.diag = usi_option->diag;
   }
+  PnDn pndn_factor = 1;
+  if (const char* step_text = DiagnosticText(option.diag.pv_fixture_pndn_step)) {
+    const auto step = std::strtoull(step_text, nullptr, 10);
+    if (step == 0 || step > kPnDnStep || kPnDnStep % step != 0) {
+      *error = "unsupported fixture pn/dn step";
+      return false;
+    }
+    pndn_factor = static_cast<PnDn>(kPnDnStep / step);
+    for (const auto& metadata : kDfpnParameterMetadata) {
+      auto& value = detail::tl_dfpn_plus_parameters.*(metadata.member);
+      value = PvFixture::ScalePnDn(value, pndn_factor);
+    }
+  }
   const auto pre_construction_elapsed = file_version == PvFixture::kPostVersion ? io.Integer(0) : 0;
   const auto final_elapsed = file_version == PvFixture::kPostVersion ? io.Integer(0) : 0;
   const auto final_plies = file_version == PvFixture::kPostVersion ? io.Integer(0, 4) : 0;
@@ -380,6 +394,9 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
     *error = "restored node/hash/history mismatch";
     return false;
   }
+  if (pndn_factor != 1) {
+    PvFixture::ScaleUnknownPnDn(engine->tt_, engine->root_moves_, engine->search_cores_.front(), pndn_factor);
+  }
   std::istringstream monitor_input{monitor_state};
   FixtureIo restore{nullptr, &monitor_input};
   PvFixture::Monitor(restore, *engine->monitor_, file_version, engine->tt_.GetRegularTable().Capacity());
@@ -406,9 +423,7 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
   const auto replay_start_elapsed = engine->monitor_->ElapsedMs();
   const auto pv_started = PvFixture::NowMs();
   std::optional<MovesFromRoot> suffix;
-  const auto is_valid_fail_safe = [&root](const MovesFromRoot& pv) {
-    return ValidatePvSuffix(root, pv, nullptr) && IsStrictPvTerminal(root, pv);
-  };
+  const auto is_valid_fail_safe = [&root](const MovesFromRoot& pv) { return IsStrictValidPv(root, pv); };
   // 通常の探索と同じく、手順構築の間は GC が証明をできるだけ残す。
   engine->search_cores_.front().SetKeepProvenOnGc(true);
   PvWorkBudget::TotalScope total_budget_scope{engine->search_cores_.front().TotalPvNodes(),

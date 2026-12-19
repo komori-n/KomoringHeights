@@ -93,6 +93,10 @@ class ResolveStage {
                                                           const LookupEntry& expected_lookup,
                                                           PvConstructionSession& session);
   std::optional<MateResolution> ReadPvWitnessFromTt(Node& n, MateLen len, PvConstructionSession& session);
+  bool SearchAndUpdateCandidates(Node& n,
+                                 std::vector<ResolveCandidate>& candidates,
+                                 MateLen child_max_len,
+                                 PvConstructionSession& session);
   std::optional<MateResolution> ReadPvWitnessFromTtImpl(Node& n, MateLen len, PvConstructionSession& session);
   bool ReadPvWitnessThroughCandidate(Node& n, ResolveCandidate& candidate, PvConstructionSession& session);
   std::optional<ExactParentRecord> LookupCompleteExactParentRecord(const Node& n,

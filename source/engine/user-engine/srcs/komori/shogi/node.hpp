@@ -238,11 +238,16 @@ class Node {
  private:
   static constexpr Key kNoRepetitionMoveKey = 0x3304330433043304ULL;
 
-  std::optional<Depth> NoteRepetition(Key board_key, std::optional<Depth> start) const {
-    if (start && repetition_scopes_ != 0) {
-      repetition_hits_.emplace_back(board_key, *start);
+  // 展開の子ごとに呼ばれるので、記録の無い通常の経路だけを inline にし、記録は関数呼び出しへ追い出す。
+  FORCE_INLINE std::optional<Depth> NoteRepetition(Key board_key, std::optional<Depth> start) const {
+    if (start && repetition_scopes_ != 0) [[unlikely]] {
+      RecordRepetitionHit(board_key, *start);
     }
     return start;
+  }
+
+  [[gnu::noinline]] void RecordRepetitionHit(Key board_key, Depth start) const {
+    repetition_hits_.emplace_back(board_key, start);
   }
 
   Key PathKeyBefore(Move move) const { return ::komori::PathKeyBefore(path_key_, move, depth_); }
@@ -282,6 +287,12 @@ inline auto RollForwardScoped(Node& n, Span<const Move> moves) {
       n.UndoMove<kSkipRepetitionJudge>();
     }
   });
+}
+
+/// 手番側が相手の持駒 `piece` を1枚取り上げ(`steal_hand`)、scope を出るときに返す。
+inline auto StealHandScoped(Node& n, PieceType piece) {
+  n.Pos().steal_hand(piece);
+  return Defer([&n, piece] { n.Pos().give_hand(piece); });
 }
 
 }  // namespace komori

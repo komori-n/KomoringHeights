@@ -90,8 +90,8 @@ TEST_F(AccessStrategyTest, FiniteQueryDoesNotTreatLongerProofAsSearchedLowerBoun
   const auto strict = AccessStrategy::Retrieve<LookupMode::kExactLen>(context_, MateLen{7}, judge, eval);
   const auto relaxed = AccessStrategy::Retrieve<LookupMode::kRelaxed>(context_, MateLen{7}, judge, eval);
   for (const auto& retrieved : {strict, relaxed}) {
-    EXPECT_EQ(retrieved.result.Pn(), 1U);
-    EXPECT_EQ(retrieved.result.Dn(), 1U);
+    EXPECT_EQ(retrieved.result.Pn(), kPnDnStep);
+    EXPECT_EQ(retrieved.result.Dn(), kPnDnStep);
     EXPECT_EQ(retrieved.result.SearchedLen(), MateLen::Zero());
     EXPECT_FALSE(retrieved.result.IsFinal());
   }
@@ -131,10 +131,10 @@ TEST_F(AccessStrategyTest, LongProofSlotsDoNotOverwriteGenuineUnknownSearchedBou
     entries_[proof_slot].Init(context_.board_key, context_.hand, context_.depth);
     entries_[proof_slot].UpdateProven(MateLen{9}, 0);
     entries_[1 - proof_slot].Init(context_.board_key, context_.hand, context_.depth);
-    entries_[1 - proof_slot].UpdateUnknown(context_.depth, 2, 3, MateLen{5});
+    entries_[1 - proof_slot].UpdateUnknown(context_.depth, 2 * kPnDnStep, 3 * kPnDnStep, MateLen{5});
     const auto retrieved = AccessStrategy::Retrieve<LookupMode::kExactLen>(context_, MateLen{7}, judge, eval);
-    EXPECT_EQ(retrieved.result.Pn(), 2U);
-    EXPECT_EQ(retrieved.result.Dn(), 3U);
+    EXPECT_EQ(retrieved.result.Pn(), 2 * kPnDnStep);
+    EXPECT_EQ(retrieved.result.Dn(), 3 * kPnDnStep);
     EXPECT_EQ(retrieved.result.SearchedLen(), MateLen{5});
   }
 }
@@ -217,15 +217,15 @@ TEST_F(AccessStrategyTest, ReadPathsStopAtFirstNull) {
 
 TEST_F(AccessStrategyTest, RetrieveLowersStoredMinDepth) {
   entries_[0].Init(context_.board_key, context_.hand, context_.depth);
-  entries_[0].UpdateUnknown(context_.depth, 2, 3);
+  entries_[0].UpdateUnknown(context_.depth, 2 * kPnDnStep, 3 * kPnDnStep);
   context_.depth = 100;
 
   const auto repetition_judge = [](Key) { return std::optional<Depth>{}; };
   const auto eval_func = [] { return std::pair<PnDn, PnDn>{1, 1}; };
   const auto result = AccessStrategy::Retrieve<LookupMode::kRelaxed>(context_, repetition_judge, eval_func);
 
-  EXPECT_EQ(result.result.Pn(), 2);
-  EXPECT_EQ(result.result.Dn(), 3);
+  EXPECT_EQ(result.result.Pn(), 2 * kPnDnStep);
+  EXPECT_EQ(result.result.Dn(), 3 * kPnDnStep);
   EXPECT_EQ(entries_[0].MinDepth(), context_.depth);
 }
 

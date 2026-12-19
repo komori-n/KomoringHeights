@@ -80,7 +80,7 @@ class SearchCoreCoverageTest : public testing::Test {
     tt_.Store(*n, tt::SearchResult::MakeProven(hand, MateLen{static_cast<std::uint16_t>(len)}, 0));
   }
 
-  std::optional<LookupEntry> ChildEntry(RootNode& n, Move move) { return core_.LookupBestEntryAfter(*n, move); }
+  std::optional<LookupEntry> ChildEntry(RootNode& n, Move move) { return core_.PvTt().LookupBestEntryAfter(*n, move); }
 
   PvConstructionSession MakeSession(bool root_work_owner = true) {
     return PvConstructionSession{core_, PvWorkBudget::SessionSettings(), root_work_owner};
@@ -90,7 +90,7 @@ class SearchCoreCoverageTest : public testing::Test {
   std::vector<ResolveCandidate> OrCandidates(RootNode& n, PvConstructionSession& session) {
     std::vector<ResolveCandidate> candidates = ResolveCandidates(*n, session.scratch);
     for (auto& candidate : candidates) {
-      if (const auto entry = core_.LookupBestEntryAfter(*n, candidate.move)) {
+      if (const auto entry = core_.PvTt().LookupBestEntryAfter(*n, candidate.move)) {
         candidate.lookup = *entry;
       }
       if (!candidate.lookup.in_tt) {
@@ -204,7 +204,7 @@ class SearchCoreCoverageTest : public testing::Test {
     for (const auto& candidate : candidates) {
       const auto& v = candidate.lookup;
       snapshot.candidates.emplace_back(v.pn, v.dn, v.len, v.hand);
-      const auto entry = core_.LookupBestEntryAfter(*n, candidate.move);
+      const auto entry = core_.PvTt().LookupBestEntryAfter(*n, candidate.move);
       snapshot.tt.push_back(entry ? std::optional{std::make_tuple(entry->pn, entry->dn, entry->len, entry->hand)}
                                   : std::nullopt);
     }

@@ -22,6 +22,7 @@ void SearchCoordinator::SearchSubThread(Node& n, SearchCore& search_core, std::u
 void SearchCoordinator::DispatchSingle(const SearchRequest& request) {
   const auto task = [request](Node& n, SearchCore& core) {
     if (!core.ShouldStop()) {
+      const EdgeCostScope edge_cost_scope;
       const ScopedExpansion expansion_scope{core, n, VisitState::kRevisited, MateLen::MaxLen(), RelaxedTag{}};
       core.IterativeDeepeningSearch(n, request.excluded_moves);
     }
@@ -37,6 +38,7 @@ tt::SearchResult SearchCoordinator::DispatchAll(Node& n, SearchCore& main_core, 
 
   const auto worker_task = [&](Node& node, SearchCore& core) {
     if (!core.ShouldStop()) {
+      const EdgeCostScope edge_cost_scope;
       core.PushExpansion(node, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
       core.IterativeDeepeningSearch(node, request.excluded_moves);
       core.SignalSolutionFound();
@@ -62,6 +64,7 @@ tt::SearchResult SearchCoordinator::DispatchAll(Node& n, SearchCore& main_core, 
           barrier.Touch();
         }
       }
+      const EdgeCostScope edge_cost_scope;
       main_core.IterativeDeepeningSearch(n, request.excluded_moves);
       main_core.SignalSolutionFound();
     }

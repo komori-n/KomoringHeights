@@ -166,15 +166,26 @@ MateLen RedundancyValidLen(const std::vector<ResolveCandidate>& candidates) {
   return MateLen::Zero();
 }
 
+MateLen RedundancyAirValidLen(const std::vector<ResolveCandidate>& candidates, MateLen valid_len) {
+  MateLen air_valid_len = valid_len;
+  for (const ResolveCandidate& candidate : candidates) {
+    if (candidate.adjacent_drop && candidate.lookup.pn == 0 && !IsRedundantInterposition(candidate, valid_len)) {
+      air_valid_len = std::max(air_valid_len, ValidReplyLen(candidate));
+    }
+  }
+  return air_valid_len;
+}
+
 RedundantInterpositionRemovalResult RemoveRedundantInterpositions(std::vector<ResolveCandidate>& candidates,
                                                                   ResolveStats* stats) {
   RedundantInterpositionRemovalResult result;
   const MateLen valid_len = RedundancyValidLen(candidates);
+  const MateLen air_valid_len = RedundancyAirValidLen(candidates, valid_len);
 
   std::size_t output = 0;
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     auto& candidate = candidates[i];
-    const bool redundant = IsRedundantInterposition(candidate, valid_len);
+    const bool redundant = IsRedundantInterposition(candidate, candidate.air_drop ? air_valid_len : valid_len);
     if (stats && candidate.invalid_interposition && candidate.lookup.pn == 0) {
       stats->b_fixed_capture_removed += redundant;
     }

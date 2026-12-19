@@ -1,0 +1,11 @@
+{
+  "sha256": {
+    "icon.svg": "6ccd2dcb91ce687660798e1408f3db145a8adbe115259b30cd885f9a05e2a773",
+    "icon_small.svg": "14dd036a6b7f2206d3a8633eba3d414952096e1162f5dc86ac78ffac5233b3e0",
+    "banner.svg": "ca663a799bb7b1fc8fa021a2e64ddb47b7cb2b4fd68a8ec802d39ad876b1850c",
+    "banner-readme.png": "8f628ab8527a1132b1ebca02aa5f6b0b79fd1caa840acc6a5b6824873e2a00f1",
+    "social-preview.png": "4472bf4ac474ce269016d70b9de9b983614edb2046f1f1d4d3271c344a928d90",
+    "banner-640x360.png": "331f6167b361d91f76e7af9f12fd32ac13a92806224f315fcf307fcb1a36f178",
+    "icon.ico": "2589397e744a1e894842151ce5caa27f28cf6865b512eed3f6f15ef372d9f490"
+  }
+}

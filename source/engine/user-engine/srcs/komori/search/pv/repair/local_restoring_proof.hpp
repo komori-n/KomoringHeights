@@ -675,8 +675,7 @@ inline std::optional<PvRestoringLoopDisplay> ReadPvLocalRestoringDisplay(Node& n
     result.moves.Push(found->move);
     node = found->child;
   }
-  if (!status.selected_exclusions || result.moves.size() != verified->height ||
-      !ValidatePvSuffix(n, result.moves, nullptr) || !IsStrictPvTerminal(n, result.moves)) {
+  if (!status.selected_exclusions || result.moves.size() != verified->height || !IsStrictValidPv(n, result.moves)) {
     return std::nullopt;
   }
   {

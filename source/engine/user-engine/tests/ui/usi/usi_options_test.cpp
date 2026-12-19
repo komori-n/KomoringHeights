@@ -215,13 +215,13 @@ TEST(InitializeOptionsMapTest, TableDrivenSettingKeysApplyOrWarn) {
   EXPECT_EQ(parsed->pre_pv_proof_factor, 3U);
   EXPECT_EQ(parsed->tca_reset_min_depth, 5U);
   EXPECT_EQ(parsed->diag.pv_capture_version, "5");
-  EXPECT_EQ(parsed->enable_pre_pv_proof_on_memo_mismatch, search::kDefaultPrePvProofOnMemoMismatch);
+  EXPECT_TRUE(parsed->enable_root_retsq_line);
 
   warnings.clear();
-  parsed = parse(R"({"pre_pv_proof_on_memo_mismatch": false})", &warnings);
+  parsed = parse(R"({"root_retsq_line": false})", &warnings);
   ASSERT_TRUE(parsed.has_value());
   EXPECT_TRUE(warnings.empty());
-  EXPECT_FALSE(parsed->enable_pre_pv_proof_on_memo_mismatch);
+  EXPECT_FALSE(parsed->enable_root_retsq_line);
 
   warnings.clear();
   parsed = parse(R"({"tca_reset_min_depth": 12345, "pv_length_first": 1})", &warnings);

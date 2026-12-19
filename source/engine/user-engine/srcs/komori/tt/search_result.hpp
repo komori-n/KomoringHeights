@@ -1,6 +1,7 @@
 #ifndef KOMORI_TT_SEARCH_RESULT_HPP_
 #define KOMORI_TT_SEARCH_RESULT_HPP_
 
+#include <algorithm>
 #include <ostream>
 
 #include "komori/shogi/mate_len.hpp"
@@ -85,6 +86,8 @@ class SearchResult {
   constexpr PnDn Phi(NodeType node_type) const { return node_type == NodeType::kOrNode ? Pn() : Dn(); }
   constexpr PnDn Delta(NodeType node_type) const { return node_type == NodeType::kOrNode ? Dn() : Pn(); }
   constexpr bool IsFinal() const { return Pn() == 0 || Dn() == 0; }
+  /// 未決着の結果の pn に `amount` を足す。
+  constexpr void AddUnknownPn(PnDn amount) { pn_ = std::min<PnDn>(pn_ + amount, kInfinitePnDn - 1); }
   constexpr MateLen SearchedLen() const {
     if (Pn() == 0) {
       return GetProvenData().len;

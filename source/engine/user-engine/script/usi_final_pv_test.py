@@ -27,17 +27,18 @@ CAPTURE_TREE_HISTORY = (
 GO_MATE_TIME_MS = 180000
 WAIT_TIMEOUT_SEC = 240
 
-# 手順構築を確実に失敗させる設定。fallback が失敗を隠さないよう止める。
+# 手順構築を確実に失敗させる設定。fallback と、構築を省く根の返却則の読みが失敗を隠さないよう止める。
 # 修復で根が健全になると、修復の手順で構築が成功するので、構築を失敗させる設定では修復を止める。
 DISABLE_REPAIR_KEY = "diag_pv_disable_proof_cycle_repair"
 FAILED_PV_SETTINGS = {
+    "root_retsq_line": False,
     "diag_pv_work_limits": "pv_nodes=1",
     search_settings.DISABLE_FAIL_SAFE_KEY: True,
     DISABLE_REPAIR_KEY: True,
 }
 
 PV_QUALITY = re.compile(
-    r"kh_pv_quality exit=(?P<exit>[a-z_]+) origin=(?P<origin>resolve_mate|repair_walk|fallback|none) repair_budget_hit=(?P<budget>nodes|calls|none) "
+    r"kh_pv_quality exit=(?P<exit>[a-z_]+) origin=(?P<origin>resolve_mate|repair_walk|fallback|root_retsq_line|none) repair_budget_hit=(?P<budget>nodes|calls|none) "
     r"unused=(?P<unused>\d+|unknown) terminal=(?P<terminal>[a-z_]+) "
     r"rolled_back=(?P<rolled_back>\d+) session_exits=(?P<session_exits>[a-z_]+(?:,[a-z_]+)*)"
 )
@@ -97,7 +98,8 @@ class FinalPvUsiTest(unittest.TestCase):
         self.assertEqual(completed["result"], "checkmate R*7a")
         self.assertFalse(completed["proof_without_pv"])
         self.assert_pv_quality(skipped, terminal="invalid")
-        self.assertEqual(self.assert_pv_quality(completed, terminal="strict")["origin"], "resolve_mate")
+        # 3回現れた局面が無い履歴なので、証明直後の返却則の読みが手順を採る。
+        self.assertEqual(self.assert_pv_quality(completed, terminal="strict")["origin"], "root_retsq_line")
 
     def test_disabled_one_move_mate_remains_valid(self):
         row = self.run_case(ONE_MOVE, {"PvMode": "Off"})
@@ -118,8 +120,8 @@ class FinalPvUsiTest(unittest.TestCase):
         results = {}
         for enabled in (False, True, None):
             env = os.environ.copy()
-            # 長さ優先の根の採用を確かめるので、手順構築の前に初手を短い証明へ替える探索を止める。
-            settings = {"pre_pv_proof_on_memo_mismatch": False}
+            # 長さ優先の根の採用を確かめるので、構築を省く根の読みを止める。
+            settings = {"root_retsq_line": False}
             if enabled is not None:
                 settings["pv_length_first"] = enabled
             settings_file = search_settings.write_settings_file(settings)
@@ -182,7 +184,8 @@ class FinalPvUsiTest(unittest.TestCase):
 
     def test_rank604_interposition_option_remains_effective(self):
         sfen = "9/9/9/9/4B4/5+R3/7+b1/7Sk/6S2 b r4g2s4n4l18p 1 moves 2h2g 1h2g B*4e 2g1g"
-        options = {}
+        # 縮約の有無を構築で比べるので、構築を省く根の読みを止める。
+        options = {"SearchParameterFile": str(search_settings.write_settings_file({"root_retsq_line": False}))}
         disabled = self.run_case(sfen, {**options, "PvRedundantInterposition": "false"})
         enabled = self.run_case(sfen, {**options, "PvRedundantInterposition": "true"})
         self.assertEqual(enabled["result"], "checkmate 5e4d")
@@ -368,7 +371,13 @@ class FinalPvUsiTest(unittest.TestCase):
     def run_failed_pv_construction(self, settings):
         """手順構築を作業枠1 nodeで失敗させた `go mate` の標準出力の行を返す。"""
         settings_file = search_settings.write_settings_file(
-            {"diag_pv_work_limits": "pv_nodes=1", DISABLE_REPAIR_KEY: True, **settings}
+            # 根の厳密探索の最短手順を採ると構築が走らないので、その読みを止める。
+            {
+                "diag_pv_work_limits": "pv_nodes=1",
+                DISABLE_REPAIR_KEY: True,
+                "root_retsq_line": False,
+                **settings,
+            }
         )
         commands = [
             "usi",
@@ -498,7 +507,7 @@ class FinalPvUsiTest(unittest.TestCase):
                         {
                             "diag_debug_output": True,
                             "pv_length_first": enabled,
-                            "pre_pv_proof_on_memo_mismatch": False,
+                            "root_retsq_line": False,
                         }
                     )
                     options = {
@@ -592,13 +601,11 @@ class FinalPvUsiTest(unittest.TestCase):
         self.assertEqual(safe["result"], "checkmate 4c4a")
         repeated = self.run_case(CAPTURE_HISTORY + CAPTURE_CYCLE * 2 + CAPTURE_TAIL, options)
         self.assertEqual(repeated["result"], "checkmate timeout")
-        # 5e4d の後の隠れた応手 G*3e は開始前の局面へ4回目に戻る。reader がこの証明を落とし、
-        # 最終検証で落ちた根のPVの代わりに、TT から読み直した別の詰み手順を返す。
+        # 5e4d の後の隠れた応手 G*3e は開始前の局面へ4回目に戻る。最終検証に落ちた 5e4d を除いて
+        # 残りの手を探し直し、TT から読み直した別の手の長い証明ではなく最短の7手を返す。
         capture_tree = self.run_case(CAPTURE_TREE_HISTORY, options)
-        self.assertTrue(capture_tree["result"].startswith("checkmate "), capture_tree["result"])
-        self.assertNotIn(capture_tree["result"].split()[1], {"5e4d", "timeout", "nomate"})
-        quality = self.assert_pv_quality(capture_tree, terminal="strict")
-        self.assertEqual(quality["exit"], "final_certificate")
+        self.assertEqual(capture_tree["result"], "checkmate 4f3g 1g1f 3g2g 1f1e 5e3c+ 1e1d 4e2c+")
+        self.assert_pv_quality(capture_tree, terminal="strict")
 
     def run_go_mate_with_stop(self, pv_mode, stop_after, attempts=20):
         """go mate を送り、stop_after を含む出力行を見てから stop を送る。None なら go の直後に送る。
@@ -676,10 +683,13 @@ class FinalPvUsiTest(unittest.TestCase):
         # 手順構築なしでは完成 PV がないため timeout になる。
         self.assertEqual(self.run_go_mate_with_stop("Off", None), "checkmate timeout")
         # 手順構築ありでは stop のタイミングにより timeout か完成 PV になる。未検証 PV は返らない。
-        # stop の前に探索が終わると、stop なしと同じ 3a4a の3手を返す。
+        # stop の前に探索が終わると、stop なしと同じ 3a4a の3手を返す。玉方の応手は、根の返却則の読みで手順を採れば
+        # 5b6c、構築で作れば 5b6b になる。
         result = self.run_go_mate_with_stop("Quality", None)
         self.assertTrue(
-            result in ("checkmate timeout", "checkmate 3a4a 5b6b G*7c") or result.startswith("checkmate G*5a "), result
+            result in ("checkmate timeout", "checkmate 3a4a 5b6b G*7c", "checkmate 3a4a 5b6c G*7c")
+            or result.startswith("checkmate G*5a "),
+            result,
         )
 
     def test_external_stop_during_pv_construction_keeps_completed_pv(self):

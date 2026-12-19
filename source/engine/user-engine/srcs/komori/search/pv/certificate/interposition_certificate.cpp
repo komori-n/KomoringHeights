@@ -319,8 +319,7 @@ std::shared_ptr<const PvHandAdjustedActualProof> RecordPvHandAdjustedActualProof
     status.reason = "hand_adjusted_hand";
     return nullptr;
   }
-  native.Pos().steal_hand(correction);
-  const auto restore = Defer([&] { native.Pos().give_hand(correction); });
+  const auto restore = StealHandScoped(native, correction);
   const auto projected =
       ReplayPvHandAdjustedActualProof(native, source, correction, consume, status, read_limit, depth_limit);
   if (!projected || projected->update.len > cap) {

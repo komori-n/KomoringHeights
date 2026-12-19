@@ -12,3 +12,9 @@ pv_display_rule:
     - name: unproven-no-mate
       sfen: 4k4/9/9/9/9/9/9/9/4K4 b - 1
       nomate: true
+    # 根の 5e4d は棋譜を含めると G*3e が4回目の千日手で詰まない。TT の証明はこれを見ないので、
+    # 5e4d を除いて残りの手を探し直す。
+    - name: capture-tree-history-multi-thread
+      sfen: 9/1s7/9/5B3/5Bg2/5+R3/8k/9/6S2 b r3g2s4n4l18p 7 moves 4d5e 3e2e 5e4d 2e3e 4d5e 3e2e 5e4d 2e3e 4f3e 8b9a G*1f 1g1f 4d5e 1f1g 3e4f 9a8b
+      result: proven
+      min_mate_len: 3

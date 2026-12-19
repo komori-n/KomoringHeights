@@ -56,12 +56,12 @@ std::shared_ptr<const PvRuleProofNode> CertifiedStage::ReadOneLevelPvRule(
         if (!shared.Checkpoint() || report.solver_calls >= request_limit) {
           return std::nullopt;
         }
-        RootMoves local_moves;
-        auto independent = core_.MakeProbeCore(core_.Tt(), local_moves, core_.ThreadId(), false, false);
         ++report.solver_calls;
-        const auto adjusted_h = independent->Certified().ReadFinitePvVirtualProof(
-            adjusted, actual->Update().len, [&] { return shared.Checkpoint(); }, shared.AcquireMs(),
-            shared.AcquireNodes(), shared.AcquireReads(), report.leaf, nullptr, nullptr, request.cap, false, true);
+        const auto adjusted_h = ReadWithIndependentCore([&](CertifiedStage& independent) {
+          return independent.ReadFinitePvVirtualProof(
+              adjusted, actual->Update().len, [&] { return shared.Checkpoint(); }, shared.AcquireMs(),
+              shared.AcquireNodes(), shared.AcquireReads(), report.leaf, nullptr, nullptr, request.cap, false, true);
+        });
         if (!adjusted_h || !report.leaf.context_restored || !shared.Checkpoint()) {
           return std::nullopt;
         }
@@ -72,7 +72,14 @@ std::shared_ptr<const PvRuleProofNode> CertifiedStage::ReadOneLevelPvRule(
         }
         return PvVirtualCaptureEvidence{request.capture, request.native_proof, adjusted_h->root, upper, adjusted_r};
       },
-      core_.CoreBytes(), request_limit);
+      request_limit);
+}
+
+std::optional<PvProofCertificate> CertifiedStage::ReadWithIndependentCore(
+    const std::function<std::optional<PvProofCertificate>(CertifiedStage&)>& read) {
+  RootMoves moves;
+  auto independent = core_.MakeProbeCore(core_.Tt(), moves, core_.ThreadId(), false, false);
+  return read(independent->Certified());
 }
 
 // p99 しきい値導入時点で超過している既存関数 (params=12)。分割は行わない。
@@ -212,7 +219,7 @@ std::optional<PvProofCertificate> CertifiedStage::ReadFinitePvVirtualProof(
       status.certificate_stop_hit =
           status.certificate_stop_hit || stopped || std::string_view{status.certificate_reason} == "stop";
       if (std::string_view{status.certificate_reason} == "node_cap") {
-        status.certificate_read_limit_hit = true;
+        status.stops.Set(PvStopReason::kCertificateReads);
         status.certificate_capacity_reason = "virtual_rule_read_limit";
       }
     }
@@ -282,12 +289,12 @@ std::shared_ptr<const PvRuleProofNode> CertifiedStage::ReadVirtualNativeRule(
   std::uint64_t virtual_calls = 0;
   const auto read_leaf = [&](Node& leaf_node, MateLen cap, CertifiedRepairProbe& leaf) {
     ++virtual_calls;
-    RootMoves moves;
-    auto independent = core_.MakeProbeCore(core_.Tt(), moves, core_.ThreadId(), false, false);
-    return independent->Certified().ReadFinitePvVirtualProof(
-        leaf_node, CalcShortenSearchLen(cap), bounded, 0,
-        node_limit - std::min(node_limit, core_.Monitor().NodeCount() - start_nodes), remaining_reads(), leaf, nullptr,
-        leaf_table, cap, false, true);
+    return ReadWithIndependentCore([&](CertifiedStage& independent) {
+      return independent.ReadFinitePvVirtualProof(
+          leaf_node, CalcShortenSearchLen(cap), bounded, 0,
+          node_limit - std::min(node_limit, core_.Monitor().NodeCount() - start_nodes), remaining_reads(), leaf,
+          nullptr, leaf_table, cap, false, true);
+    });
   };
   const PvVirtualProofProvider provider = [&](Node& inner, Move drop, Move capture, const auto& completed,
                                               MateLen cap) -> std::optional<PvVirtualCaptureEvidence> {
@@ -316,8 +323,7 @@ std::shared_ptr<const PvRuleProofNode> CertifiedStage::ReadVirtualNativeRule(
     };
     const auto inner_rule = nested_rule(inner_native, std::min(cap, inner_native->Update().len) - 1);
     const auto piece = move_dropped_piece(drop);
-    inner.Pos().steal_hand(piece);
-    const auto restore = Defer([&] { inner.Pos().give_hand(piece); });
+    const auto restore = StealHandScoped(inner, piece);
     CertifiedRepairProbe leaf;
     const auto adjusted = read_leaf(inner, cap, leaf);
     if (!adjusted || !leaf.context_restored || !bounded()) {
@@ -461,7 +467,7 @@ CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
       probe.search_reason = "certificate_capacity";
       probe.certificate_reason = "node_cap";
       probe.certificate_capacity_reason = "logical_minimum";
-      probe.certificate_logical_limit_hit = true;
+      probe.stops.Set(PvStopReason::kCertificateLogical);
       probe.certificate_failed_context = WitnessContext(n);
       probe.certificate_failed_logical_nodes = *minimum;
       probe.context_restored = true;
@@ -496,7 +502,7 @@ CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
   local_core->SetPvNodeEnd(PvWorkBudget::End(ctx.shared_start_nodes, unseeded_node_stop_limit));
   if (!independent_leaf && unseeded_node_stop_limit == 0) {
     local_core->SetPvNodeEnd(PvWorkBudget::End(ctx.shared_start_nodes, probe.node_stop_limit));
-    local_core->SetIsolatedSeedSource(&core_.CertifiedRepair());
+    local_core->SetIsolatedSeedSource(&core_.PvTt().CertifiedRepair());
   }
   if (private_gc) {
     local_core->SetPrivateGcNextNodes(core_.Monitor().NodeCount());
@@ -585,7 +591,7 @@ CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
         }
         const auto relative = node.GetDepth() - before[4];
         const auto node_max_len = relative >= max_len.Len() ? MateLen::Zero() : max_len - relative;
-        const auto owned = core_.CertifiedRepair().FindRule(node, node_max_len);
+        const auto owned = core_.PvTt().CertifiedRepair().FindRule(node, node_max_len);
         return owned && owned->strict && owned->actual_unused == 0 ? owned : nullptr;
       };
       diagnostics.certified_reuse = [this, completed_rule](const Node& node, MateLen remaining) {
@@ -594,7 +600,7 @@ CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
         if (owned && owned->root->actual_root->Update().len <= remaining) {
           return owned->root->actual_root;
         }
-        return core_.CertifiedRepair().FindActualRoot(WitnessContext(node), remaining);
+        return core_.PvTt().CertifiedRepair().FindActualRoot(WitnessContext(node), remaining);
       };
       diagnostics.prefer_certified_rule = [completed_rule](const Node& node, const auto& retained) {
         const auto owned = completed_rule(node);
@@ -690,8 +696,8 @@ CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
     probe.certificate_reused_nodes = diagnostics.reused_logical_nodes;
     probe.certificate_reason = status.reason;
     probe.certificate_capacity_reason = status.capacity_reason;
-    probe.certificate_read_limit_hit = status.read_limit_hit;
-    probe.certificate_logical_limit_hit = status.logical_limit_hit;
+    probe.stops.Set(PvStopReason::kCertificateReads, status.stops.Has(PvStopReason::kCertificateReads));
+    probe.stops.Set(PvStopReason::kCertificateLogical, status.stops.Has(PvStopReason::kCertificateLogical));
     probe.certificate_stop_hit = status.stop_hit;
     probe.certificate_failed_context = status.context;
     probe.certificate_failed_logical_nodes = status.failed_logical_nodes;
@@ -714,12 +720,12 @@ CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
     if (frozen && ctx.before.Matches(n) &&
         HasCompletedPvProofRootContract(n, *probe.certificate, probe.actual_certificate_cap, forced_root_move,
                                         certificate_node_limit)) {
-      PvCompletedOwnerReceipt value{n, core_.CertifiedRepair().receipt_session, *probe.certificate, frozen};
+      PvCompletedOwnerReceipt value{n, core_.PvTt().CertifiedRepair().receipt_session, *probe.certificate, frozen};
       const auto bytes = value.EstimatedBytes();
       const auto owner = MakePvMemoryOwned<const PvCompletedOwnerReceipt>(bytes, std::move(value));
       if (owner && !PvWorkBudget::ReadScope::Stopped() && consume() &&
-          owner->Matches(n, core_.CertifiedRepair().receipt_session) &&
-          core_.CertifiedRepair().RetainCompletedOwner(n, owner, consume)) {
+          owner->Matches(n, core_.PvTt().CertifiedRepair().receipt_session) &&
+          core_.PvTt().CertifiedRepair().RetainCompletedOwner(n, owner, consume)) {
         probe.rule_certificate = owner->Rule();
         probe.completed_owner = owner;
       }
@@ -746,7 +752,7 @@ bool CertifiedStage::CompareAllAndDefenses(Node& n,
   const auto& forced_root_move = ctx.forced_root_move;
   if (ctx.normal_rule && ctx.compose_rule && ctx.guide_table && !ctx.independent_leaf &&
       !ctx.comparison_child_dependency && !PvRuleReplayActivity::Active() && n.HasReceiptSupportedHistory() &&
-      std::any_of(core_.CertifiedRepair().rule_proofs.begin(), core_.CertifiedRepair().rule_proofs.end(),
+      std::any_of(core_.PvTt().CertifiedRepair().rule_proofs.begin(), core_.PvTt().CertifiedRepair().rule_proofs.end(),
                   [](const auto& owned) { return static_cast<bool>(owned.completed_owner); })) {
     const auto owner_pool_limit = PvWorkBudget::ReadCapacity();
     PvWorkBudget::ReadScope owner_pool{[&] {
@@ -762,8 +768,8 @@ bool CertifiedStage::CompareAllAndDefenses(Node& n,
         return;
       }
       const auto scope = n.DoMoveScoped(move);
-      exact_child = exact_child ||
-                    static_cast<bool>(core_.CertifiedRepair().FindCompletedOwner(n, probe.actual_certificate_cap - 1));
+      exact_child = exact_child || static_cast<bool>(core_.PvTt().CertifiedRepair().FindCompletedOwner(
+                                       n, probe.actual_certificate_cap - 1));
     };
     if (n.GetNodeType() == NodeType::kOrNode) {
       const auto selected = forced_root_move ? forced_root_move : local_guide(n);
@@ -782,33 +788,34 @@ bool CertifiedStage::CompareAllAndDefenses(Node& n,
       PvCompletedOwnerStatus owner_status;
       std::uint64_t acquired_reads = 0, missing = 0;
       const auto provider = [&](Node& child, MateLen cap) {
-        auto owned = core_.CertifiedRepair().FindCompletedOwner(child, cap);
+        auto owned = core_.PvTt().CertifiedRepair().FindCompletedOwner(child, cap);
         if (owned) {
           return owned;
         }
         ++missing;
         PvCompletedOwnerStatus acquisition;
-        const auto fresh = ReadCompletedOwnerProof(child, core_.CertifiedRepair().receipt_session, cap, local_guide,
-                                                   consume, acquisition, certificate_node_limit, read_depth_limit - 1);
+        const auto fresh =
+            ReadCompletedOwnerProof(child, core_.PvTt().CertifiedRepair().receipt_session, cap, local_guide, consume,
+                                    acquisition, certificate_node_limit, read_depth_limit - 1);
         acquired_reads += acquisition.fresh_child_reads;
         probe.certificate_owner_fresh_nodes += acquisition.fresh_h_nodes;
         if (!fresh && acquisition.completed_h) {
-          core_.CertifiedRepair().Retain(*acquisition.completed_h);
+          core_.PvTt().CertifiedRepair().Retain(*acquisition.completed_h);
         }
         if (fresh) {
-          core_.CertifiedRepair().RetainCompletedOwner(child, fresh, consume);
+          core_.PvTt().CertifiedRepair().RetainCompletedOwner(child, fresh, consume);
         }
         return fresh;
       };
       const auto owner = ComposeCompletedOwnerOneStep(
-          n, core_.CertifiedRepair().receipt_session, probe.actual_certificate_cap, local_guide, provider, consume,
-          owner_status, certificate_node_limit, read_depth_limit, forced_root_move);
+          n, core_.PvTt().CertifiedRepair().receipt_session, probe.actual_certificate_cap, local_guide, provider,
+          consume, owner_status, certificate_node_limit, read_depth_limit, forced_root_move);
       probe.certificate_owner_fresh_nodes += owner_status.fresh_h_nodes;
       if (owner_status.completed_h) {
-        core_.CertifiedRepair().Retain(*owner_status.completed_h);
+        core_.PvTt().CertifiedRepair().Retain(*owner_status.completed_h);
       }
       if (owner && owner->Rule()->rule_upper <= max_len && consume() && !PvWorkBudget::ReadScope::Stopped() &&
-          ctx.before.Matches(n) && core_.CertifiedRepair().RetainCompletedOwner(n, owner, consume)) {
+          ctx.before.Matches(n) && core_.PvTt().CertifiedRepair().RetainCompletedOwner(n, owner, consume)) {
         probe.certificate = owner->Actual();
         probe.rule_certificate = owner->Rule();
         probe.completed_owner = owner;
@@ -817,7 +824,7 @@ bool CertifiedStage::CompareAllAndDefenses(Node& n,
         probe.certificate_reused_nodes = owner_status.reused_logical_nodes;
         probe.certificate_reason = "certified";
         probe.certificate_capacity_reason = "none";
-        probe.context_restored = owner->Matches(n, core_.CertifiedRepair().receipt_session);
+        probe.context_restored = owner->Matches(n, core_.PvTt().CertifiedRepair().receipt_session);
         probe.validation_nodes = ProbeCountedNodes(ctx) - probe.search_nodes;
         probe.validation_ms = ProbeElapsed(ctx) - probe.search_ms;
         probe.rule_pool_remaining = owner_pool_limit - std::min(owner_pool_limit, owner_pool_reads);
@@ -828,7 +835,7 @@ bool CertifiedStage::CompareAllAndDefenses(Node& n,
       probe.certificate_reason = "shared_read_cap";
       probe.certificate_capacity_reason = "read_limit";
       probe.certificate_stop_hit = true;
-      probe.certificate_read_limit_hit = true;
+      probe.stops.Set(PvStopReason::kCertificateReads);
       probe.context_restored = before == WitnessContext(n) && ctx.before.sfen == n.Pos().sfen();
       return true;
     }
@@ -843,7 +850,7 @@ bool CertifiedStage::ProbePrivatePressureStopped(Node& n,
   if (!local_core.PrivateGcPressureStopped()) {
     return false;
   }
-  probe.result = tt::SearchResult::MakeFirstVisit(1, 1);
+  probe.result = tt::SearchResult::MakeFirstVisit(kPnDnStep, kPnDnStep);
   probe.search_reason = "private_tt_pressure";
   probe.certificate_reason = "private_tt_pressure";
   probe.certificate_stop_hit = true;
@@ -900,7 +907,7 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
     // counter/TT/残時間を保持し、元の3M上限までだけ再開する。全体stopは解除しない。
     local_core->SetPvNodeEnd(PvWorkBudget::End(ctx.shared_start_nodes, probe.node_stop_limit));
     if (!local_core->ShouldStop()) {
-      local_core->SetIsolatedSeedSource(&core_.CertifiedRepair());
+      local_core->SetIsolatedSeedSource(&core_.PvTt().CertifiedRepair());
       probe.result = local_core->SearchIsolatedProbe(n, {kInfinitePnDn, kInfinitePnDn}, probe.search_len, budget);
     }
   }
@@ -969,9 +976,7 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
       {
         const auto scope = n.DoMoveScoped(*forced_root_move);
         const auto child_pv = local_core->ConstructPv(
-            n,
-            {probe.result.SearchedLen() - 1,
-             [&](const MovesFromRoot& pv) { return ValidatePvSuffix(n, pv, nullptr) && IsStrictPvTerminal(n, pv); }},
+            n, {probe.result.SearchedLen() - 1, [&](const MovesFromRoot& pv) { return IsStrictValidPv(n, pv); }},
             {&unused});
         if (child_pv && !local_core->PrivateGcPressureStopped()) {
           refined = MovesFromRoot{};
@@ -979,8 +984,7 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
           for (const Move move : *child_pv) {
             refined->Push(move);
           }
-          if (child_pv->size() < static_cast<std::size_t>(max_len.Len()) && ValidatePvSuffix(n, *child_pv, nullptr) &&
-              IsStrictPvTerminal(n, *child_pv)) {
+          if (child_pv->size() < static_cast<std::size_t>(max_len.Len()) && IsStrictValidPv(n, *child_pv)) {
             const auto value = probe.table->Retrieve<LookupMode::kExactLen>(n, max_len - 1).result;
             if (value.Pn() == 0 && value.SearchedLen() < max_len) {
               child_result = value;
@@ -996,9 +1000,7 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
     } else {
       std::shared_ptr<const PvOrdinaryRuleResult> ordinary;
       refined = local_core->ConstructPv(
-          n,
-          {probe.result.SearchedLen(),
-           [&](const MovesFromRoot& pv) { return ValidatePvSuffix(n, pv, nullptr) && IsStrictPvTerminal(n, pv); }},
+          n, {probe.result.SearchedLen(), [&](const MovesFromRoot& pv) { return IsStrictValidPv(n, pv); }},
           {&unused, ordinary_capture ? &ordinary : nullptr});
       if (ordinary && before.Matches(n) && ordinary->context_ == WitnessContext(n) &&
           ordinary->owner_ == n.ReceiptOwnerIdentity() && ordinary->sfen_.View() == n.Pos().sfen() &&
@@ -1071,8 +1073,7 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
         }
       }
       if (!local_core->PrivateGcPressureStopped() && refined &&
-          refined->size() <= static_cast<std::size_t>(max_len.Len()) && ValidatePvSuffix(n, *refined, nullptr) &&
-          IsStrictPvTerminal(n, *refined)) {
+          refined->size() <= static_cast<std::size_t>(max_len.Len()) && IsStrictValidPv(n, *refined)) {
         const auto value = probe.table->Retrieve<LookupMode::kExactLen>(n, max_len).result;
         if (value.Pn() == 0 && value.SearchedLen() <= max_len) {
           probe.result = value;
@@ -1083,7 +1084,8 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
   if (ProbePrivatePressureStopped(n, ctx, *local_core, probe)) {
     return true;
   }
-  probe.local_node_limit_hit = local_core->PvNodeEnd() && core_.Monitor().NodeCount() >= *local_core->PvNodeEnd();
+  probe.stops.Set(PvStopReason::kLocalNodes,
+                  local_core->PvNodeEnd() && core_.Monitor().NodeCount() >= *local_core->PvNodeEnd());
   probe.search_nodes = ProbeCountedNodes(ctx);
   probe.search_seed_hits = local_core->IsolatedSeedHits();
   probe.search_ms = ProbeElapsed(ctx);
@@ -1268,8 +1270,7 @@ void CertifiedStage::ComposeProbeVirtualRule(Node& n,
     const PieceType piece = move_dropped_piece(drop);
     PvWitnessContext adjusted_context;
     {
-      native.Pos().steal_hand(piece);
-      const auto restore = Defer([&] { native.Pos().give_hand(piece); });
+      const auto restore = StealHandScoped(native, piece);
       adjusted_context = WitnessContext(native);
     }
     const auto found = ledger.requests.find(adjusted_context);
@@ -1369,8 +1370,7 @@ void CertifiedStage::ComposeProbeVirtualRule(Node& n,
         acquire(request, false, request.observed_cap);
       }
       if (request.native_proof && shared_consume()) {
-        native.Pos().steal_hand(piece);
-        const auto restore = Defer([&] { native.Pos().give_hand(piece); });
+        const auto restore = StealHandScoped(native, piece);
         if (WitnessContext(native) != request.adjusted || native.Pos().sfen() != request.adjusted_sfen) {
           request.reason = "adjusted_context_mismatch";
           return std::nullopt;

@@ -19,10 +19,10 @@ inline bool IsThresholdsExceeded(PnDn pn, PnDn dn, const SearchThresholds& thres
 inline SearchThresholds ApplyTCA(const SearchThresholds& thresholds, PnDn pn, PnDn dn) {
   SearchThresholds new_thresholds = thresholds;
   if (pn > 0 && pn < kInfinitePnDn) {
-    new_thresholds.thpn = std::max(thresholds.thpn, pn + 1);
+    new_thresholds.thpn = std::max(thresholds.thpn, pn + kPnDnStep);
   }
   if (dn > 0 && dn < kInfinitePnDn) {
-    new_thresholds.thdn = std::max(thresholds.thdn, dn + 1);
+    new_thresholds.thdn = std::max(thresholds.thdn, dn + kPnDnStep);
   }
   return new_thresholds;
 }
@@ -30,8 +30,10 @@ inline SearchThresholds ApplyTCA(const SearchThresholds& thresholds, PnDn pn, Pn
 inline SearchThresholds NextThresholds(SearchThresholds curr, PnDn pn, PnDn dn, std::uint32_t thread_id) {
   const double ratio = 1.7 + 0.3 * thread_id;
   const auto expand = [ratio](PnDn value) {
-    const double expanded = static_cast<double>(value) * ratio;
-    return expanded >= kInfinitePnDn ? kInfinitePnDn : static_cast<PnDn>(expanded) + 1;
+    // 刻みの倍数に切り捨ててから伸ばし、刻みを変えても旧来の 1 単位の伸び方を保つ。
+    const PnDn steps = value / kPnDnStep;
+    const double expanded = static_cast<double>(steps) * ratio;
+    return expanded * kPnDnStep >= kInfinitePnDn ? kInfinitePnDn : (static_cast<PnDn>(expanded) + 1) * kPnDnStep;
   };
 
   return {ClampPnDn(curr.thpn, expand(pn), kInfinitePnDn), ClampPnDn(curr.thdn, expand(dn), kInfinitePnDn)};

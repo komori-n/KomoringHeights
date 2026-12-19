@@ -12,6 +12,7 @@
 #include "komori/common/ranges.hpp"
 #include "komori/common/span.hpp"
 #include "komori/search/expansion/child_results.hpp"
+#include "komori/search/expansion/edge_cost.hpp"
 #include "komori/search/expansion/expansion_view.hpp"
 #include "komori/search/expansion/initial_estimation.hpp"
 #include "komori/search/expansion/lazy_expansion_table.hpp"
@@ -80,6 +81,12 @@ class LocalExpansion {
     const Color us = n.Us();
     const Square king_sq = n.AndKingSquare();
     detail::InitialAttackCache initial_attacks{n.Pos()};
+    if (n.GetDepth() == 0) {
+      detail::ResetSettledChecks();
+    }
+    // 王手の子には、読んだ後も経験則の pn の差を辺のコストとして足す(df-pn+)。初めて見る子は初期 pn に含まれる。
+    edge_weight_ =
+        type == NodeType::kOrNode && detail::tl_edge_cost_enabled ? detail::tl_settled_checks.edge_cost_weight : 0;
 
     // 同じ親局面の兄弟を先読みし、評価・snapshot取得は従来の順で行う。
     // ループ中の一時着手は必ず親を復元するため、先読みした盤面キーを後の履歴・TT読取りにも使う。
@@ -96,9 +103,16 @@ class LocalExpansion {
       assert(board_keys[i_raw] == n.BoardKeyAfter(move.move));
       // relaxed展開のbreakより後の手を評価しないよう、走査した時点で評価値を設定する。
       mp_[i_raw].value = EvaluateRoughly(us, king_sq, move.move);
-      captured_pieces_[i_raw] = CapturedPieceType(n, move.move);
+      captured_pieces_[i_raw] = static_cast<std::uint8_t>(CapturedPieceType(n, move.move));
+      ChildInitialEstimate initial{initial_attacks};
       auto result = RetrieveChildResult<S>(tt, n, move.move, len, board_keys[i_raw], result_overlay_context,
-                                           result_overlay, overlay_proven_only, initial_attacks);
+                                           result_overlay, overlay_proven_only, initial);
+      if (edge_weight_ != 0 && !result.IsFinal()) {
+        // TT が引けた子では、初期値のうち王手の経験則の pn だけを求める。
+        const PnDn check_pn =
+            initial.check_pn != kNoCheckPn ? initial.check_pn : CheckPnOf(n.Pos(), move.move, initial_attacks);
+        edges_[i_raw] = detail::SaturateEdgeCost(detail::CheckEdgeCost(check_pn, edge_weight_));
+      }
       auto action = HandleLazyExpansion<S>(i_raw, result, type, false);
       if (action == LazyAction::kContinue) {
         const auto maybe_final = ApplyObviousFinalCheck<S>(tt, n, move.move, visit_state, result, board_keys[i_raw]);
@@ -118,6 +132,29 @@ class LocalExpansion {
       }
     }
 
+    // 辺のコストは未決着の兄弟の最小との差にする(差にしない形より調整用の B+C が良かった)。
+    if (edge_weight_ != 0) {
+      PnDn lowest = kInfinitePnDn;
+      for (std::uint32_t i_raw = 0; i_raw < initialized_size_; ++i_raw) {
+        if (!child_results_[i_raw].IsFinal()) {
+          lowest = std::min<PnDn>(lowest, edges_[i_raw]);
+        }
+      }
+      for (std::uint32_t i_raw = 0; i_raw < initialized_size_; ++i_raw) {
+        const auto& result = child_results_[i_raw];
+        if (result.IsFinal()) {
+          edges_[i_raw] = 0;
+          continue;
+        }
+        edges_[i_raw] = static_cast<detail::EdgeCostValue>(edges_[i_raw] - lowest);
+        if (result.GetUnknownData().visit_state != VisitState::kFirstVisit) {
+          auto with_edge = result;
+          with_edge.AddUnknownPn(edges_[i_raw]);
+          child_results_.ReplaceForInit(i_raw, with_edge);
+        }
+      }
+    }
+
     child_results_.FinalizeInitialization();
   }
 
@@ -131,6 +168,9 @@ class LocalExpansion {
 
   bool DoesHaveOldChild() const { return has_old_child_; }
 
+  /// 並び順 `i` 番目の子へ渡す pn のしきい値から引く量。
+  PnDn EdgeCostAt(std::uint32_t i) const { return edge_weight_ == 0 ? 0 : edges_[child_results_.RawIndex(i)]; }
+
   Span<const ExtMove> Moves() const { return mp_; }
 
   Snapshot ToSnapshot() const {
@@ -139,7 +179,8 @@ class LocalExpansion {
     snapshot.initialized_size = initialized_size_;
     snapshot.moves.reserve(mp_.size());
     for (std::uint32_t i_raw = 0; i_raw < mp_.size(); ++i_raw) {
-      snapshot.moves.push_back({mp_[i_raw].move, mp_[i_raw].value, captured_pieces_[i_raw], excluded_[i_raw]});
+      snapshot.moves.push_back(
+          {mp_[i_raw].move, mp_[i_raw].value, static_cast<PieceType>(captured_pieces_[i_raw]), excluded_[i_raw]});
     }
     snapshot.children = child_results_.ToSnapshot(mp_.size());
     snapshot.lazy = lazy_expansion_.ToSnapshot(mp_.size());
@@ -153,7 +194,7 @@ class LocalExpansion {
     has_old_child_ = snapshot.has_old_child;
     for (std::uint32_t i_raw = 0; i_raw < mp_.size() && i_raw < snapshot.moves.size(); ++i_raw) {
       mp_[i_raw].value = snapshot.moves[i_raw].value;
-      captured_pieces_[i_raw] = snapshot.moves[i_raw].captured_piece;
+      captured_pieces_[i_raw] = static_cast<std::uint8_t>(snapshot.moves[i_raw].captured_piece);
       excluded_[i_raw] = snapshot.moves[i_raw].excluded;
     }
     child_results_.Restore(snapshot.children);
@@ -220,9 +261,18 @@ class LocalExpansion {
         tt->StoreAfter(n, mp_[i_raw].move, search_result);
       }
     }
-    child_results_.Update(i, search_result);
+    if (edge_weight_ != 0 && !search_result.IsFinal()) {
+      auto with_edge = search_result;
+      with_edge.AddUnknownPn(edges_[i_raw]);
+      child_results_.Update(i, with_edge);
+    } else {
+      child_results_.Update(i, search_result);
+    }
 
     if (!orig_was_final && search_result.IsFinal()) {
+      if (n.GetNodeType() == NodeType::kOrNode && detail::tl_edge_cost_enabled) {
+        detail::RecordSettledCheck(search_result.Pn() == 0);
+      }
       lazy_expansion_.Remove(i_raw);
       if (std::optional<std::uint32_t> maybe_next = NextUnexcluded(i_raw)) {
         const std::uint32_t next_j_raw = *maybe_next;
@@ -306,6 +356,21 @@ class LocalExpansion {
  private:
   enum class LazyAction : std::uint8_t { kSkip, kContinue, kBreak };
 
+  /// 経験則の pn は有限なので、未計算の印に使える。
+  static constexpr PnDn kNoCheckPn = kInfinitePnDn;
+
+  /// 子の TT が引けず王手の初期値を求めたときだけ、経験則の pn を `check_pn` に残す。辺のコストで使い回す。
+  // std::optional にすると、インライン展開された構築子の 1 node あたりの命令数が増える(#1484)。
+  struct ChildInitialEstimate {
+    detail::InitialAttackCache& attacks;
+    PnDn check_pn{kNoCheckPn};
+  };
+
+  // 通る回数は少ない。構築子へインライン展開すると、ほかの経路の命令数が増える(#1484)。
+  [[gnu::noinline]] static PnDn CheckPnOf(const Position& n, Move move, detail::InitialAttackCache& attacks) {
+    return detail::OrCheckHeuristic(n, move, &attacks).pn;
+  }
+
   template <LookupMode S>
   tt::SearchResult RetrieveChildResult(tt::TranspositionTable& tt,
                                        const Node& n,
@@ -315,14 +380,20 @@ class LocalExpansion {
                                        const void* result_overlay_context,
                                        ResultOverlay result_overlay,
                                        bool overlay_proven_only,
-                                       detail::InitialAttackCache& initial_attacks) {
+                                       ChildInitialEstimate& initial) {
     const Hand hand = n.OrHandAfter(move);
     if (const auto maybe_depth = n.RepetitionStartOrInferior(board_key, hand)) {
       return tt::SearchResult::MakeRepetition(hand, *maybe_depth);
     }
 
-    const auto retrieved =
-        tt.RetrieveAfter<S>(n, move, len, board_key, hand, MakeInitialEvaluationFunc(n, move, &initial_attacks));
+    const auto retrieved = tt.RetrieveAfter<S>(n, move, len, board_key, hand, [&]() {
+      if (n.GetNodeType() == NodeType::kOrNode) {
+        const auto heuristic = detail::OrCheckHeuristic(n.Pos(), move, &initial.attacks);
+        initial.check_pn = heuristic.pn;
+        return detail::OrInitialPnDn(heuristic);
+      }
+      return detail::InitialPnDnPlusAndNode(n.Pos(), move, &initial.attacks);
+    });
     has_old_child_ = has_old_child_ || retrieved.has_old_child;
     return result_overlay != nullptr && (!overlay_proven_only || retrieved.result.Pn() == 0)
                ? result_overlay(result_overlay_context, n, move, len, retrieved)
@@ -404,8 +475,12 @@ class LocalExpansion {
 
   Span<ExtMove> mp_;
   // 比較対象は走査済みの手に限り、構築時に個別に設定する。
-  std::array<PieceType, kMaxMovesPerNode> captured_pieces_;
+  /// `PieceType` を 1 byte で持つ。`SearchCore` は展開を数千個抱えるので、大きさの上限に収める。
+  std::array<std::uint8_t, kMaxMovesPerNode> captured_pieces_;
   std::bitset<kMaxMovesPerNode> excluded_{};
+  std::array<detail::EdgeCostValue, kMaxMovesPerNode>
+      edges_;  ///< `edge_weight_ != 0` のとき、未決着で走査済みの子だけ有効
+  PnDn edge_weight_{};
   std::uint32_t initialized_size_{};  ///< 探索結果を設定済みの先頭要素数
   LazyExpansionTable lazy_expansion_;
   ChildResults<ResultComparer> child_results_;
@@ -423,8 +498,8 @@ inline bool LocalExpansion::ResultComparer::operator()(OrderedIndices::IndexType
       order != 0) {
     return order < 0;
   }
-  return comparer_({self_->child_results_[lhs], self_->mp_[lhs], self_->captured_pieces_[lhs]},
-                   {self_->child_results_[rhs], self_->mp_[rhs], self_->captured_pieces_[rhs]});
+  return comparer_({self_->child_results_[lhs], self_->mp_[lhs], static_cast<PieceType>(self_->captured_pieces_[lhs])},
+                   {self_->child_results_[rhs], self_->mp_[rhs], static_cast<PieceType>(self_->captured_pieces_[rhs])});
 }
 // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index)
 

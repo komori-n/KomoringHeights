@@ -37,6 +37,22 @@ TEST(PvMemoryBudgetTest, SharedOwnersCopiesAndFinalReleaseUseCurrentStorage) {
   EXPECT_EQ(budget->Peak(), 400U);
 }
 
+TEST(PvMemoryBudgetTest, ConcurrentReservationSharesTheLimitWithoutTouchingHitOrPeak) {
+  PvMemoryBudget budget{500};
+  ASSERT_TRUE(budget.ReserveConcurrent(300));
+  EXPECT_FALSE(budget.ReserveConcurrent(201));
+  EXPECT_FALSE(budget.Hit());
+  EXPECT_EQ(budget.Peak(), 0U);
+
+  // PV thread は別 thread の予約を除いた残りだけを使える。
+  EXPECT_TRUE(budget.Reserve(200));
+  EXPECT_FALSE(budget.Reserve(1));
+  EXPECT_TRUE(budget.Hit());
+  budget.Release(300);
+  budget.Release(200);
+  EXPECT_EQ(budget.Used(), 0U);
+}
+
 TEST(PvMemoryBudgetTest, OtherThreadFinalReleaseReturnsTheAtomicPayloadCharge) {
   const auto budget = std::make_shared<PvMemoryBudget>(500);
   const PvMemoryBudgetScope scope{budget, 0};

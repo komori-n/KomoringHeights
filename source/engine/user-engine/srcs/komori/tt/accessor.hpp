@@ -640,8 +640,8 @@ RetrieveResult RetrieveImpl(const Context& context,
                             std::optional<MateLen> len,
                             RepetitionJudge&& repetition_judge,
                             EvalFunc&& eval_func) {
-  PnDn pn = 1;
-  PnDn dn = 1;
+  PnDn pn = kPnDnStep;
+  PnDn dn = kPnDnStep;
 
   bool has_old_child = false;
   bool found_exact = false;

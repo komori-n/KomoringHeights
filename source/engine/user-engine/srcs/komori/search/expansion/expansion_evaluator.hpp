@@ -180,7 +180,7 @@ SearchThresholds CalcChildThresholds(const ExpansionView<Comparer>& view,
                                      const SearchThresholds& thresholds) {
   const PnDn thphi = ::komori::Phi(thresholds.thpn, thresholds.thdn, type);
   const PnDn thdelta = ::komori::Delta(thresholds.thpn, thresholds.thdn, type);
-  const PnDn child_thphi = std::min<PnDn>(thphi, SecondPhi(view, type) + 1);
+  const PnDn child_thphi = std::min<PnDn>(thphi, SecondPhi(view, type) + kPnDnStep);
   const PnDn child_thdelta = sub_sat<PnDn>(thdelta, view.Results().DeltaExceptMax());
   return type == NodeType::kOrNode ? SearchThresholds{child_thphi, child_thdelta}
                                    : SearchThresholds{child_thdelta, child_thphi};

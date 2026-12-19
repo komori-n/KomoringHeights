@@ -72,7 +72,7 @@ COMMON_SRCS := \
     ../../testcmd/normal_test_cmd.cpp \
     ../../testcmd/benchmark.cpp
 
-.PHONY: clean test test-slow test-product-flags test-product-flags-locked run-test-product-flags test-assert-engine run-test-assert-engine test-pv-regressions lint-full lint-changed check-hooks run-test run-test-slow run-test-pv-regressions run-lint-full test-python test-binary pgo check-no-unit-test-code coverage docs FORCE_TEST_BUILD_CONFIG
+.PHONY: clean test test-slow test-product-flags test-product-flags-locked run-test-product-flags test-assert-engine run-test-assert-engine test-pv-regressions lint-full lint-changed check-hooks run-test run-test-slow run-test-pv-regressions test-pv-regressions-construction run-test-pv-regressions-construction run-lint-full test-python test-binary pgo check-no-unit-test-code coverage docs FORCE_TEST_BUILD_CONFIG
 
 # -------------------------
 # 単体テスト
@@ -144,7 +144,14 @@ TEST_SOURCES := \
     $(COMMON_SRCS) \
     srcs/komori/search/core/search_core.cpp \
     srcs/komori/search/core/search_core_diagnostics.cpp \
+    srcs/komori/search/construct/display/display_stage.cpp \
+    srcs/komori/search/construct/display/memo_root_display.cpp \
+    srcs/komori/search/construct/display/short_candidates_display.cpp \
+    srcs/komori/search/construct/refine/refine_selection.cpp \
+    srcs/komori/search/construct/refine/refine_iteration.cpp \
+    srcs/komori/search/construct/refine/refine_stage.cpp \
     srcs/komori/search/construct/interposition/interposition_stage.cpp \
+    srcs/komori/search/construct/interposition/redundancy_tighten.cpp \
     srcs/komori/search/construct/certified/certified_probe.cpp \
     srcs/komori/search/construct/certified/certified_repair.cpp \
     srcs/komori/search/construct/shorten/shorten_stage.cpp \
@@ -228,7 +235,7 @@ check-no-unit-test-code:
 # 並列に走らせた検査どうしがメモリやCPUを食い潰さないよう、重い検査は git の共通dir 下の共有ロックを排他で取って実行する。
 # ロックは2つあり、同じロックの検査どうしは1本ずつ、違うロックの検査は同時に動く。
 #   BUILD_LOCK      : lint-full, test-product-flags
-#   REGRESSION_LOCK : test-pv-regressions, test-assert-engine
+#   REGRESSION_LOCK : test-pv-regressions, test-pv-regressions-construction, test-assert-engine
 # macOS には flock(1) がないため、script/heavy_lock.py（fcntl.flock）でロックを取る。
 # 公開target がロック越しに run-<target> を呼ぶ。本体は run-<target> にある。
 # 待ち時間の上限は HEAVY_LOCK_TIMEOUT 秒（既定1時間）で、超えると終了コード75で失敗する。
@@ -280,6 +287,9 @@ test-product-flags-locked:
 
 test-pv-regressions:
 	$(call RUN_HEAVY_LOCKED,test-pv-regressions,$(REGRESSION_LOCK))
+
+test-pv-regressions-construction:
+	$(call RUN_HEAVY_LOCKED,test-pv-regressions-construction,$(REGRESSION_LOCK))
 
 lint-full:
 	$(call RUN_HEAVY_LOCKED,lint-full,$(BUILD_LOCK))
@@ -369,6 +379,21 @@ run-test-pv-regressions:
 	if [ "$(PV_REGRESSION_ENGINE)" = "../../kh-usi-engine" ]; then \
 		python3 script/build_artifact_manifest.py --kind pv-regressions --write; \
 	fi
+
+# 根の返却則の読み（root_retsq_line）を切り、Threads=1 の回帰局面を通常の手順構築だけで解く。
+# 既定では短い問題の多くがその読みで終わり、構築を通らない。期待手数 +PV_CONSTRUCTION_MARGIN 手以内、
+# 手順あり、origin=fallback なしを確かめる（run_usi_cases.py --construction-margin）。検査stampは書かない。
+PV_CONSTRUCTION_YAMLS := $(PV_REGRESSION_YAMLS_T1) tests/integration/short1000_exact_length.yaml
+PV_CONSTRUCTION_MARGIN ?= 2
+
+run-test-pv-regressions-construction:
+	@set -e; out=$$(mktemp); fails=$$(mktemp); trap 'rm -f $$out $$fails' EXIT; for f in $(PV_CONSTRUCTION_YAMLS); do \
+		echo "== $$f (threads 1, root_retsq_line=false)"; \
+		python3 script/run_usi_cases.py $$f -e $(PV_REGRESSION_ENGINE) --threads 1 --jobs $(PV_REGRESSION_T1_JOBS) --timeout-sec 120 \
+			--setting root_retsq_line=false --construction-margin $(PV_CONSTRUCTION_MARGIN) > $$out || rc=1; \
+		grep -v "\"status\": \"pass\"" $$out || true; \
+		python3 script/summarize_failed_cases.py $$f < $$out >> $$fails; \
+	done; if [ -n "$${rc:-}" ]; then cat $$fails; echo "test-pv-regressions-construction failed: $$(wc -l < $$fails) failed case(s) (0 means the runner itself failed; see output above)"; exit 1; fi
 
 # 全件を1回で流すため、時間上限は fast より広い。
 run-test-product-flags: TEST_TIMEOUT_SEC := 1800

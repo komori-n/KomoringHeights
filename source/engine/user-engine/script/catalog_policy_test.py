@@ -14,7 +14,8 @@ USER_ENGINE = Path(__file__).resolve().parents[1]
 REPO_ROOT = USER_ENGINE.parents[2]
 
 # 目録に載せない script/ 直下のファイル。子ディレクトリは自身の README.md を目録にする。
-CATALOG_IGNORED = {"README.md", "__pycache__"}
+# `.pytest_cache` は子ディレクトリで pytest を実行すると作られる。
+CATALOG_IGNORED = {"README.md", "__pycache__", ".pytest_cache"}
 
 # 「問題固有の名前」「SFEN 文字列リテラル」の例外。理由を付け、件数を増やさない（lint-baseline.json の趣旨）。
 SRCS_LITERAL_ALLOWED: dict[str, str] = {}

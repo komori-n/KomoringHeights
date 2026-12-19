@@ -23,6 +23,43 @@ pv_budget_regressions:
       sfen: k8/9/9/1L7/9/9/r8/9/L8 b r2b4g4s4n2l18p 1
       result: proven
       mate_len: 3
+    # short1000 #551。構築は 6g5f S*4g から始まる15手を返すが、S*4g は最長の応手でない(後は11手、最長は13手)。
+    # 2 thread 以上でも根の返却則の読みを使い、読み切った返却則の最短の手順を採る。
+    - name: short1000-551-root-retsq-line-concurrent
+      sfen: 9/9/9/9/9/6S2/2R+BR4/6k2/9 b b4g3s4n4l18p 1
+      result: proven
+      mate_len: 15
+      exit: root_retsq_line
+      pv_prefix: 3f2g 3h3i 7g7i 3i2h 7i7h P*6h 7h6h P*5h 6h5h 2h1i 5h1h 1i2i 5g5i S*3i 6g5f
+    # #1481 の違反36問の rank 43(v6)。返却則の読みは約430万読み(約2秒)かかり、構築を始めた後に読み切る。読み切った時点で
+    # 構築を止め、返却則の最短の7手を採る。
+    - name: v6-rank43-root-retsq-line-stops-construction
+      sfen: 8k/7lr/R7+L/8S/9/9/9/9/9 b 2P2b4g3s4n2l16p 1
+      result: proven
+      mate_len: 7
+      exit: root_retsq_line
+      pv_prefix: 9c9a+ N*2a 1c1b 1a1b P*1c 1b1a R*1b
+    # v6 unsound rank 195。構築だけでは 5h6i の後に G*6h を選び、25手のまま PV の総 node 上限で止まる。
+    # MultiPV>1 でも根の返却則の読み(約305万読み)を構築と並べ、返却則の最短の17手を採る。go mate は MultiPV を
+    # 1として扱うので go byoyomi で読む。
+    - name: v6-unsound-195-root-retsq-line-multipv
+      sfen: 9/9/9/9/2+R6/3+B1g2+R/4g4/2G1kg+L2/5b3 b 4s4n3l18p 1
+      go: byoyomi
+      engine_opts:
+        MultiPV: 3
+      result: proven
+      mate_len: 17
+      exit: root_retsq_line
+      pv_prefix: 3h4h 5h6i 7h7i 6i5i 4h4i 5i4i B*5h 5g5h 1f1i 4i3h 1i3i 3h4g G*3g 4f3g 7e4e B*4f 6f5f
+    # v6 unsound rank 379。6e6d の後の応手 5d4e(13手)は、先に読む 5d4c が17手以内で詰んだ後に初めて読まれる。
+    # cap 17 で直接読むと約3,000万読みかかって根の返却則の読みが尽き、構築の23手が残る。小さい cap から読めば
+    # 返却則の最短の19手を採る。
+    - name: v6-unsound-379-root-retsq-line-deepening
+      sfen: 9/3+R5/4g4/3gkp3/3RB4/9/4S4/9/9 b b2g3s4n4l17p 1
+      result: proven
+      mate_len: 19
+      exit: root_retsq_line
+      pv_prefix: 6e6d 5d4c G*3c 4c3c 6b5c L*4c 5e4d
     - name: bare-kings-no-mate
       sfen: 4k4/9/9/9/9/9/9/9/4K4 b - 1
       nomate: true

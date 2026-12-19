@@ -123,6 +123,9 @@ class ShortenStage {
   static std::optional<MateLen> RootShorterProbeLen(const ShortenOrLoop& loop, const ResolveCandidate& candidate);
   /// slack超過で除外する新しい子証明を、slack内の長さ上限で読み直す。上限内の証明が得られたら true。
   bool ReprobeLongNewProof(ShortenOrLoop& loop, ResolveCandidate& candidate);
+  /// 目標より大きく長い旧証明を持つ子を、旧証明の再帰の前に目標の手数上限の新しい探索で読み直す。
+  /// 上限内の証明が得られたら書込みを残して true、得られなければ書込みを戻す。
+  bool ReprobeFarLongerProof(ShortenOrLoop& loop, ResolveCandidate& candidate);
   /// 根で probe 1回の後も未解決の初手を、pn の小さい順に残りの予算内で読み足す。
   void ExtendRootUnknownProbes(ShortenOrLoop& loop);
   /// 根の未解決の初手1つを、しきい値を倍々にして配分内で probe し、証明できたら `tightened_max_len` を目標に再読する。

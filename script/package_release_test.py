@@ -16,7 +16,7 @@ def make_artifacts(root: Path, names: list[str]) -> Path:
 
 
 class PackageReleaseTest(unittest.TestCase):
-    def test_packages_one_zip_per_binary(self):
+    def package(self, with_brand: bool) -> tuple[list[str], dict[str, list[str]], int, dict[str, bytes]]:
         names = [
             "KomoringHeights-windows-AVX2.exe",
             "KomoringHeights-windows-AVX2_ja.txt",
@@ -27,9 +27,17 @@ class PackageReleaseTest(unittest.TestCase):
             artifacts = make_artifacts(root, names)
             with zipfile.ZipFile(artifacts / package_release.WASM_ARCHIVE, "w") as wasm:
                 wasm.writestr("kh.js", "dummy")
-            archives = package_release.package(artifacts, root / "dist", "2.0.0-rc.1")
+            archives = package_release.package(artifacts, root / "dist", "2.0.0-rc.1", with_brand)
             contents = {path.name: zipfile.ZipFile(path).namelist() for path in archives}
             mode = zipfile.ZipFile(root / "dist/KomoringHeights-2.0.0-rc.1-windows-AVX2.zip").infolist()[0]
+            brand = {}
+            if with_brand:
+                wasm_zip = zipfile.ZipFile(root / "dist/KomoringHeights-2.0.0-rc.1-wasm.zip")
+                brand = {name: wasm_zip.read(name) for name in package_release.BRAND_ENTRIES}
+        return names, contents, mode.external_attr >> 16, brand
+
+    def test_packages_one_zip_per_binary_without_brand(self):
+        names, contents, mode, _ = self.package(with_brand=False)
         self.assertEqual(
             contents,
             {
@@ -38,7 +46,22 @@ class PackageReleaseTest(unittest.TestCase):
                 "KomoringHeights-2.0.0-rc.1-windows-AVX2.zip": [names[0], names[1], "Copying.txt"],
             },
         )
-        self.assertEqual(mode.external_attr >> 16, 0o100755)
+        self.assertEqual(mode, 0o100755)
+
+    def test_with_brand_adds_logos_to_every_zip(self):
+        names, contents, mode, brand = self.package(with_brand=True)
+        logos = ["eval/banner.png", "KomoringHeights.ico", "LICENSE-brand.txt"]
+        self.assertEqual(
+            contents,
+            {
+                "KomoringHeights-2.0.0-rc.1-wasm.zip": ["kh.js", "Copying.txt", *logos],
+                "KomoringHeights-2.0.0-rc.1-android-arm64-v8a.zip": [names[2], "Copying.txt", *logos],
+                "KomoringHeights-2.0.0-rc.1-windows-AVX2.zip": [names[0], names[1], "Copying.txt", *logos],
+            },
+        )
+        self.assertEqual(mode, 0o100755)
+        for name, path in package_release.BRAND_ENTRIES.items():
+            self.assertEqual(brand[name], path.read_bytes(), name)
 
     def test_rejects_missing_translation_and_unknown_file(self):
         for names in (["KomoringHeights-linux-AVX2"], ["user-linux-AVX2"]):

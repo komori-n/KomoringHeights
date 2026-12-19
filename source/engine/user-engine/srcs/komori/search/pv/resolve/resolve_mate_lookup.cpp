@@ -27,7 +27,7 @@ bool IsTooLongResolveMateProven(const tt::SearchResult& result, MateLen max_len)
 }
 
 tt::SearchResult ResolveMateLookupMissUnknown() {
-  return tt::SearchResult::MakeUnknown(1, 1);
+  return tt::SearchResult::MakeUnknown(kPnDnStep, kPnDnStep);
 }
 
 tt::SearchResult MakeSearchResult(const NodeValue& entry, Move pv_move) {
@@ -40,7 +40,8 @@ tt::SearchResult MakeSearchResult(const NodeValue& entry, Move pv_move) {
     }
     return tt::SearchResult::MakeDisproven(entry.hand, entry.len);
   }
-  return tt::SearchResult::MakeUnknown(std::max<PnDn>(1, entry.pn), std::max<PnDn>(1, entry.dn), entry.len);
+  return tt::SearchResult::MakeUnknown(std::max<PnDn>(kPnDnStep, entry.pn), std::max<PnDn>(kPnDnStep, entry.dn),
+                                       entry.len);
 }
 
 NodeValue MakeProvenValue(Hand current_hand, Hand proof_hand, MateLen len, PieceCount unused) {
@@ -92,8 +93,8 @@ LookupEntry LookupFromSearchResult(Hand current_hand, const tt::SearchResult& re
   LookupEntry entry;
   entry.hand = current_hand;
   entry.len = result.GetUnknownData().searched_len;
-  entry.pn = std::max<PnDn>(1, result.Pn());
-  entry.dn = std::max<PnDn>(1, result.Dn());
+  entry.pn = std::max<PnDn>(kPnDnStep, result.Pn());
+  entry.dn = std::max<PnDn>(kPnDnStep, result.Dn());
   entry.in_tt = in_tt;
   return entry;
 }

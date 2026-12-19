@@ -891,6 +891,18 @@ TEST(PvValidation, FinalVerifierCertifiesLongDiscoveredCheckWithManyAttackerDrop
             diagnostic::FinalPvTerminal::kActualCaptureTree);
 }
 
+// やねうら王 mate9-09#93600。1筋の5升への合を飛車が取り返し続けて詰む。取り返しを4段で打ち切ると不詰とし、
+// 根の返却則の5手を捨てて15手を返していた。
+TEST(PvValidation, FinalVerifierCertifiesFiveInterpositionCaptures) {
+  ::TestNode n{"l5k1l/4B4/r3n+B3/ppsg1G1p1/4P4/4sP3/PPN1g1p2/2G4Rp/L1K5L b N6P2sn3p 145", NodeType::kOrNode};
+  const auto pv = ParseValidatedMoves(*n, "N*2c 3a2b 4d3c 2b1b 2h1h");
+  PvCaptureTerminalStatus status;
+  ASSERT_TRUE(HasActualCaptureTreeTerminal(*n, pv, kAlwaysTrue, &status));
+  EXPECT_EQ(status.kind, PvCaptureTerminalKind::kActualCaptureTree);
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr),
+            diagnostic::FinalPvTerminal::kActualCaptureTree);
+}
+
 TEST(PvValidation, ActualCaptureTreeRejectsEscapeAndRepetition) {
   ::TestNode escape{"6pk1/6b1P/8+P/9/9/9/9/9/7R1 w rb4g4s4n3l15p 1", NodeType::kAndNode};
   EXPECT_FALSE(HasActualCaptureTreeTerminal(*escape, {}, kAlwaysTrue));

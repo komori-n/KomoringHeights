@@ -1039,8 +1039,8 @@ TEST_F(SearchCorePvMate1Test, RedundantOnePlyBoundIsNotAnAllLegalOnePlyCertifica
   PvProofCertificateReadStatus status;
   EXPECT_FALSE(ReadBoundedPvProofCertificate(*n, MateLen{1}, guide, kAlwaysTrue, std::nullopt, &status));
   EXPECT_STREQ(status.reason, "upper_cap");
-  EXPECT_FALSE(status.read_limit_hit);
-  EXPECT_FALSE(status.logical_limit_hit);
+  EXPECT_FALSE(status.stops.Has(PvStopReason::kCertificateReads));
+  EXPECT_FALSE(status.stops.Has(PvStopReason::kCertificateLogical));
   EXPECT_FALSE(status.stop_hit);
   const auto actual = ReadBoundedPvProofCertificate(*n, MateLen{3}, guide, kAlwaysTrue);
   ASSERT_TRUE(actual);

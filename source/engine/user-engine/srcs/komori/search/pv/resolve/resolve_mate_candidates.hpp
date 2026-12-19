@@ -42,6 +42,9 @@ MateLen ValidReplyLen(const ResolveCandidate& candidate);
 // 並び順で最初の印のない proven 候補の ValidReplyLen（なければ 0）。
 MateLen RedundancyValidLen(const std::vector<ResolveCandidate>& candidates);
 
+// 返却則の規則4で空中の合を除く基準 max(M, A)。A は玉の隣の打合で除かれないものの ValidReplyLen の最大。
+MateLen RedundancyAirValidLen(const std::vector<ResolveCandidate>& candidates, MateLen valid_len);
+
 RedundantInterpositionRemovalResult RemoveRedundantInterpositions(std::vector<ResolveCandidate>& candidates,
                                                                   ResolveStats* stats = nullptr);
 

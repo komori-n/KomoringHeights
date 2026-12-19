@@ -36,6 +36,9 @@ class CertifiedStage {
       std::optional<MateLen> rule_max_len = std::nullopt,
       bool expanded_budget = false,
       bool independent_leaf = false);
+  /// 通常TTを読む別の探索本体を作り、その段を `read` に渡す。呼び出し元の探索本体の展開や停止の状態を汚さない。
+  std::optional<PvProofCertificate> ReadWithIndependentCore(
+      const std::function<std::optional<PvProofCertificate>(CertifiedStage&)>& read);
 
   /// 完成Hを保全し、一段・有限件のVを共通有限枠で取得する。
   std::shared_ptr<const PvRuleProofNode> ReadOneLevelPvRule(Node& n,

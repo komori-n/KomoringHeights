@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -151,8 +152,8 @@ EngineOption MakeTestOption() {
   option.enable_pv_validation = true;
   option.root_is_and_node_if_checked = true;
   option.diag.debug_output = true;  // 内部診断のメッセージを検査するテストが多いため有効にする。
-  // 最初の証明から PV を作る経路を確かめるテストが多く、初手を先に短い証明へ替えると検査が成り立たない。
-  option.enable_pre_pv_proof_on_memo_mismatch = false;
+  // 最初の証明から PV を作る経路を確かめるテストが多く、根の返却則の読みで構築を省くと検査が成り立たない。
+  option.enable_root_retsq_line = false;
   return option;
 }
 
@@ -278,38 +279,6 @@ TEST(KomoringHeights, PrePvProofReachesMemoDefinitionMateRank841) {
   ASSERT_FALSE(output.result_pv.empty());
   EXPECT_EQ(output.result_pv.front(), USI::to_move(pos, "4e1e"));
 }
-
-// 最初の証明の初手はメモ定義の最短の初手 2c3c+ と異なるので、factor 0 でも手順構築の前に短い証明を探す。
-class PrePvProofOnMemoMismatch : public ::testing::TestWithParam<bool> {};
-
-TEST_P(PrePvProofOnMemoMismatch, SearchesShorterRootProofOnlyWhenEnabled) {
-  SearchLimitsScope limits_scope;
-  Search::Limits = Search::LimitsType{};
-  Search::Limits.mate = 100000;
-  Position pos;
-  StateInfo state_info;
-  pos.set("9/5G2k/7R1/9/5B3/9/9/9/9 b N 1", &state_info, Threads[0]);
-  EngineOption option = MakeTestOption();
-  option.hash_mb = 32;
-  option.node_limit = std::numeric_limits<std::uint64_t>::max();
-  option.enable_pv_redundant_interposition = true;
-  option.pv_construction_iteration = 4;
-  option.enable_pre_pv_proof_on_memo_mismatch = GetParam();
-  KomoringHeights engine;
-  engine.Init(option);
-  CapturingOutput output;
-  auto& nodes = ResetSearchNodes();
-  std::atomic_bool stop{false};
-  NewCountedSearch(engine, pos, output, nodes, stop);
-  engine.Search(pos, 0);
-
-  ASSERT_TRUE(output.result_state.has_value());
-  ASSERT_EQ(output.result_state->node_state, NodeState::kProven);
-  EXPECT_EQ(output.result_pv.size(), 3U);
-  EXPECT_EQ(HasMessage(output, "pre pv proof: from=4 to=2 root_move=2c3c+"), GetParam());
-}
-
-INSTANTIATE_TEST_SUITE_P(KomoringHeights, PrePvProofOnMemoMismatch, ::testing::Bool());
 
 // 証明に最初の時計確認(100 ms)より長くかかる局面。gtest が Time を reset しないと時間切れで unknown になる。
 // 確かめたいのは証明だけなので、手順構築は省く。
@@ -500,6 +469,138 @@ TEST(KomoringHeights, ReportsChildConstructionQualityForOneMoveMateWithMultipleT
   EXPECT_NE(output.result_state->pv_quality->exit, "not_run");
   EXPECT_NE(output.result_state->pv_quality->exit, "fail_safe");
   EXPECT_EQ(output.result_state->pv_quality->terminal, "strict");
+}
+
+// 証明の直後に根を返却則で読み切れたら、構築を省いてその最短手順を返す。v6 unsound rank 2861 は構築だと19手を返す。
+TEST(KomoringHeights, AdoptsRootRetSqLineWithoutConstruction) {
+  SearchLimitsScope limits_scope;
+  Search::Limits = Search::LimitsType{};
+  Search::Limits.mate = 10000;
+  Position pos;
+  StateInfo state_info;
+  pos.set("9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1", &state_info, Threads[0]);
+  EngineOption option = MakeTestOption();
+  option.node_limit = std::numeric_limits<std::uint64_t>::max();
+  option.enable_root_retsq_line = true;
+  KomoringHeights engine;
+  engine.Init(option);
+  ProgressRecordingOutput output;
+  auto& nodes = ResetSearchNodes();
+  std::atomic_bool stop{false};
+  NewCountedSearch(engine, pos, output, nodes, stop);
+  engine.Search(pos, 0);
+  ASSERT_TRUE(output.result_state && output.result_state->pv_quality);
+  EXPECT_EQ(output.result_pv_size, 15U);
+  EXPECT_EQ(output.result_state->pv_quality->exit, "root_retsq_line");
+  EXPECT_EQ(output.result_state->pv_quality->terminal, "strict");
+}
+
+// 根より前の棋譜は、3回現れた局面があるときだけ返却則の読みを止める。根へ戻る4手を cycles 回指してから探す。
+namespace {
+void SearchRootRetSqLineWithHistory(int cycles, ProgressRecordingOutput& output) {
+  SearchLimitsScope limits_scope;
+  Search::Limits = Search::LimitsType{};
+  Search::Limits.mate = 10000;
+  Position pos;
+  std::deque<StateInfo> states(1);
+  pos.set("9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1", &states.front(), Threads[0]);
+  for (int cycle = 0; cycle < cycles; ++cycle) {
+    for (const char* text : {"9f9e", "5g5f", "9e9f", "5f5g"}) {
+      const Move move = USI::to_move(pos, text);
+      ASSERT_TRUE(MoveList<LEGAL_ALL>{pos}.contains(move));
+      pos.do_move(move, states.emplace_back());
+    }
+  }
+  EngineOption option = MakeTestOption();
+  option.node_limit = std::numeric_limits<std::uint64_t>::max();
+  option.enable_root_retsq_line = true;
+  KomoringHeights engine;
+  engine.Init(option);
+  auto& nodes = ResetSearchNodes();
+  std::atomic_bool stop{false};
+  NewCountedSearch(engine, pos, output, nodes, stop);
+  engine.Search(pos, 0);
+}
+}  // namespace
+
+TEST(KomoringHeights, AdoptsRootRetSqLineWithTwofoldHistory) {
+  ProgressRecordingOutput output;
+  SearchRootRetSqLineWithHistory(1, output);
+  ASSERT_TRUE(output.result_state && output.result_state->pv_quality);
+  EXPECT_EQ(output.result_pv_size, 15U);
+  EXPECT_EQ(output.result_state->pv_quality->exit, "root_retsq_line");
+}
+
+TEST(KomoringHeights, SkipsRootRetSqLineWithThreefoldHistory) {
+  ProgressRecordingOutput output;
+  SearchRootRetSqLineWithHistory(2, output);
+  ASSERT_TRUE(output.result_state && output.result_state->pv_quality);
+  EXPECT_EQ(output.result_state->node_state, NodeState::kProven);
+  EXPECT_NE(output.result_state->pv_quality->exit, "root_retsq_line");
+}
+
+// 100万読みで尽きても、証明が短ければ同じ表で読み足して最短を採る。v6 unsound rank 1952 は約166万読みで9手。
+TEST(KomoringHeights, AdoptsRootRetSqLineInLargeStage) {
+  SearchLimitsScope limits_scope;
+  Search::Limits = Search::LimitsType{};
+  Search::Limits.mate = 60000;
+  Position pos;
+  StateInfo state_info;
+  pos.set("6k2/9/5s3/+R6G1/4N1N2/9/9/9/9 b Sr2b3g2s2n4l18p 1", &state_info, Threads[0]);
+  EngineOption option = MakeTestOption();
+  option.node_limit = std::numeric_limits<std::uint64_t>::max();
+  option.enable_root_retsq_line = true;
+  KomoringHeights engine;
+  engine.Init(option);
+  ProgressRecordingOutput output;
+  auto& nodes = ResetSearchNodes();
+  std::atomic_bool stop{false};
+  NewCountedSearch(engine, pos, output, nodes, stop);
+  engine.Search(pos, 0);
+  ASSERT_TRUE(output.result_state && output.result_state->pv_quality);
+  EXPECT_EQ(output.result_pv_size, 9U);
+  EXPECT_EQ(output.result_state->pv_quality->exit, "root_retsq_line");
+  EXPECT_EQ(output.result_state->pv_quality->terminal, "strict");
+}
+
+// MultiPV>1 では返却則の読みの後にほかの根の手も構築する。short1000 #551 の 6g5f の構築は返却則の最短の 3f2g と同じ
+// 15手になるが、返却則では17手なので、3f2g を bestmove と先頭の行に保つ。
+TEST(KomoringHeights, MultiPvKeepsRootRetSqLineAheadOfSameLengthConstruction) {
+  SearchLimitsScope limits_scope;
+  Search::Limits = Search::LimitsType{};
+  Search::Limits.mate = 0;  // go mate は MultiPV を1として扱う。
+  Position pos;
+  StateInfo state_info;
+  pos.set("9/9/9/9/9/6S2/2R+BR4/6k2/9 b b4g3s4n4l18p 1", &state_info, Threads[0]);
+  EngineOption option = MakeTestOption();
+  option.node_limit = std::numeric_limits<std::uint64_t>::max();
+  option.enable_root_retsq_line = true;
+  option.enable_pv_redundant_interposition = true;
+  option.pv_construction_iteration = 4;  // 構築を1回で止めると 6g5f は17手になり、同手数にならない。
+  option.multi_pv = 3;
+  KomoringHeights engine;
+  engine.Init(option);
+  ProgressRecordingOutput output;
+  auto& nodes = ResetSearchNodes();
+  std::atomic_bool stop{false};
+  NewCountedSearch(engine, pos, output, nodes, stop);
+  engine.Search(pos, 0);
+  ASSERT_TRUE(output.result_state && output.result_state->pv_quality);
+  const Move retsq_move = USI::to_move(pos, "3f2g");
+  const Move constructed_move = USI::to_move(pos, "6g5f");
+  ASSERT_FALSE(output.result_pv.empty());
+  EXPECT_EQ(output.result_pv.front(), retsq_move);
+  EXPECT_EQ(output.result_pv_size, 15U);
+  EXPECT_EQ(output.result_state->pv_quality->exit, "root_retsq_line");
+  ASSERT_FALSE(output.history.empty());
+  const auto& last = output.history.back();
+  ASSERT_GE(last.size(), 2U);
+  ASSERT_FALSE(last[0].pv.empty());
+  ASSERT_FALSE(last[1].pv.empty());
+  EXPECT_EQ(last[0].pv.front(), retsq_move);
+  EXPECT_EQ(last[0].pv.size(), 15U);
+  EXPECT_EQ(last[1].pv.front(), constructed_move);
+  EXPECT_EQ(last[1].pv.size(), 15U);
 }
 
 // Threads 2 以上の短い証明の修復探索は、go の時間制限を無視した状態で走る。
@@ -1438,10 +1539,10 @@ TEST(KomoringHeights, NodeLimitReturnsOnlyCompletedProofAtBothPvStages) {
   Search::Limits = Search::LimitsType{};
   Search::Limits.mate = 10000;
   // 340 は、証明の修復と修復後の証明の先読みつき追跡 (約35 node) を終えた後に、stop 時の証明を完成できる node 上限。
-  // 11000 は、最初の手順構築と証明の検証を終えて根の改善へ入れる node 上限。
+  // 12000 は、最初の手順構築と証明の検証を終えて根の改善へ入れる node 上限。
   // 最初の手順構築は、代替手を探し残す間は段を重ねるので約1万 node を使う。
   // 同じ frontier を候補の採否によらず一度再実行するので、これより小さい上限では根の改善へ届かない。
-  for (const std::uint64_t limit : {200U, 340U, 11000U}) {
+  for (const std::uint64_t limit : {200U, 340U, 12000U}) {
     SCOPED_TRACE(limit);
     Position pos;
     StateInfo state_info;
@@ -1467,7 +1568,7 @@ TEST(KomoringHeights, NodeLimitReturnsOnlyCompletedProofAtBothPvStages) {
       continue;
     }
     EXPECT_TRUE(HasMessage(output, "pv stop certificate completed=1"));
-    EXPECT_EQ(HasMessage(output, "root pv improvement start"), limit == 11000);
+    EXPECT_EQ(HasMessage(output, "root pv improvement start"), limit == 12000);
     ASSERT_EQ(output.result_state->node_state, NodeState::kProven);
     ASSERT_FALSE(output.result_pv.empty());
     Node node{pos, NodeType::kOrNode};
@@ -2685,12 +2786,20 @@ TEST(KomoringHeights, LengthFirstRootReceiptRetainsNonzeroUnused) {
   }
 }
 
+namespace {
+// k8/3S5/9/1P7/9/1R7/9/9/9 b BNrb4g3s3n4l17p 1 の5手詰は、9a の玉への斜めの筋に角を打つ6通りある(打つ升だけが
+// 違い、合はどれも無駄合)。同じ長さの候補のどれを選ぶかは候補順で決まるので、どれも受け入れる。
+bool IsFiveMateBishopDrop(const Position& pos, Move move) {
+  constexpr std::array<const char*, 6> kDrops{"B*6d", "B*5e", "B*4f", "B*3g", "B*2h", "B*1i"};
+  return std::any_of(kDrops.begin(), kDrops.end(), [&](const char* usi) { return move == USI::to_move(pos, usi); });
+}
+}  // namespace
+
 TEST(KomoringHeights, LengthFirstKnownDisproofRejectsCandidate) {
-  // この局面には B*6d からの5手詰がある。通常の手順構築が5手を先に採用するので、
+  // この局面には B*6d などからの5手詰がある。通常の手順構築が5手を先に採用するので、
   // 長さ優先の証明（pv length first proof start）に届かず、既知の不詰が候補を弾く経路は通らない。
   // その経路を通す局面への差し替えはまだできていない。
-  // 5手詰も B*5e からの別解がある。時間上限が10秒だと、負荷が高いときに手順構築の時間が尽きて7手の PV
-  // が残るので、上限を広げる。
+  // 時間上限が10秒だと、負荷が高いときに手順構築の時間が尽きて7手の PV が残るので、上限を広げる。
   struct InjectDisproof : CapturingOutput {
     InjectDisproof(KomoringHeights& value, bool enabled) : engine{value}, enabled{enabled} {}
     void operator()(const SearchState& state, std::string_view message) override {
@@ -2794,8 +2903,7 @@ TEST(KomoringHeights, LengthFirstKnownDisproofRejectsCandidate) {
     ASSERT_TRUE(output.result_state);
     ASSERT_EQ(output.result_state->node_state, NodeState::kProven);
     ASSERT_EQ(output.result_pv.size(), 5U) << "mode=" << mode;
-    EXPECT_TRUE(output.result_pv[0] == USI::to_move(pos, "B*6d") || output.result_pv[0] == USI::to_move(pos, "B*5e"))
-        << USI::move(output.result_pv[0]);
+    EXPECT_TRUE(IsFiveMateBishopDrop(pos, output.result_pv[0])) << USI::move(output.result_pv[0]);
     if (mode == 0) {
       baseline = output.result_pv;
     }
@@ -2812,8 +2920,7 @@ TEST(KomoringHeights, LengthFirstKnownDisproofRejectsCandidate) {
 }
 
 TEST(KomoringHeights, ShorterUnauditedRootAlternativeIsAdopted) {
-  // 根の構築の結果は7手だが、B*6d からの5手詰がある。監査の receipt が無くても、短い別の根の手を採用する。
-  // 5手詰は B*6d からと B*5e からの2通りある。同じ長さの候補のどちらを選ぶかは候補順で決まるので、どちらも受け入れる。
+  // 根の構築の結果は7手だが、B*6d などからの5手詰がある。監査の receipt が無くても、短い別の根の手を採用する。
   // 時間上限が10秒だと、負荷が高いときに手順構築の時間が尽きることがあるので、上限を広げる。
   // 同じ長さの候補（余り1と余り0）を比べて監査なしの候補を採用しない経路は、この局面では通らない。
   // その経路を通す局面への差し替えはまだできていない。
@@ -2840,8 +2947,7 @@ TEST(KomoringHeights, ShorterUnauditedRootAlternativeIsAdopted) {
   ASSERT_TRUE(output.result_state);
   ASSERT_EQ(output.result_state->node_state, NodeState::kProven);
   ASSERT_EQ(output.result_pv.size(), 5U);
-  EXPECT_TRUE(output.result_pv[0] == USI::to_move(pos, "B*6d") || output.result_pv[0] == USI::to_move(pos, "B*5e"))
-      << USI::move(output.result_pv[0]);
+  EXPECT_TRUE(IsFiveMateBishopDrop(pos, output.result_pv[0])) << USI::move(output.result_pv[0]);
   Node root{pos, NodeType::kOrNode};
   const MovesFromRoot line{output.result_pv.begin(), output.result_pv.end()};
   ASSERT_TRUE(ValidatePvSuffix(root, line, nullptr));
@@ -3531,8 +3637,8 @@ TEST(KomoringHeights, PvConstructionScoreDoesNotRegressOnCompletion) {
     options["MultiPV"] = std::to_string(multi_pv);
     auto option = ui::usi::ParseEngineOption(options);
     ASSERT_TRUE(option.has_value());
-    // 証明長より短い PV を構築する場面を作るので、手順構築の前に証明を縮めない。
-    option->enable_pre_pv_proof_on_memo_mismatch = false;
+    // 証明長より短い PV を構築する場面を作るので、根の返却則の読みで構築を省かない。
+    option->enable_root_retsq_line = false;
     if (fast_mode) {
       option->enable_pv_validation = false;
     }

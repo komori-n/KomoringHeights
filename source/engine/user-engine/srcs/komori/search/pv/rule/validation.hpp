@@ -160,6 +160,11 @@ inline bool IsStrictPvTerminal(Node& node, const MovesFromRoot& suffix) {
   return node.GetNodeType() == NodeType::kAndNode && node.Pos().in_check() && node.Pos().is_mated();
 }
 
+/// 全手が合法な詰み手順で、終端で玉方に応手がない。
+inline bool IsStrictValidPv(Node& node, const MovesFromRoot& suffix) {
+  return ValidatePvSuffix(node, suffix, nullptr) && IsStrictPvTerminal(node, suffix);
+}
+
 /// 終端の全応手が、IsValidMoveInterposition で無効と判定される盤上の駒による移動合だけなら認証する。
 /// 探索のresolveが移動合を除外する規則と同じ。呼出し前にValidatePvSuffix等で全手の合法性を確認する。
 inline bool HasInvalidMoveInterpositionTerminal(Node& node, const MovesFromRoot& suffix) {
@@ -485,7 +490,8 @@ inline bool HasActualCaptureTreeTerminal(Node& n,
   if (output) {
     *output = {};
   }
-  constexpr int kMaxPairs = 4;
+  // 盤上で玉と飛び駒の間の升は最多7つ。同じ飛び駒が取り返す合の続きは7段で尽きる。
+  constexpr int kMaxPairs = 7;
   constexpr std::uint64_t kMaxWork = 50000;
   bool stopped = false;
   std::uint64_t work = 0;

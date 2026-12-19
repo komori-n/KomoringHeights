@@ -70,7 +70,7 @@ class ResolveFailureReproveTest : public testing::Test {
     for (const Move move : moves) {
       n->DoMove(move);
     }
-    const auto entry = core_.LookupBestEntry(*n, false);
+    const auto entry = core_.PvTt().LookupBestEntry(*n, false);
     for (std::size_t i = 0; i < moves.size(); ++i) {
       n->UndoMove();
     }
@@ -86,12 +86,12 @@ class ResolveFailureReproveTest : public testing::Test {
     core_.resolve_.StoreShortAndChildProofs(*n, max_len, candidates, session);
   }
   std::optional<LookupEntry> EntryAfter(::TestNode& n, Move move) {
-    return core_.LookupBestEntryAfter(*n, move, false);
+    return core_.PvTt().LookupBestEntryAfter(*n, move, false);
   }
   Move OwnPvMove(::TestNode& n) { return core_.LookupOwnPvMove(*n); }
   bool WriteUndoActive() const { return core_.tt_.WriteUndoActive(); }
   bool IsProven(::TestNode& n) {
-    const auto entry = core_.LookupBestEntry(*n, false);
+    const auto entry = core_.PvTt().LookupBestEntry(*n, false);
     return entry && entry->pn == 0;
   }
 
@@ -169,7 +169,7 @@ TEST_F(ResolveFailureReproveTest, MemoizesFailureAfterRepetitionOrStageBudgetHit
   }
   PvConstructionSession session{core_};
   session.resolve.repetition_or_stage_nodes = kPvLargeStageLimit;
-  session.repetition_or_stage_limit_hit = true;
+  session.stops.Set(PvStopReason::kRepetitionOrStage);
 
   EXPECT_FALSE(ResolveOr(n, MateLen{10}, session, /*require_witness=*/true).has_value());
   EXPECT_EQ(session.stats.or_calls, 1U);

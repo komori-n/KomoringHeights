@@ -1,8 +1,9 @@
 #ifndef KOMORI_SEARCH_PV_MEMO_EXACT_SOLVER_HPP_
 #define KOMORI_SEARCH_PV_MEMO_EXACT_SOLVER_HPP_
 
-// メモ定義(script/exact_memo_probe.cpp の --rule airsqv と --rule memo)の厳密探索器。手順構築で打合の有効・無効と
-// 根の手数を判定するのに使う。探索器は exact_memo_probe.cpp の複製で、規則を変えるときは両方を直す。
+// メモ定義(script/exact_memo_probe.cpp の --rule airsqv、--rule retsq、--rule
+// memo)の厳密探索器。手順構築で打合の有効・無効と 根の手数を判定するのに使う。探索器は exact_memo_probe.cpp
+// の複製で、規則を変えるときは両方を直す。
 
 #include <algorithm>
 #include <array>
@@ -15,11 +16,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "komori/common/defer.hpp"
+#include "komori/search/pv/memo_exact_bloom.hpp"
+#include "komori/search/pv/memo_exact_pool.hpp"
 #include "komori/search/pv/rule/redundant_interposition.hpp"
 #include "komori/shogi/node.hpp"
 #include "mate/mate.h"
@@ -27,36 +31,6 @@
 namespace komori::search::memo_exact {
 
 constexpr int kNoAncDep = 100000;
-
-// 証明が依存した局面(盤面のキー)の bloom。詰みの再利用は、これが今の経路の bloom と重ならないときに限る。
-// 64 ビットでは経路の十数局面と偽に重なることが多く、詰みの記録の大半を読み直す。
-class Bloom {
- public:
-  static constexpr int kWords = 8;
-  static Bloom Of(Key k) {
-    Bloom b;
-    const auto i = static_cast<unsigned>((k ^ (k >> 17)) & (64U * kWords - 1));
-    b.w_[i / 64] = 1ULL << (i % 64);
-    return b;
-  }
-  Bloom& operator|=(const Bloom& o) {
-    for (int i = 0; i < kWords; ++i) {
-      w_[i] |= o.w_[i];
-    }
-    return *this;
-  }
-  friend Bloom operator|(Bloom a, const Bloom& b) { return a |= b; }
-  bool Intersects(const Bloom& o) const {
-    std::uint64_t x = 0;
-    for (int i = 0; i < kWords; ++i) {
-      x |= w_[i] & o.w_[i];
-    }
-    return x != 0;
-  }
-
- private:
-  std::array<std::uint64_t, kWords> w_{};
-};
 
 struct TtKey {
   Key board_key;
@@ -81,18 +55,28 @@ struct TtKeyHash {
   }
 };
 
-// 詰みの項目は2割ほどなので、bloom は項目に持たず ExactSolver::yes_blooms_ に置く。
+// 詰みの項目は2割ほどなので、bloom は項目に持たず ExactSolver::dep_blooms_ に置く。
 struct TtEntry {
   int max_no{-1};
   int min_yes{1000};
   Move best_move{MOVE_NONE};
-  std::uint32_t yes_bloom{0};
+  BloomStore::Handle yes_bloom{0};
 };
 
+// 読み1回ごとに呼ぶので、並べ替えは stack の上で行い、heap の確保を返り値の1回に抑える。
 inline std::vector<Move> LegalMovesOrdered(Node& n) {
   const bool attack = n.GetNodeType() == NodeType::kOrNode;
-  std::vector<std::pair<int, Move>> scored;
-  scored.reserve(36);
+  std::array<ExtMove, MAX_MOVES> scored;
+  std::size_t count = 0;
+  // 点の昇順の安定な挿入。std::stable_sort と同じ順になる。
+  const auto insert = [&](int score, Move m) {
+    std::size_t i = count++;
+    for (; i > 0 && scored[i - 1].value > score; --i) {
+      scored[i] = scored[i - 1];
+    }
+    scored[i].move = m;
+    scored[i].value = score;
+  };
   const Square ksq = n.AndKingSquare();
   if (attack) {
     for (const auto& ext : MoveList<CHECKS_ALL>(n.Pos())) {
@@ -111,7 +95,7 @@ inline std::vector<Move> LegalMovesOrdered(Node& n) {
       if (is_drop(m)) {
         score += 30;
       }
-      scored.emplace_back(score, m);
+      insert(score, m);
     }
   } else {
     for (const auto& ext : MoveList<LEGAL_ALL>(n.Pos())) {
@@ -129,16 +113,65 @@ inline std::vector<Move> LegalMovesOrdered(Node& n) {
       } else {
         score += 100 + search::detail::SquareDistance(ksq, to_sq(m)) * 30;
       }
-      scored.emplace_back(score, m);
+      insert(score, m);
     }
   }
-  std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
   std::vector<Move> out;
-  out.reserve(scored.size());
-  for (const auto& p : scored) {
-    out.push_back(p.second);
+  out.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    out.push_back(scored[i].move);
   }
   return out;
+}
+
+/// `Position::sfen()` と同じ文字列。sfen() は ostringstream を使い、返却局面の作り直しの費用の大半を占める。
+inline std::string FastSfen(const Position& pos) {
+  std::string s;
+  s.reserve(160);
+  for (Rank r = RANK_1; r <= RANK_9; ++r) {
+    int empty = 0;
+    for (File f = FILE_9; f >= FILE_1; --f) {
+      const Piece pc = pos.piece_on(f | r);
+      if (pc == NO_PIECE) {
+        ++empty;
+        continue;
+      }
+      if (empty > 0) {
+        s += static_cast<char>('0' + empty);
+        empty = 0;
+      }
+      // 玉も PIECE_PROMOTE のビットを持つので、成駒は駒種で見分ける。
+      const bool promoted = type_of(pc) > KING;
+      if (promoted) {
+        s += '+';
+      }
+      s += PieceToCharBW[promoted ? pc - PIECE_PROMOTE : pc];
+    }
+    if (empty > 0) {
+      s += static_cast<char>('0' + empty);
+    }
+    if (r < RANK_9) {
+      s += '/';
+    }
+  }
+  s += pos.side_to_move() == WHITE ? " w " : " b ";
+  bool found = false;
+  for (const Color c : {BLACK, WHITE}) {
+    for (const PieceType pt : {ROOK, BISHOP, GOLD, SILVER, KNIGHT, LANCE, PAWN}) {
+      const int cnt = hand_count(pos.hand_of(c), pt);
+      if (cnt == 0) {
+        continue;
+      }
+      found = true;
+      if (cnt != 1) {
+        s += std::to_string(cnt);
+      }
+      s += PieceToCharBW[make_piece(c, pt)];
+    }
+  }
+  s += found ? " " : "- ";
+  s += std::to_string(pos.game_ply());
+  return s;
 }
 
 /// 合駒を取り返した局面から合駒を除いた局面(P_return)を、独立の局面として持つ。
@@ -154,7 +187,7 @@ struct ReturnPosition {
   void Reset(Node& n, PieceType pt) {
     assert(!node || node->MovesFromStart().empty());
     n.Pos().steal_hand(pt);
-    const std::string sfen = n.Pos().sfen();
+    const std::string sfen = FastSfen(n.Pos());
     n.Pos().give_hand(pt);
     pos->set(sfen, st.get(), nullptr);
     pos->set_nodes(&nodes);
@@ -166,8 +199,10 @@ struct ReturnPosition {
 };
 
 /// kAirSqValid は同じ升の無効合へ有効合の手数をそろえ、空中の合を無駄合にしうる規則。
-/// kMemo はそれを使わない旧規則で、kAirSqValid の根の判定が予算内で終わらないとき、手数の目安と表示に使う。
-enum class Rule { kMemo, kAirSqValid };
+/// kMemo はそれを使わない旧規則で、製品では修復の手順の末尾の置き換えだけが使う。
+/// kRetSq は返却則の規則の値で、製品の手順構築の判定はこれで読む。
+/// kNoDrop は合をすべて無駄合とみなす規則。値が airsqv の値を超えないので、airsqv の不詰の証明の枝刈りに使う。
+enum class Rule { kMemo, kAirSqValid, kRetSq, kNoDrop };
 
 class ExactSolver {
  public:
@@ -178,19 +213,19 @@ class ExactSolver {
   }
   ExactSolver(ExactSolver&&) = default;
   ExactSolver& operator=(ExactSolver&&) = default;
-  // 表が数百万件になると解放だけで秒単位かかるので、1件ずつ消して進捗表示を止めない。
+  // 表が数百万件になると解放だけで秒単位かかるので、塊を返すたびに進捗表示を呼ぶ。
   ~ExactSolver() {
-    if (progress_) {
-      EraseWithProgress(tt_);
-      EraseWithProgress(inv_tt_);
+    if (tables_ && progress_) {
+      tables_->Release(progress_);
     }
   }
 
   /// 規則を変えて読み直す。TT と捕獲の詰みの地平は規則ごとに違うので捨て、読みの上限も最初から数える。
   void SwitchRule(Rule rule) {
-    tt_ = {};
-    yes_blooms_ = {};
-    inv_tt_ = {};
+    // bucket の領域は残す(TableBytes() に数える)。返した node は次の node に使う。
+    tables_->tt.clear();
+    dep_blooms_ = {};
+    tables_->inv_tt.clear();
     rule_ = rule;
     capture_mate_horizon_ = 0;
     cutoffs_ = 0;
@@ -204,11 +239,15 @@ class ExactSolver {
     constexpr std::size_t kNodeBytes = (sizeof(void*) + sizeof(std::pair<const TtKey, TtEntry>) + 8 + 15) / 16 * 16;
     constexpr std::size_t kInvNodeBytes =
         (sizeof(void*) + sizeof(std::pair<const InvKey, InvEntry>) + 8 + 15) / 16 * 16;
-    return tt_.size() * kNodeBytes + tt_.bucket_count() * sizeof(void*) + yes_blooms_.capacity() * sizeof(Bloom) +
-           inv_tt_.size() * kInvNodeBytes + inv_tt_.bucket_count() * sizeof(void*);
+    const auto& tt = tables_->tt;
+    const auto& inv_tt = tables_->inv_tt;
+    return tt.size() * kNodeBytes + tt.bucket_count() * sizeof(void*) + dep_blooms_.Bytes() +
+           inv_tt.size() * kInvNodeBytes + inv_tt.bucket_count() * sizeof(void*);
   }
   /// TT の領域の上限。読みの上限と同じく、超えると読みを打ち切る(`Exhausted()`)。
   void SetTableByteLimit(std::uint64_t limit) { table_byte_limit_ = limit; }
+  /// airsqv の玉方の局面を読む前に `bound`(kNoDrop)で読み、詰まなければ不詰とする。`bound` は this より長く生かす。
+  void SetNoDropBound(ExactSolver* bound) { no_drop_bound_ = bound; }
   /// 返却局面の入れ子を打ち切った回数。0 でなければ不詰の結果は読み切りでない。
   std::uint64_t Cutoffs() const { return cutoffs_; }
   /// 予算切れで -2 を返した Shortest で、手数が下回らないと分かった値(cap - 2 までは詰まなかった)。
@@ -239,6 +278,17 @@ class ExactSolver {
   static Bloom BitOf(Key bk) { return Bloom::Of(bk); }
 
   WithinResult Within(Node& n, int cap, int ret_depth = 0) {
+    if (rule_ != Rule::kRetSq) {
+      return WithinBody(n, cap, ret_depth);
+    }
+    // cycle_low_ はこの局面の部分木が触れた循環だけを表すようにし、兄弟の循環で保存を止めない。
+    const std::size_t cycle_saved = std::exchange(cycle_low_, kNoCycle);
+    const auto r = WithinBody(n, cap, ret_depth);
+    cycle_low_ = std::min(cycle_low_, cycle_saved);
+    return r;
+  }
+
+  WithinResult WithinBody(Node& n, int cap, int ret_depth) {
     SetDefaultHorizon(n, cap);
     ++total_reads_;
     ++reads_;
@@ -252,7 +302,7 @@ class ExactSolver {
     if (progress_) {
       progress_();
     }
-    if (ret_depth > 8) {
+    if (ret_depth > RetDepthLimit()) {
       // 返却局面の入れ子の打ち切りは「不明」。この結果に依る不詰を TT に保存しない。
       ++cutoffs_;
       return kExhausted;
@@ -277,32 +327,59 @@ class ExactSolver {
     }
 
     const TtKey key = MakeKey(n);
-    auto it = tt_.find(key);
-    if (it != tt_.end()) {
+    auto& tt = tables_->tt;
+    auto it = tt.find(key);
+    if (it != tt.end()) {
       if (cap <= it->second.max_no) {
         return {false, kNoAncDep, MOVE_NONE, {}};
       }
-      if (cap >= it->second.min_yes && !yes_blooms_[it->second.yes_bloom].Intersects(path_bloom_)) {
-        return {true, kNoAncDep, it->second.best_move, yes_blooms_[it->second.yes_bloom]};
+      if (cap >= it->second.min_yes && !dep_blooms_.Intersects(it->second.yes_bloom, path_bloom_)) {
+        WithinResult r{true, kNoAncDep, it->second.best_move, {}};
+        dep_blooms_.OrInto(it->second.yes_bloom, r.bloom);
+        return r;
       }
     }
 
-    const auto moves = LegalMovesOrdered(n);
+    auto moves = LegalMovesOrdered(n);
     if (moves.empty()) {
       const bool mated = !attack && n.Pos().in_check();
       return {mated, kNoAncDep, MOVE_NONE, self_bit};
     }
 
-    const Bloom saved_bloom = path_bloom_;
-    path_bloom_ |= self_bit;
-    const auto restore_bloom = Defer([&] { path_bloom_ = saved_bloom; });
+    // 経路の bloom は 512 byte あるので、読みごとに写さず自分の bit だけを戻す。
+    const int self_index = Bloom::IndexOf(n.BoardKey());
+    const bool self_on_path = path_bloom_.Test(self_index);
+    path_bloom_.Set(self_index);
+    const auto restore_bloom = Defer([&] {
+      if (!self_on_path) {
+        path_bloom_.Reset(self_index);
+      }
+    });
 
     const Frame f{key, self_bit, cut0, static_cast<int>(n.GetDepth()), cap, ret_depth};
     if (attack) {
-      const Move hint = (it != tt_.end()) ? it->second.best_move : MOVE_NONE;
-      return WithinOr(n, moves, hint, f);
+      const Move hint = (it != tt.end()) ? it->second.best_move : MOVE_NONE;
+      return WithinOr(n, std::move(moves), hint, f);
     }
-    return rule_ == Rule::kMemo ? WithinMemoAnd(n, moves, f) : WithinAnd(n, moves, f);
+    switch (rule_) {
+      case Rule::kMemo:
+        return WithinMemoAnd(n, moves, f);
+      case Rule::kRetSq:
+        return WithinReturnAnd(n, moves, f);
+      case Rule::kNoDrop:
+        return WithinNoDropAnd(n, moves, f);
+      case Rule::kAirSqValid:
+        break;
+    }
+    // airsqv は非合を除かないので、非合に cap - 1 手で詰まない手があれば詰まない。kNoDrop の不詰はこれだけで
+    // 示すので、airsqv でも不詰である。詰む非合の下の合の分類を読まずに済む。
+    if (no_drop_bound_ != nullptr && !no_drop_bound_->exhausted_) {
+      const auto bound = no_drop_bound_->Within(n, cap);
+      if (!no_drop_bound_->exhausted_ && !bound.ok) {
+        return No(f, bound.min_anc, MOVE_NONE);
+      }
+    }
+    return WithinAnd(n, moves, f);
   }
 
   /// 最短手数。上限まで詰まなければ -1、予算切れなら -2。
@@ -412,6 +489,47 @@ class ExactSolver {
     return found;
   }
 
+  /// 返却則で、玉方の局面 `n` の打合 `d` が無駄合と読み切れたら true。r(s) が `cap` を超える升は調べない。
+  /// L(d) は r(s) までしか読まないので、`cap` で読んで L(d) > cap を示すより浅い。
+  bool RetSqFutileDrop(Node& n, Move d, int cap) {
+    if (rule_ != Rule::kRetSq || n.GetNodeType() != NodeType::kAndNode) {
+      return false;
+    }
+    const std::uint64_t c0 = cutoffs_;
+    const Bloom saved_bloom = path_bloom_;
+    path_bloom_ |= BitOf(n.BoardKey());
+    const auto restore_bloom = Defer([&] { path_bloom_ = saved_bloom; });
+    int min_anc = kNoAncDep;
+    const int r = ReturnLen(n, d, cap, 0, min_anc);
+    if (r < 0 || r > cap || cutoffs_ != c0) {
+      return false;
+    }
+    // L(d) > r(s) なら升 s の打合はすべて無効合で、r(s) <= M なら無駄合である。M は合以外の応手の L で下から抑える。
+    {
+      const auto scope = n.DoMoveScoped(d);
+      if (Within(n, r - 1).ok || exhausted_ || cutoffs_ != c0) {
+        return false;
+      }
+    }
+    if (r == 0) {
+      return true;
+    }
+    for (const auto& e : MoveList<LEGAL_ALL>(n.Pos())) {
+      if (is_drop(e.move) && IsInterposition(n, e.move)) {
+        continue;
+      }
+      const auto scope = n.DoMoveScoped(e.move);
+      const bool shorter = Within(n, r - 3).ok;
+      if (exhausted_) {
+        return false;
+      }
+      if (!shorter && cutoffs_ == c0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// `cap` 手以内に詰む玉方の局面の、airsqv で無駄合になる応手。読み切れないか詰まなければ nullopt。
   std::optional<std::vector<Move>> FutileReplies(Node& n, int cap) {
     SetDefaultHorizon(n, cap);
@@ -459,8 +577,9 @@ class ExactSolver {
     // 同じ AND 局面は cap を変えて何度も分類し直すので、同じ合の判定を繰り返す。経路に依らない結果だけを残し、
     // TT の詰みと同じく、依存した局面(bloom)が今の経路と重なれば計算し直す。
     const InvKey ikey{MakeKey(n), tp_cap, EffectiveDepth(n), ret_depth};
-    if (const auto it = inv_tt_.find(ikey); it != inv_tt_.end() && !it->second.path_bloom.Intersects(path_bloom_)) {
-      inv_dep_path_ |= it->second.path_bloom;
+    if (const auto it = tables_->inv_tt.find(ikey);
+        it != tables_->inv_tt.end() && !dep_blooms_.Intersects(it->second.path_bloom, path_bloom_)) {
+      dep_blooms_.OrInto(it->second.path_bloom, inv_dep_path_);
       return it->second.inv;
     }
     const Bloom saved_path = std::exchange(inv_dep_path_, Bloom{});
@@ -468,7 +587,7 @@ class ExactSolver {
     bool path_free = true;
     const bool inv = DropInvalidAfter(n, to_sq(d), move_dropped_piece(d), tp_cap, min_anc, ret_depth, path_free);
     if (!exhausted_ && path_free && cutoffs_ == cut0) {
-      inv_tt_.emplace(ikey, InvEntry{inv, inv_dep_path_});
+      tables_->inv_tt.emplace(ikey, InvEntry{inv, dep_blooms_.Add(inv_dep_path_)});
     }
     inv_dep_path_ |= saved_path;
     return inv;
@@ -547,7 +666,7 @@ class ExactSolver {
   };
   struct InvEntry {
     bool inv;
-    Bloom path_bloom;
+    BloomStore::Handle path_bloom;
   };
 
   // 返却局面の Node は作るたびに千日手の履歴表(約 2 MB)を初期化して重いので、入れ子の深さごとに使い回す。
@@ -611,7 +730,10 @@ class ExactSolver {
   }
 
   WithinResult Yes(const Frame& f, Move m, const Bloom& bloom) {
-    StoreYes(f.key, f.cap, m, bloom);
+    // 返却則の詰みは、不明の r(s) を長いとみなした値に依りうる。
+    if (rule_ != Rule::kRetSq || cutoffs_ == f.cut0) {
+      StoreYes(f.key, f.cap, m, bloom);
+    }
     return {true, kNoAncDep, m, bloom};
   }
 
@@ -622,9 +744,8 @@ class ExactSolver {
     return {false, min_anc, m, {}};
   }
 
-  WithinResult WithinOr(Node& n, const std::vector<Move>& moves, Move hint, const Frame& f) {
+  WithinResult WithinOr(Node& n, std::vector<Move> ordered, Move hint, const Frame& f) {
     int min_anc = kNoAncDep;
-    auto ordered = moves;
     if (hint != MOVE_NONE) {
       auto hit = std::find(ordered.begin(), ordered.end(), hint);
       if (hit != ordered.end() && hit != ordered.begin()) {
@@ -637,6 +758,11 @@ class ExactSolver {
         continue;
       }
       const auto scope = n.DoMoveScoped(m);
+      // 返却則の cap 0 の玉方の局面は、合以外の応手があれば詰まない(WithinReturnAnd)。根の返却則の読みの 7 割が
+      // この子の読みだった(v6 unsound rank 3733)ので、子を読まずに決める。
+      if (f.cap == 1 && rule_ == Rule::kRetSq && HasNonDropReply(n)) {
+        continue;
+      }
       const auto child = Within(n, f.cap - 1, f.ret_depth);
       if (exhausted_) {
         return kExhausted;
@@ -649,15 +775,29 @@ class ExactSolver {
     return No(f, min_anc, MOVE_NONE);
   }
 
+  static bool HasNonDropReply(const Node& n) {
+    for (const auto& ext : MoveList<EVASIONS>(n.Pos())) {
+      if (n.Pos().legal(ext.move) && !(is_drop(ext.move) && IsInterposition(n, ext.move))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // 旧メモ定義(script/exact_memo_probe.cpp の --rule memo)の AND 局面。
   WithinResult WithinMemoAnd(Node& n, const std::vector<Move>& moves, const Frame& f) {
     const int cap = f.cap;
     int min_anc = kNoAncDep;
     Bloom union_bl = f.self_bit;
+    // 読み1回ごとに作るので、push_back の伸長で確保を繰り返さないよう、最初の追加で全応手分を取る。
     std::vector<Move> drop_blocks;
     std::vector<Move> non_drops;
     for (const Move e : moves) {
-      (is_drop(e) && IsInterposition(n, e) ? drop_blocks : non_drops).push_back(e);
+      auto& to = is_drop(e) && IsInterposition(n, e) ? drop_blocks : non_drops;
+      if (to.empty()) {
+        to.reserve(moves.size());
+      }
+      to.push_back(e);
     }
 
     if (cap == 0 && !non_drops.empty()) {
@@ -714,6 +854,8 @@ class ExactSolver {
 
     std::vector<Move> long_drops;
     std::vector<Move> short_drops;
+    long_drops.reserve(drop_blocks.size());
+    short_drops.reserve(drop_blocks.size());
     for (const Move d : drop_blocks) {
       if (sq_covered[to_sq(d)]) {
         continue;
@@ -761,6 +903,25 @@ class ExactSolver {
       return Yes(f, moves.front(), union_bl);
     }
     return No(f, min_anc, long_drops.front());
+  }
+
+  WithinResult WithinNoDropAnd(Node& n, const std::vector<Move>& moves, const Frame& f) {
+    Bloom union_bl = f.self_bit;
+    for (const Move e : moves) {
+      if (is_drop(e) && IsInterposition(n, e)) {
+        continue;
+      }
+      const auto scope = n.DoMoveScoped(e);
+      const auto child = Within(n, f.cap - 1, f.ret_depth);
+      if (exhausted_) {
+        return kExhausted;
+      }
+      if (!child.ok) {
+        return No(f, child.min_anc, e);
+      }
+      union_bl |= child.bloom;
+    }
+    return Yes(f, moves.front(), union_bl);
   }
 
   /// 合駒以外の受けのうち、ちょうど cap 手かかるものがあるか。
@@ -1044,6 +1205,9 @@ class ExactSolver {
   std::optional<WithinResult> ReadAndChildren(AndScope& s) {
     for (const Move e : s.moves) {
       if (is_drop(e) && IsInterposition(s.n, e)) {
+        if (s.drops.empty()) {
+          s.drops.reserve(s.moves.size());
+        }
         s.drops.push_back(e);
         continue;
       }
@@ -1068,6 +1232,9 @@ class ExactSolver {
       if (child.ok) {
         s.union_bl |= child.bloom;
       } else {
+        if (s.long_drops.empty()) {
+          s.long_drops.reserve(s.drops.size());
+        }
         s.long_drops.push_back(d);
       }
     }
@@ -1366,6 +1533,374 @@ class ExactSolver {
     return l_rule == -2 ? -2 : 1;
   }
 
+  static constexpr std::size_t kNoCycle = std::numeric_limits<std::size_t>::max();
+  bool CycleDependent() const { return cycle_low_ < ret_active_.size(); }
+
+  // 返却則では返却局面の入れ子が cap を減らさない。循環は RetGuard が止めるので、上限はスタックと返却局面の
+  // Node(1 つ約 2 MB)を守るためだけにある。
+  int RetDepthLimit() const { return rule_ == Rule::kRetSq ? kRetSqDepthLimit : 8; }
+  static constexpr int kRetSqDepthLimit = 16;
+
+  // 返却局面は毎回作り直すので経路の履歴では循環を検出できない。評価中の (キー, cap) へ再び入ったら、千日手と
+  // 同じく「その道では詰まない」とし、その結果に依る局面は外側の返却局面を出るまで TT に保存しない。
+  struct RetGuard {
+    RetGuard(ExactSolver& s, const TtKey& k, int cap) : solver{s} {
+      for (std::size_t i = 0; i < solver.ret_active_.size(); ++i) {
+        const auto& a = solver.ret_active_[i];
+        if (a.first == k && a.second == cap) {
+          solver.cycle_low_ = std::min(solver.cycle_low_, i);
+          return;
+        }
+      }
+      solver.ret_active_.emplace_back(k, cap);
+      entered = true;
+    }
+    ~RetGuard() {
+      if (entered) {
+        solver.ret_active_.pop_back();
+        if (solver.cycle_low_ >= solver.ret_active_.size()) {
+          solver.cycle_low_ = kNoCycle;
+        }
+      }
+    }
+    RetGuard(const RetGuard&) = delete;
+    RetGuard& operator=(const RetGuard&) = delete;
+    ExactSolver& solver;
+    bool entered{false};
+  };
+
+  /// 打合を取った局面 `p`(玉方の手番)から取り駒を玉方へ返した局面のキー。局面を作らずに TT を引くのに使う。
+  TtKey ReturnedKey(const Node& p, PieceType pt) const {
+    Hand us_hand = p.Pos().hand_of(p.Us());
+    Hand them_hand = p.Pos().hand_of(~p.Us());
+    add_hand(us_hand, pt);
+    sub_hand(them_hand, pt);
+    return TtKey{
+        p.BoardKey(),
+        static_cast<std::uint32_t>(p.Us() == BLACK ? us_hand : them_hand),
+        static_cast<std::uint32_t>(p.Us() == BLACK ? them_hand : us_hand),
+        static_cast<std::uint8_t>(p.Us()),
+        static_cast<std::uint8_t>(~p.Us()),
+    };
+  }
+
+  // 打合 d の升 s の r(s) <= cap か。1 はい、0 いいえ、-1 不明、-2 打切。r(s) は打った駒の種類に依らない。
+  int RetWithin(Node& n, Move d, int cap, int ret_depth, int& min_anc) {
+    const Square sq = to_sq(d);
+    const PieceType pt = move_dropped_piece(d);
+    const auto d_scope = n.DoMoveScoped(d);
+    bool unk = false;
+    for (const auto& ext : MoveList<CHECKS_ALL>(n.Pos())) {
+      const Move x = ext.move;
+      if (is_drop(x) || to_sq(x) != sq || !n.Pos().legal(x)) {
+        continue;
+      }
+      if (const auto rep = n.RepetitionStartOrInferiorAfter(x)) {
+        min_anc = std::min(min_anc, static_cast<int>(*rep));
+        continue;
+      }
+      const auto x_scope = n.DoMoveScoped(x);
+      const TtKey rkey = ReturnedKey(n, pt);
+      // 返却局面は経路を持たないので、詰みの記録も経路と照合せずに使える。
+      if (const auto it = tables_->tt.find(rkey); it != tables_->tt.end()) {
+        if (cap <= it->second.max_no) {
+          continue;
+        }
+        if (cap >= it->second.min_yes) {
+          return 1;
+        }
+      }
+      const RetGuard guard{*this, rkey, cap};
+      if (!guard.entered) {
+        continue;
+      }
+      ReturnPosition& ret = ReturnAt(n, pt, ret_depth);
+      assert(MakeKey(*ret.node) == rkey);
+      const Bloom sub_saved = std::exchange(path_bloom_, Bloom{});
+      const std::uint64_t c0 = cutoffs_;
+      WithinResult r{};
+      {
+        const ReturnDepthScope depth_scope{*this, n};
+        r = Within(*ret.node, cap, ret_depth + 1);
+      }
+      path_bloom_ = sub_saved;
+      if (exhausted_) {
+        return -2;
+      }
+      if (r.ok && cutoffs_ == c0) {
+        return 1;
+      }
+      unk = unk || cutoffs_ != c0;
+    }
+    return unk ? -1 : 0;
+  }
+
+ public:
+  // 返却則の判定に使う応手ごとの値。L は上限まで(超えれば上限 + 2)、r は cap まで(超えれば cap + 2)。
+  // cap 以下かを問うだけなら、この打ち切った値で定義どおりに計算した答えは正しい(超えた値どうしの比較が
+  // 答えを変えるのは、どちらにしても cap を超える応手が残るときだけである)。
+  struct RetResp {
+    Move move;
+    bool drop;
+    bool air;
+    bool adjacent;
+    int L;
+    int r;
+    bool inv{false};
+    bool futile{false};
+  };
+
+  /// 返却則の定義どおりに無効合と無駄合の印を付け、残る応手の L の最大を返す。
+  static int ReturnRuleValue(std::vector<RetResp>& rs) {
+    for (auto& x : rs) {
+      x.inv = false;
+      for (const auto& o : rs) {
+        x.inv = x.inv || (x.drop && o.drop && to_sq(o.move) == to_sq(x.move) && o.L > o.r);
+      }
+    }
+    int m = 0;
+    for (const auto& x : rs) {
+      if (!x.inv && !x.air) {
+        m = std::max(m, x.L);
+      }
+    }
+    int a = 0;
+    for (auto& x : rs) {
+      x.futile = x.inv && x.r <= m;
+      if (x.drop && x.adjacent && !x.futile) {
+        a = std::max(a, x.L);
+      }
+    }
+    int m2 = m;
+    for (auto& x : rs) {
+      if (x.air) {
+        x.futile = x.futile || x.L <= std::max(m, a) + 2 || (x.inv && x.r <= std::max(m, a));
+        if (!x.futile && !x.inv) {
+          m2 = std::max(m2, x.L);
+        }
+      }
+    }
+    int v = 0;
+    for (auto& x : rs) {
+      x.futile = x.futile || (x.inv && x.r <= m2);
+      if (!x.futile) {
+        v = std::max(v, x.L);
+      }
+    }
+    return v;
+  }
+
+  // 玉方の局面 n の応手ごとに、打ち切った L(l_max まで、超えれば l_max + 2)と r を求める。空中の合でない応手は
+  // ground_l_max までで打ち切る。false なら打ち切り(exhausted_)。
+  bool CollectReturnValues(Node& n,
+                           const std::vector<Move>& moves,
+                           int cap,
+                           int l_max,
+                           int ground_l_max,
+                           int ret_depth,
+                           int& min_anc,
+                           Bloom& bl,
+                           std::vector<RetResp>& rs) {
+    std::array<int, SQ_NB> r_sq;
+    r_sq.fill(-1);
+    rs.reserve(moves.size());
+    for (const Move e : moves) {
+      RetResp x{e, is_drop(e) && IsInterposition(n, e), false, false, 0, cap + 2};
+      if (x.drop) {
+        int delta = 1;
+        x.air = IsAirDrop(n, e, delta);
+        x.adjacent = delta == 1;
+      }
+      x.L = (x.air ? l_max : ground_l_max) + 2;
+      {
+        const auto scope = n.DoMoveScoped(e);
+        for (int l = 2; l < x.L; l += 2) {
+          const auto c = Within(n, l - 1, ret_depth);
+          if (exhausted_) {
+            return false;
+          }
+          min_anc = std::min(min_anc, c.min_anc);
+          if (c.ok) {
+            bl |= c.bloom;
+            x.L = l;
+            break;
+          }
+        }
+      }
+      if (x.drop) {
+        int& r = r_sq[to_sq(e)];
+        if (r < 0) {
+          r = ReturnLen(n, e, cap, ret_depth, min_anc);
+        }
+        if (r == -2) {
+          return false;
+        }
+        x.r = r;
+      }
+      rs.push_back(x);
+    }
+    return true;
+  }
+
+ private:
+  // 打合 d の升の r(s)。cap を超えれば cap + 2、打ち切りなら -2。
+  int ReturnLen(Node& n, Move d, int cap, int ret_depth, int& min_anc) {
+    for (int c = 0; c <= cap; c += 2) {
+      const int w = RetWithin(n, d, c, ret_depth, min_anc);
+      if (w == -2 || w == 1) {
+        return w == 1 ? c : -2;
+      }
+    }
+    return cap + 2;
+  }
+
+  // 玉方の局面は cap を超えた応手で読みを止めるので、後ろの応手は小さい cap で読まれないまま大きい cap で読まれる。
+  // 直接読むと短い詰みがあっても長い詰みの木を広く読む(v6 unsound rank 379)ので、表の不詰の次の cap から順に読む。
+  WithinResult WithinDeepening(Node& n, int cap, int ret_depth) {
+    int c = cap % 2;
+    if (const auto it = tables_->tt.find(MakeKey(n)); it != tables_->tt.end()) {
+      const int above = it->second.max_no + 1;
+      c = std::max(c, above + ((above - cap) & 1));
+    }
+    for (; c < cap; c += 2) {
+      const auto r = Within(n, c, ret_depth);
+      if (exhausted_ || r.ok) {
+        return r;
+      }
+    }
+    return Within(n, cap, ret_depth);
+  }
+
+  // 返却則(--rule retsq)の AND 局面。r(s) は升 s の打合を取って駒を返した局面の最短手数である。
+  // 先に安い問い(合以外の応手の L、升ごとの r(s) <= cap)で決まる場合を除き、残りは CollectReturnValues の値から
+  // 定義どおりに求める。
+  WithinResult WithinReturnAnd(Node& n, const std::vector<Move>& moves, const Frame& f) {
+    const int cap = f.cap;
+    int min_anc = kNoAncDep;
+    Bloom bl = f.self_bit;
+    const auto fail = [&](Move m) { return No(f, min_anc, m); };
+    const auto yes = [&] { return Yes(f, moves.front(), bl); };
+    // L(e) <= l か。1 はい、0 いいえ、-2 打切。
+    const auto len_le = [&](Move e, int l) -> int {
+      const auto scope = n.DoMoveScoped(e);
+      const auto r = WithinDeepening(n, l - 1, f.ret_depth);
+      if (exhausted_) {
+        return -2;
+      }
+      min_anc = std::min(min_anc, r.min_anc);
+      if (r.ok) {
+        bl |= r.bloom;
+      }
+      return r.ok ? 1 : 0;
+    };
+    std::vector<Move> non_drops;
+    std::vector<Move> drops;
+    for (const Move e : moves) {
+      (is_drop(e) && IsInterposition(n, e) ? drops : non_drops).push_back(e);
+    }
+    // 合以外の応手がある cap 0 の局面は、子を読まずに詰まないと決める。根の返却則の読みの約 4 割がこの子の読みだった
+    // (v6 unsound rank 2201)。表に残しても引くのに 1 読みかかるので残さない。残すと表の容量で読みが尽きやすくなる。
+    if (cap <= 0 && !non_drops.empty()) {
+      return {false, kNoAncDep, non_drops.front(), {}};
+    }
+    // 合以外の応手は無駄合にならないので、どれかが cap を超えれば値も超える。
+    for (const Move e : non_drops) {
+      const int r = len_le(e, cap);
+      if (r == -2) {
+        return kExhausted;
+      }
+      if (r == 0) {
+        return fail(e);
+      }
+    }
+    if (drops.empty()) {
+      return yes();
+    }
+    // 合以外に L == cap の応手があれば M == cap なので、r(s) <= cap の升の打合は L <= cap か無駄合である。
+    bool m_cap = cap <= 0;
+    for (const Move e : non_drops) {
+      if (m_cap || cap <= 2) {
+        m_cap = true;
+        break;
+      }
+      const int r = len_le(e, cap - 2);
+      if (r == -2) {
+        return kExhausted;
+      }
+      m_cap = r == 0;
+    }
+    // 升ごとに、L > cap の打合が無駄合になりうるかを安い問いで調べる。M と A に依る升が残れば need_exact。
+    std::array<bool, SQ_NB> seen{};
+    bool need_exact = false;
+    for (const Move d0 : drops) {
+      const Square sq = to_sq(d0);
+      if (seen[sq]) {
+        continue;
+      }
+      seen[sq] = true;
+      int rw = -3;
+      if (m_cap) {
+        rw = RetWithin(n, d0, cap, f.ret_depth, min_anc);
+        if (rw == -2) {
+          return kExhausted;
+        }
+        if (rw == 1) {
+          continue;
+        }
+      }
+      int delta = 1;
+      const bool air = IsAirDrop(n, d0, delta);
+      for (const Move d : drops) {
+        if (to_sq(d) != sq) {
+          continue;
+        }
+        const int s = cap <= 0 ? 0 : len_le(d, cap);
+        if (s == -2) {
+          return kExhausted;
+        }
+        if (s == 1) {
+          continue;
+        }
+        if (rw == -3) {
+          rw = RetWithin(n, d0, cap, f.ret_depth, min_anc);
+          if (rw == -2) {
+            return kExhausted;
+          }
+        }
+        if (rw == 1) {
+          // 無効合。r(s) <= M かは M を求めないと決まらない(m_cap なら上で通している)。
+          need_exact = true;
+          break;
+        }
+        // r(s) > cap なので、無駄合になりうるのは空中の合の L <= max(M, A) + 2 だけで、L == cap + 2 に限る。
+        // r(s) が不明なら cutoffs_ が増えているので、ここで返す不詰は保存されない。
+        if (!air) {
+          return fail(d);
+        }
+        const int s2 = len_le(d, cap + 2);
+        if (s2 == -2) {
+          return kExhausted;
+        }
+        if (s2 == 0) {
+          return fail(d);
+        }
+        need_exact = need_exact || !m_cap;
+      }
+    }
+    if (!need_exact) {
+      return yes();
+    }
+    // cap + 2 まで要るのは空中の合の L だけ。ほかも読むと同じ cap の返却局面の入れ子が続く(v6 unsound rank 3236)。
+    std::vector<RetResp> rs;
+    if (!CollectReturnValues(n, moves, cap, cap + 2, cap, f.ret_depth, min_anc, bl, rs)) {
+      return kExhausted;
+    }
+    if (ReturnRuleValue(rs) <= cap) {
+      return yes();
+    }
+    return fail(drops.front());
+  }
+
   TtKey MakeKey(const Node& n) const {
     return TtKey{
         n.BoardKey(),
@@ -1377,32 +1912,59 @@ class ExactSolver {
   }
 
   void StoreNo(const TtKey& key, int cap) {
-    auto& e = tt_[key];
+    if (CycleDependent()) {
+      return;
+    }
+    auto& e = tables_->tt[key];
     e.max_no = std::max(e.max_no, cap);
   }
 
   void StoreYes(const TtKey& key, int cap, Move m, const Bloom& bloom) {
-    auto& e = tt_[key];
+    if (CycleDependent()) {
+      return;
+    }
+    auto& e = tables_->tt[key];
     if (cap < e.min_yes) {
-      if (e.min_yes == TtEntry{}.min_yes) {
-        e.yes_bloom = static_cast<std::uint32_t>(yes_blooms_.size());
-        yes_blooms_.push_back(bloom);
-      } else {
-        yes_blooms_[e.yes_bloom] = bloom;
-      }
+      e.yes_bloom = dep_blooms_.Add(bloom);
       e.min_yes = cap;
       e.best_move = m;
     }
   }
 
-  template <class Map>
-  void EraseWithProgress(Map& map) {
-    while (!map.empty()) {
-      map.erase(map.begin());
-      progress_();
-    }
-  }
+  // 表の node は pool から取り、表を捨てるときは map の破棄で node を1件ずつ辿らず、pool の塊ごと返す。
+  // key と値は破棄の要らない型なので、map の破棄を省いてよい。
+  struct Tables {
+    using TtMap = std::
+        unordered_map<TtKey, TtEntry, TtKeyHash, std::equal_to<TtKey>, PoolAllocator<std::pair<const TtKey, TtEntry>>>;
+    using InvMap = std::unordered_map<InvKey,
+                                      InvEntry,
+                                      InvKeyHash,
+                                      std::equal_to<InvKey>,
+                                      PoolAllocator<std::pair<const InvKey, InvEntry>>>;
+    static_assert(std::is_trivially_destructible_v<TtKey> && std::is_trivially_destructible_v<TtEntry>);
+    static_assert(std::is_trivially_destructible_v<InvKey> && std::is_trivially_destructible_v<InvEntry>);
 
+    NodePool tt_pool;
+    NodePool inv_pool;
+    union {
+      TtMap tt;
+    };
+    union {
+      InvMap inv_tt;
+    };
+
+    Tables() : tt{TtMap::allocator_type{&tt_pool}}, inv_tt{InvMap::allocator_type{&inv_pool}} {}
+    Tables(const Tables&) = delete;
+    Tables& operator=(const Tables&) = delete;
+    ~Tables() {}  // NOLINT(modernize-use-equals-default): union の map を破棄しない。
+
+    void Release(const std::function<void()>& progress) noexcept {
+      tt_pool.Release(progress);
+      inv_pool.Release(progress);
+    }
+  };
+
+  ExactSolver* no_drop_bound_{nullptr};
   std::uint64_t budget_{0};
   Clock::time_point deadline_;
   std::uint64_t reads_{0};
@@ -1418,12 +1980,18 @@ class ExactSolver {
   int depth_offset_{0};
   std::function<void()> progress_;
   std::function<bool(std::uint64_t)> stop_check_;
-  std::unordered_map<TtKey, TtEntry, TtKeyHash> tt_;
-  std::vector<Bloom> yes_blooms_;
-  std::unordered_map<InvKey, InvEntry, InvKeyHash> inv_tt_;
+  // ExactSolver を move しても pool の番地が変わらないように heap に置く。
+  std::unique_ptr<Tables> tables_{std::make_unique<Tables>()};
+  // 詰みの記録(TtEntry::yes_bloom)と無効合の判定の結果(InvEntry::path_bloom)が依存した局面。
+  BloomStore dep_blooms_;
   // 計算中の無効合の判定が依存した局面。
   Bloom inv_dep_path_;
   std::vector<std::unique_ptr<ReturnPosition>> return_pool_;
+  // 返却則で評価中の返却局面の (キー, cap)。
+  std::vector<std::pair<TtKey, int>> ret_active_;
+  // 今読んでいる局面の部分木が循環で「詰まない」とした返却局面のうち、最も外側のものの ret_active_ の添字。
+  // その返却局面の評価を終えるまで、部分木の結果は循環に依りうるので TT に残さない。
+  std::size_t cycle_low_{kNoCycle};
 };
 
 }  // namespace komori::search::memo_exact

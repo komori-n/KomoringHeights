@@ -159,17 +159,30 @@ inline bool MayNeedCrossPointCheck(const Node& n, Square dest) {
   return HasOrBishopEffectTo(n, dest) && checker_type == ROOK && !canPromote(n.OrColor(), *checker_sq, dest);
 }
 
-/// 玉から距離 `distance` の升 `dest` への打合の無効合判定が、取って取り駒を返した局面の詰み手数(仮想捕獲)に依るか。
+/// 打合を無効合と判定する方法。
+enum class DropInvalidity : std::uint8_t {
+  kNever,           ///< 合駒でないので無効合にならない
+  kStatic,          ///< 形だけで無効合とする
+  kVirtualCapture,  ///< 取って取り駒を返した局面の詰み手数(仮想捕獲)と比べる
+};
+
+/// 玉から距離 `distance` の打合の無効合の判定方法。静的な無効合の条件はここだけに書く。証明書は記録した升の性質で呼ぶ。
 /// 玉の隣と玉方の利きがある升の打合は、取り返しで詰み方が変わりうるので仮想捕獲で比べる。
 /// 利きのない距離2以上の打合は、cross-point候補を除き形だけで無効合とする。
-inline bool NeedsVirtualCaptureCheck(const Node& n, Square dest, int distance) {
-  return distance == 1 || HasUnpinnedDefenderEffectTo(n, dest) || (distance == 2 && MayNeedCrossPointCheck(n, dest));
+constexpr DropInvalidity ClassifyDropInvalidity(int distance, bool defender_effect, bool cross_point) {
+  if (distance == 1 || defender_effect || (distance == 2 && cross_point)) {
+    return DropInvalidity::kVirtualCapture;
+  }
+  return DropInvalidity::kStatic;
 }
 
-/// 打合 `drop` の無効合判定が仮想捕獲に依るか。MarkInvalidInterpositions の仮想捕獲の条件と同じ。
-inline bool NeedsVirtualCaptureCheck(const Node& n, Move drop) {
+inline DropInvalidity ClassifyDropInvalidity(const Node& n, Move drop) {
   const auto distance = InterpositionDistanceFromKing(n, drop);
-  return distance && NeedsVirtualCaptureCheck(n, to_sq(drop), *distance);
+  if (!distance) {
+    return DropInvalidity::kNever;
+  }
+  const Square dest = to_sq(drop);
+  return ClassifyDropInvalidity(*distance, HasUnpinnedDefenderEffectTo(n, dest), MayNeedCrossPointCheck(n, dest));
 }
 
 inline Move MakeVirtualCheckerMove(const Position& pos, Square checker, Square dest, bool promote) {

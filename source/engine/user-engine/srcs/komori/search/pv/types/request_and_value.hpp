@@ -55,6 +55,8 @@ struct PvConstructionRequest {
   const MovesFromRoot* repair_walk_pv{nullptr};
   /// 構築の前に、通常TT の証明で合駒を取って戻る長い迂回を専有の空 TT で解き直す。根の初回の構築だけが true にする。
   bool resolve_interposition_detours{false};
+  /// 根の改善で子の証明を短縮し直さない根の手。1回目の構築が `refinement_settled` で収束した手を渡す。
+  Move settled_root_move{MOVE_NONE};
 };
 
 /// `SearchCore::ConstructPv` の追加出力先。nullptr の項目は受け取らない。
@@ -68,8 +70,9 @@ struct PvConstructionOutputs {
   bool* fallback_pv_seeded{nullptr};
   /// `PvConstructionRequest::repair_walk_pv` を初期の完成 PV として使ったら true、使わなければ false を書く。
   bool* repair_walk_pv_seeded{nullptr};
-  /// 根の手順の無駄合を airsqv に合わせて同じ手数で作り直した表示を返したら true を書く。
-  bool* memo_rewritten{nullptr};
+  /// 改善反復の最後の段で手数も駒余りも変わらず、修復の上限・停止・PV メモリ上限のどれにも当たらずに終えたら true
+  /// を書く。
+  bool* refinement_settled{nullptr};
 };
 
 /// 局面の証明の値 (手数、証明駒、駒余り、pn/dn)。

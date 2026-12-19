@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -19,6 +21,7 @@
 #include "komori/common/span.hpp"
 #include "komori/diagnostic/fixture_history.hpp"
 #include "komori/search/construct/port/proof_cycle_repair.hpp"
+#include "komori/search/construct/port/pv_construction_session.hpp"
 #include "komori/search/engine/crash_context.hpp"
 #include "komori/search/engine/final_pv_validation.hpp"
 #include "komori/search/engine/komoring_heights_fixture.hpp"
@@ -33,6 +36,7 @@
 #include "komori/search/pv/certificate/proof_certificate_reader.hpp"
 #include "komori/search/pv/fail_safe_pv.hpp"
 #include "komori/search/pv/length_first_poc.hpp"
+#include "komori/search/pv/memo_line.hpp"
 #include "komori/search/pv/rule/validation.hpp"
 #include "komori/search/report/engine_output_interface.hpp"
 #include "komori/search/report/score.hpp"
@@ -81,10 +85,23 @@ std::string ProofHandToString(Hand hand) {
 }
 
 constexpr MateLen kSingleThreadPvRepairMaxLen{128};
-// メモ定義の最短の初手が選んだ手と違うとき、手順構築は選んだ手の下しか縮めず、合駒を手数に数える探索では
-// メモの手の短い証明も見つけにくい。短い証明の探索はこの場合だけ行う。全問で行うと、初手が一致する
-// 問題の手順構築が別の証明に導かれて長くなる。
-constexpr std::uint32_t kMemoMismatchPrePvProofFactor = 4;
+constexpr const char* kRootRetSqLineExit = "root_retsq_line";
+/// 返却則の読みを `kPvLargeStageLimit` まで続ける証明の手数の上限。
+constexpr int kRootRetSqLargeStageMaxLen = 99;
+/// 2 thread 以上で、返却則の読みだけを先に進め、構築を始めるまでの時間。
+constexpr std::chrono::milliseconds kRootRetSqHeadStart{500};
+/// 根の改善で、1回目の構築が収束した根の手の子を短縮し直さない根の手順の最小手数。
+constexpr std::size_t kSettledRootMoveMinPlies = 31;
+
+bool HasThreefoldPosition(const Position& pos) {
+  std::map<std::pair<Key, Key>, int> counts;
+  for (const auto* state = pos.state(); state; state = state->previous) {
+    if (++counts[{state->board_key(), state->hand_key()}] >= 3) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // 実履歴を保持した独立局面で検証し、探索 node 数を変更しない。
 diagnostic::FinalPvTerminal VerifyUsiMatePv(Node& root,
@@ -164,6 +181,118 @@ bool PvWorkCapEnabled(const EngineOption& option) {
   return Search::Limits.mate == 0 && Search::Limits.nodes == 0 && Search::Limits.depth == 0 &&
          !Search::Limits.infinite && option.node_limit == std::numeric_limits<std::uint64_t>::max();
 }
+
+memo_exact::ExactSolver MakeRootRetSqSolver(SearchCore& core, int max_len) {
+  // 長い証明では大きな予算でもほぼ尽きるので、大きな予算は短い証明に限る。
+  const bool large_stage = max_len <= kRootRetSqLargeStageMaxLen;
+  auto solver = core.MakeMemoExactSolver(large_stage ? kPvLargeStageLimit : kPvStageLimit, memo_exact::Rule::kRetSq);
+  if (large_stage) {
+    solver.SetTableByteLimit(PvMemoryBudget::kLimit);
+  }
+  return solver;
+}
+
+struct RootRetSqRead {
+  /// 検査を通った手順。読み切れないか検査に落ちたら空。
+  std::optional<MovesFromRoot> line;
+  std::string diag;
+};
+
+/// 根 OR を返却則で `max_len` 手以内まで読み、読み切れた最短手順を検査する。
+RootRetSqRead ReadRootRetSqLine(memo_exact::ExactSolver& solver, Node& n, int max_len) {
+  const int len = solver.Shortest(n, max_len);
+  const auto reads = solver.TotalReads();
+  auto line = len > 0 && solver.Cutoffs() == 0 ? memo_exact::ExtractRetSqShortestLine(solver, n, len, kPvStageLimit)
+                                               : std::nullopt;
+  const char* rejected = len == -2                               ? "exhausted"
+                         : len < 0                               ? "longer_than_proof"
+                         : solver.Cutoffs() != 0                 ? "cutoffs"
+                         : !line                                 ? "not_extracted"
+                         : static_cast<int>(line->size()) != len ? "length"
+                         : !ValidatePvSuffix(n, *line, nullptr)  ? "invalid"
+                         : VerifyUsiMatePv(
+                               n, *line, [] { return true; }, nullptr) == diagnostic::FinalPvTerminal::kInvalid
+                             ? "not_mate"
+                             : nullptr;
+  std::ostringstream diag;
+  diag << "root retsq line: max_len=" << max_len
+       << " stage=" << (max_len <= kRootRetSqLargeStageMaxLen ? "large" : "base") << " len=" << len
+       << " reads=" << reads << " extract_reads=" << solver.TotalReads() - reads
+       << " result=" << (rejected ? rejected : "adopted");
+  if (rejected) {
+    line.reset();
+  }
+  return {std::move(line), diag.str()};
+}
+
+/// 構築と並行に、根の返却則の読みを sub thread で行う。局面と node 数は構築と分ける。
+class ConcurrentRootRetSqRead {
+ public:
+  explicit ConcurrentRootRetSqRead(const Position& root) {
+    position_.set(root.sfen(), &state_, nullptr);
+    position_.set_nodes(&nodes_);
+    // 根より前の棋譜も引き継ぐ。根より前の StateInfo は構築の間に書き換わらない。
+    state_ = *root.state();
+  }
+
+  /// sub thread で読む。表は `memory`(構築の予算)へ数え、予約できなければ読み切れなかったものとする。
+  void Run(SearchCore& core, PvMemoryBudget& memory, int max_len) {
+    std::uint64_t charged = 0;
+    const auto release = Defer([&] { memory.Release(charged); });
+    Node n{position_, NodeType::kOrNode};
+    auto solver = MakeRootRetSqSolver(core, max_len);
+    // 停止の判定(4096 読みごと)で表を予約する。sub thread には構築の node 上限の scope が無いので、
+    // MakeMemoExactSolver の判定のうち残るのは共有の停止だけである。
+    solver.SetStopCheck([&](std::uint64_t /*reads*/) {
+      const auto bytes = solver.TableBytes();
+      if (bytes > charged) {
+        if (!memory.ReserveConcurrent(bytes - charged)) {
+          return true;
+        }
+        charged = bytes;
+      }
+      return core.ShouldStopShared();
+    });
+    auto read = ReadRootRetSqLine(solver, n, max_len);
+    {
+      const std::lock_guard lock{mutex_};
+      read_ = std::move(read);
+      done_ = true;
+    }
+    adopted_.store(read_.line.has_value(), std::memory_order_relaxed);
+    cv_.notify_all();
+    // 大きな表の解放は秒単位かかるので、結果を渡した後に行う。
+  }
+
+  /// 読みが終わるか `deadline` を過ぎるまで、`tick` を呼びながら待つ。読みが終わっていなければ nullptr。
+  const RootRetSqRead* Wait(
+      const std::function<void()>& tick,
+      std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) {
+    std::unique_lock lock{mutex_};
+    while (!cv_.wait_for(lock, std::chrono::milliseconds{50}, [this] { return done_; })) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return nullptr;
+      }
+      lock.unlock();
+      tick();
+      lock.lock();
+    }
+    return &read_;
+  }
+
+  /// 検査を通った手順が見つかったら真になる。構築はこれを見て止まる。
+  const std::atomic_bool& Adopted() const { return adopted_; }
+
+ private:
+  StateInfo state_;
+  std::atomic_uint64_t nodes_{0};
+  Position position_;
+  std::atomic_bool adopted_{false};
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool done_{false};
+  RootRetSqRead read_;
+};
 
 }  // namespace
 
@@ -298,12 +427,15 @@ void KomoringHeights::NewSearch(Position& pos,
   pv_failed_moves_.clear();
   pv_fallback_moves_.clear();
   pv_fast_moves_.clear();
+  pv_settled_moves_.clear();
   proven_root_move_count_ = 0;
   best_child_result_.reset();
   best_move_ = ExtMove{MOVE_NONE, 0};
   pv_clock_ignored_ = false;
   root_move_filter_completed_ = false;
   pre_pv_proof_attempted_ = false;
+  root_retsq_line_attempted_ = false;
+  root_retsq_line_move_ = MOVE_NONE;
 
   coordinator_.emplace(option_.threads);
   coordinator_->SetConcurrentPhase(&monitor_->GetConcurrentPhase());
@@ -370,29 +502,31 @@ void KomoringHeights::SearchMainThread(Node& n, std::uint32_t thread_id) {
     }
     return false;
   };
-  while (!monitor_->ShouldStop(thread_id)) {
-    const std::uint32_t num_legal = root_moves_.Size();
-    const std::uint32_t max_win = std::min<std::uint32_t>(num_legal, option_.multi_pv);
-    if ((proven_root_move_count_ >= max_win && !has_longer_unsearched_defense()) ||
-        searched_moves_.size() >= num_legal) {
-      break;
+  do {
+    while (!monitor_->ShouldStop(thread_id)) {
+      const std::uint32_t num_legal = root_moves_.Size();
+      const std::uint32_t max_win = std::min<std::uint32_t>(num_legal, option_.multi_pv);
+      if ((proven_root_move_count_ >= max_win && !has_longer_unsearched_defense()) ||
+          searched_moves_.size() >= num_legal) {
+        break;
+      }
+      if (!RunMultiPvIteration(n, thread_id)) {
+        break;
+      }
+      if (option_.multi_pv > 1) {
+        // 次の候補手の探索はgoの時間制限に従う。手順構築の時計無視と全体node上限は1候補手ごとに閉じる。
+        RestorePvClock();
+        pv_total_budget_scope_.reset();
+      }
     }
-    if (!RunMultiPvIteration(n, thread_id)) {
-      break;
+    // PvMode=Fast は証明後の短縮をしないので、根PVの改善も行わない。
+    if (option_.multi_pv == 1 && option_.enable_final_pv_construction && option_.enable_pv_validation &&
+        n.GetNodeType() == NodeType::kOrNode && best_child_result_ && best_child_result_->Pn() == 0 &&
+        pv_failed_moves_.count(best_move_.move) == 0 && pv_fallback_moves_.count(best_move_.move) == 0) {
+      // fallback の手順は通常の構築が尽きた後に作ったものなので、同じ構築を重ねて改善しない。
+      ImproveRootPv(n, thread_id);
     }
-    if (option_.multi_pv > 1) {
-      // 次の候補手の探索はgoの時間制限に従う。手順構築の時計無視と全体node上限は1候補手ごとに閉じる。
-      RestorePvClock();
-      pv_total_budget_scope_.reset();
-    }
-  }
-  // PvMode=Fast は証明後の短縮をしないので、根PVの改善も行わない。
-  if (option_.multi_pv == 1 && option_.enable_final_pv_construction && option_.enable_pv_validation &&
-      n.GetNodeType() == NodeType::kOrNode && best_child_result_ && best_child_result_->Pn() == 0 &&
-      pv_failed_moves_.count(best_move_.move) == 0 && pv_fallback_moves_.count(best_move_.move) == 0) {
-    // fallback の手順は通常の構築が尽きた後に作ったものなので、同じ構築を重ねて改善しない。
-    ImproveRootPv(n, thread_id);
-  }
+  } while (ExcludeUnverifiableBestMove(n, thread_id));
   FinalizeSearch(n);
 }
 
@@ -506,6 +640,7 @@ void KomoringHeights::PreparePvConstruction(SearchCore& core,
   flow.outputs.selected_unused = &flow.unused;
   flow.outputs.fallback_pv_seeded = &flow.fallback_pv_seeded;
   flow.outputs.repair_walk_pv_seeded = &flow.repair_walk_pv_seeded;
+  flow.outputs.refinement_settled = &flow.refinement_settled;
 }
 
 std::optional<MovesFromRoot> KomoringHeights::ConstructPvInFlow(SearchCore& core, Node& n, PvConstructionFlow& flow) {
@@ -521,7 +656,8 @@ std::optional<MovesFromRoot> KomoringHeights::ConstructLastResortFailSafePv(Sear
 }
 
 void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
-  if (monitor_->ShouldStop(thread_id, true)) {
+  // 根の厳密探索の最短手順は、根の手を変えても縮まない。
+  if (pv_quality_.exit == kRootRetSqLineExit || monitor_->ShouldStop(thread_id, true)) {
     return;
   }
   const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
@@ -536,11 +672,12 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   if (old_size <= 1 && !length_first_active) {
     return;
   }
-  std::unordered_set<Move> disproven_moves;
+  // 手順構築や最終検証に落ちた手は TT では詰みのままなので、改善した PV にも採らない。
+  std::unordered_set<Move> rejected_moves{pv_failed_moves_};
   const auto view = search_cores_[thread_id].GetTopExpansion().GetView();
   for (std::uint32_t i = 0; i < view.Size(); ++i) {
     if (view.GetResult(i).Dn() == 0) {
-      disproven_moves.insert(view.GetMove(i));
+      rejected_moves.insert(view.GetMove(i));
     }
   }
   const auto validator = [&n](const MovesFromRoot& pv) { return ValidatePvSuffix(n, pv, nullptr); };
@@ -568,6 +705,10 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   request.root_baseline = &root_baseline;
   request.completed_pv_work_cap = PvWorkCapEnabled(option_);
   request.shared_completed_node_end = &completed_pv_node_end_;
+  // 短い問題では、2回目の構築が同じ根の手のまま手数を縮めることが多いので、長い手順に限る(#1421)。
+  if (old_size >= kSettledRootMoveMinPlies && pv_settled_moves_.count(best_move_.move) != 0) {
+    request.settled_root_move = best_move_.move;
+  }
   // 反復ごとの有効な短縮PVを根の手の暫定表示へ反映する。根は固定済みなのでFreezeで上書きし、不採用なら戻す。
   std::vector<ProgressSnapshot> progress_snapshots;
   std::size_t progress_size = old_size;
@@ -582,7 +723,7 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
       return;
     }
     const auto index = root_moves_.GetIndex(candidate[0]);
-    if (!index || disproven_moves.count(candidate[0]) != 0) {
+    if (!index || rejected_moves.count(candidate[0]) != 0) {
       return;
     }
     auto& info = root_moves_[*index];
@@ -603,8 +744,6 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   outputs.audited_root_pv = &audited_root_pv;
   outputs.completed_on_stop = capture_stop_pv ? &completed_root : nullptr;
   outputs.length_first = length_first_active ? &length_first : nullptr;
-  bool memo_rewritten = false;
-  outputs.memo_rewritten = &memo_rewritten;
   // 直前のConstructPvが到達した修復上限は、この2回目のConstructPvの結果で消さない。
   const auto prior_budget_hit = search_cores_[thread_id].LastPvQuality().repair_budget_hit;
   const auto candidate = search_cores_[thread_id].ConstructPv(n, request, outputs);
@@ -630,7 +769,6 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
     return;
   }
   const bool audit_allows =
-      (memo_rewritten && candidate->size() == old_size && strict_candidate) ||
       RootPvAuditAllows(*candidate, old_size, strict_candidate, length_first_valid, audited_root_pv);
   const bool replaces_baseline = !audit_allows && strict_candidate && candidate->size() == old_size &&
                                  ReplacesUnverifiedBaseline(n, root_baseline, *candidate);
@@ -642,7 +780,7 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   }
   const Move move = (*candidate)[0];
   const auto index = root_moves_.GetIndex(move);
-  if (!index || disproven_moves.count(move) != 0) {
+  if (!index || rejected_moves.count(move) != 0) {
     return;
   }
   const auto prior = root_moves_[*index].GetResult();
@@ -704,7 +842,7 @@ bool KomoringHeights::RunMultiPvIteration(Node& n, std::uint32_t thread_id) {
       for (auto witness = proof->resolution.witness; witness; witness = witness->Next()) {
         pv.Push(witness->GetMove());
       }
-      if (ValidatePvSuffix(n, pv, nullptr) && IsStrictPvTerminal(n, pv) && consume()) {
+      if (IsStrictValidPv(n, pv) && consume()) {
         completed_stop_pv_ = pv;
       }
     }
@@ -745,23 +883,31 @@ bool KomoringHeights::RunMultiPvIteration(Node& n, std::uint32_t thread_id) {
     break;
   }
 
+  if (selected_move.move != MOVE_NONE && selected_result.Pn() == 0 && !root_retsq_line_attempted_ &&
+      n.GetNodeType() == NodeType::kOrNode && option_.enable_final_pv_construction && option_.enable_pv_validation &&
+      searched_moves_.empty()) {
+    root_retsq_line_attempted_ = true;
+    const int max_len = static_cast<int>(selected_result.GetProvenData().len.Len()) + 1;
+    // 構築の間は他の thread が空くので、2 thread 以上なら返却則の読みを構築と並行に行う。
+    if (option_.threads > 1 &&
+        ConstructWithRootRetSqLine(n, selected_move, selected_result, local_expansion, thread_id, max_len)) {
+      return true;
+    }
+    if (AdoptRootRetSqLine(n, thread_id, max_len)) {
+      return true;
+    }
+  }
   if (selected_move.move != MOVE_NONE && selected_result.Pn() == 0 && !pre_pv_proof_attempted_ &&
       n.GetNodeType() == NodeType::kOrNode && option_.threads == 1 && option_.multi_pv == 1 &&
       option_.enable_final_pv_construction && option_.enable_pv_validation && searched_moves_.empty()) {
     const MateLen initial_len = selected_result.GetProvenData().len;
-    // メモの読みの node で予算を膨らませると、短い証明が見つからなくても TT に残る確定値が増え、PV が変わる。
-    const std::uint64_t start_nodes = monitor_->NodeCount();
-    std::uint32_t factor = option_.pre_pv_proof_factor;
-    if (factor == 0 && option_.enable_pre_pv_proof_on_memo_mismatch &&
-        RootMemoMateMoveDiffers(n, thread_id, selected_move.move, initial_len)) {
-      factor = kMemoMismatchPrePvProofFactor;
-    }
+    const std::uint32_t factor = option_.pre_pv_proof_factor;
     if (factor > 0) {
       pre_pv_proof_attempted_ = true;
     }
-    if (const auto shorter =
-            factor > 0 ? SearchShorterRootProof(n, thread_id, local_expansion, initial_len, start_nodes * factor)
-                       : std::nullopt) {
+    if (const auto shorter = factor > 0 ? SearchShorterRootProof(n, thread_id, local_expansion, initial_len,
+                                                                 monitor_->NodeCount() * factor)
+                                        : std::nullopt) {
       selected_move = shorter->first;
       selected_result = shorter->second;
       search_cores_[thread_id].MarkPrePvProofShortened();
@@ -775,13 +921,131 @@ bool KomoringHeights::RunMultiPvIteration(Node& n, std::uint32_t thread_id) {
   return ShouldContinueMateSearch(thread_id);
 }
 
-bool KomoringHeights::RootMemoMateMoveDiffers(Node& n,
-                                              std::uint32_t thread_id,
-                                              Move selected_move,
-                                              MateLen initial_len) {
+// 返却則の探索器は根より前の履歴を見ない。手順内の再登場は探索器が落とすので、根より前に3回現れた局面へ戻って
+// 4回目の千日手になる場合だけ判定がずれる。そのような局面が根までの棋譜にあれば読まない。
+bool KomoringHeights::AdoptRootRetSqLine(Node& n, std::uint32_t thread_id, int max_len) {
+  if (!CanReadRootRetSqLine(n)) {
+    return false;
+  }
   const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
-  const auto memo = search_cores_[thread_id].FindMemoShortestRootMate(n, static_cast<int>(initial_len.Len()) + 1);
-  return memo && memo->second != selected_move;
+  // 構築と同じく go の時間では止めない。時計を無視しない間は停止の確認が間引かれ、外部 stop
+  // も読みの終わりまで届かない。
+  IgnorePvClock();
+  auto* const thread_nodes = monitor_->ThreadCounter(thread_id);
+  const auto started_nodes = thread_nodes->load(std::memory_order_relaxed);
+  const auto rollback_nodes = Defer([&] {
+    const auto spent_nodes = thread_nodes->load(std::memory_order_relaxed) - started_nodes;
+    thread_nodes->fetch_sub(spent_nodes, std::memory_order_relaxed);
+    monitor_->AddRolledBack(spent_nodes);
+  });
+  auto solver = MakeRootRetSqSolver(search_cores_[thread_id], max_len);
+  const auto read = ReadRootRetSqLine(solver, n, max_len);
+  reporter_->DiagStream() << read.diag;
+  if (!read.line || !root_moves_.GetIndex((*read.line)[0])) {
+    return false;
+  }
+  FreezeRootLine(n, *read.line, kRootRetSqLineExit);
+  return true;
+}
+
+bool KomoringHeights::CanReadRootRetSqLine(Node& n) const {
+  return option_.enable_root_retsq_line && !HasThreefoldPosition(n.Pos()) && !IsPvFastPathEnabled(option_);
+}
+
+// 読みは表の大きさ以外で構築と資源を取り合わないので、構築の手順は読みの有無によらない。読み切った手順を採るときは、
+// 構築が根の状態へ残したものを捨てる。
+bool KomoringHeights::ConstructWithRootRetSqLine(Node& n,
+                                                 ExtMove move,
+                                                 tt::SearchResult result,
+                                                 LocalExpansion& local_expansion,
+                                                 std::uint32_t thread_id,
+                                                 int max_len) {
+  auto& core = search_cores_[thread_id];
+  const auto memory = core.SharedPvMemoryBudget();
+  if (!CanReadRootRetSqLine(n) || !memory) {
+    return false;
+  }
+  const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
+  IgnorePvClock();
+  auto read = std::make_shared<ConcurrentRootRetSqRead>(n.Pos());
+  const auto task = [read, memory, max_len](Node& /*sub_root*/, SearchCore& sub_core) {
+    read->Run(sub_core, *memory, max_len);
+  };
+  if (!coordinator_->DispatchSingle(task)) {
+    return false;
+  }
+  const auto tick = [this, thread_id] { monitor_->TickBlockingProgress(thread_id); };
+  const auto adoptable = [&](const RootRetSqRead& outcome, bool overlapped) {
+    reporter_->DiagStream() << outcome.diag << " overlapped=" << overlapped;
+    return outcome.line && root_moves_.GetIndex((*outcome.line)[0]);
+  };
+  // 短い問題の読みの多くは数百ms以内に終わる。その間は構築を始めず、構築と並べたときの時間と PV のメモリを使わない。
+  if (const auto* outcome = read->Wait(tick, std::chrono::steady_clock::now() + kRootRetSqHeadStart)) {
+    if (adoptable(*outcome, false)) {
+      FreezeRootLine(n, *outcome->line, kRootRetSqLineExit);
+    } else {
+      HandleFinalizedChild(n, move, result, local_expansion, thread_id);
+    }
+    return true;
+  }
+
+  const auto root_moves = root_moves_.ToSnapshot();
+  const auto searched_moves = searched_moves_;
+  const auto pv_failed_moves = pv_failed_moves_;
+  const auto pv_fallback_moves = pv_fallback_moves_;
+  const auto pv_fast_moves = pv_fast_moves_;
+  const auto pv_settled_moves = pv_settled_moves_;
+  const auto proven_root_move_count = proven_root_move_count_;
+  const auto best_child_result = best_child_result_;
+  const auto best_move = best_move_;
+  const auto pv_quality = pv_quality_;
+  const auto completed_stop_pv = completed_stop_pv_;
+  const auto fixture_post_state = fixture_post_state_;
+  {
+    core.SetPvAbort(&read->Adopted());
+    const auto clear_abort = Defer([&core] { core.SetPvAbort(nullptr); });
+    HandleFinalizedChild(n, move, result, local_expansion, thread_id);
+  }
+  const auto& outcome = *read->Wait(tick);
+  if (!adoptable(outcome, true)) {
+    return true;
+  }
+  root_moves_.Restore(root_moves);
+  searched_moves_ = searched_moves;
+  pv_failed_moves_ = pv_failed_moves;
+  pv_fallback_moves_ = pv_fallback_moves;
+  pv_fast_moves_ = pv_fast_moves;
+  pv_settled_moves_ = pv_settled_moves;
+  proven_root_move_count_ = proven_root_move_count;
+  best_child_result_ = best_child_result;
+  best_move_ = best_move;
+  pv_quality_ = pv_quality;
+  completed_stop_pv_ = completed_stop_pv;
+  fixture_post_state_ = fixture_post_state;
+  FreezeRootLine(n, *outcome.line, kRootRetSqLineExit);
+  return true;
+}
+
+void KomoringHeights::FreezeRootLine(Node& n, const MovesFromRoot& line, const char* exit) {
+  const Move move = line[0];
+  const auto root_index = root_moves_.GetIndex(move);
+  tt::SearchResult result{};
+  {
+    const auto scope = n.DoMoveScoped(move);
+    result = tt::SearchResult::MakeProven(n.OrHand(), MateLen{line.size() - 1}, 0);
+  }
+  searched_moves_.insert(move);
+  ++proven_root_move_count_;
+  root_moves_[*root_index].Freeze(ToView(line), result);
+  best_child_result_ = result;
+  best_move_ = ExtMove{move, 0};
+  root_retsq_line_move_ = move;
+  pv_quality_ = {};
+  pv_quality_.exit = exit;
+  pv_quality_.origin = exit;
+  reporter_->SetBestResult(result, false, move);
+  reporter_->UserStream() << "constructed the mate sequence starting with " << move << ": " << line.size()
+                          << " plies from the exact shortest-mate search";
 }
 
 std::optional<std::pair<ExtMove, tt::SearchResult>> KomoringHeights::SearchShorterRootProof(
@@ -874,6 +1138,7 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
   }
   const NodeType root_node_type = n.GetNodeType();
   const Hand root_or_hand = n.OrHand();
+  const auto root_retsq_line_quality = pv_quality_;
   // 利用者向けの証明駒表示用に、指し手を指す前の局面で取った駒を控えておく。
   const PieceType captured_piece = raw_type_of(n.Pos().piece_on(to_sq(move)));
   const PieceType best_captured_piece = best_child_result_ ? CapturedPieceType(n, best_move_.move) : NO_PIECE_TYPE;
@@ -901,7 +1166,18 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
     provisional_best = result;
     reporter_->SetBestResult(result, true, move);
   };
+  // 返却則の読みの手順は根の全ての手を返却則で読んだ最短である。同手数の構築の手順は返却則では長いことがある
+  // (short1000 #551 の 6g5f は15手だが返却則では17手)ので、厳密に短いときだけ置き換える。
+  const auto keeps_root_retsq_line = [&](const tt::SearchResult& result) {
+    if (!best_child_result_ || best_move_.move != root_retsq_line_move_) {
+      return false;
+    }
+    return result.Pn() != 0 || !(result.GetProvenData().len < best_child_result_->GetProvenData().len);
+  };
   const auto update_best_score = [&](const tt::SearchResult& result, bool score_is_bound) {
+    if (keeps_root_retsq_line(result)) {
+      return;
+    }
     if (!best_child_result_ || root_comparer(MoveResult{result, ext_move, captured_piece},
                                              MoveResult{*best_child_result_, best_move_, best_captured_piece})) {
       reporter_->SetBestResult(result, score_is_bound, move);
@@ -1013,15 +1289,17 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
         std::optional<MovesFromRoot> suffix;
         MovesFromRoot progress_pv;
         bool pv_constructed = false;
-        std::string pv_validation_error;
-        const auto validate_pv_candidate = [&](const MovesFromRoot& candidate) {
+        const auto validate_reporting = [&](const MovesFromRoot& candidate, const char* rejected) {
           std::string error;
           const bool valid = ValidatePvSuffix(n, candidate, &error);
           if (!valid) {
-            reporter_->DiagStream() << "pv construction candidate rejected: root_move=" << move << " reason=" << error
+            reporter_->DiagStream() << rejected << ": root_move=" << move << " reason=" << error
                                     << " raw_len=" << candidate.size() + 1;
           }
           return valid;
+        };
+        const auto validate_pv_candidate = [&](const MovesFromRoot& candidate) {
+          return validate_reporting(candidate, "pv construction candidate rejected");
         };
         reporter_->TracePvEvent("resolve_mate_start");
         const char* fixture_path = DiagnosticText(option_.diag.pv_capture);
@@ -1087,15 +1365,8 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
               diagnostic::PvFixture::MaxBytes(capture_version), {}, nullptr,
               capture_version == diagnostic::PvFixture::kHistoryVersion);
         }
-        pv_validation_error.clear();
-        pv_constructed = suffix.has_value();
-        if (pv_constructed && option_.enable_pv_validation) {
-          pv_constructed = ValidatePvSuffix(n, *suffix, &pv_validation_error);
-          if (!pv_constructed) {
-            reporter_->DiagStream() << "pv validation failed: root_move=" << move << " reason=" << pv_validation_error
-                                    << " raw_len=" << suffix->size() + 1;
-          }
-        }
+        pv_constructed =
+            suffix && (!option_.enable_pv_validation || validate_reporting(*suffix, "pv validation failed"));
         if (!pv_constructed && option_.threads > 1 && max_len <= kSingleThreadPvRepairMaxLen) {
           const ScopedExpansion repair_scope{search_cores_[thread_id], n, VisitState::kRevisited, MateLen::MaxLen(),
                                              ExactLenTag{}};
@@ -1112,16 +1383,14 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
             flow.outputs.completed_on_stop = nullptr;
             suffix = ConstructPvInFlow(search_cores_[thread_id], n, flow);
             reporter_->TracePvEvent("resolve_mate_end");
-            pv_validation_error.clear();
-            pv_constructed = suffix.has_value();
-            if (pv_constructed && option_.enable_pv_validation) {
-              pv_constructed = ValidatePvSuffix(n, *suffix, &pv_validation_error);
-              if (!pv_constructed) {
-                reporter_->DiagStream() << "pv validation failed: root_move=" << move
-                                        << " reason=" << pv_validation_error << " raw_len=" << suffix->size() + 1;
-              }
-            }
+            pv_constructed =
+                suffix && (!option_.enable_pv_validation || validate_reporting(*suffix, "pv validation failed"));
           }
+        }
+        if (pv_constructed && flow.refinement_settled) {
+          pv_settled_moves_.insert(move);
+        } else {
+          pv_settled_moves_.erase(move);
         }
         if (pv_constructed) {
           for (const Move pv_move : *suffix) {
@@ -1197,8 +1466,6 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
                                   << "; using a partial sequence of " << pv_moves.size() << " plies";
           reporter_->DiagStream() << "pv construction incomplete; fallback root_move=" << move
                                   << " len=" << pv_moves.size();
-          reporter_->DiagStream() << "pv construction incomplete; fallback root_move=" << move
-                                  << " len=" << pv_moves.size();
           pv_failed_moves_.insert(move);
           if (!progress_pv.empty()) {
             // 暫定表示済みの有効なPVがあれば、失敗した最終構築で壊さず維持する。
@@ -1234,8 +1501,11 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
   root_moves_[*root_index].Freeze(ToView(pv_moves), child_result);
 
   const MoveResultComparer comparer{n.OrHand(), n.GetNodeType()};
-  if (!best_child_result_ ||
-      comparer(MakeMoveResult(n, child_result, ext_move), MakeMoveResult(n, *best_child_result_, best_move_))) {
+  if (keeps_root_retsq_line(child_result)) {
+    // 構築が上書きした品質は採らなかった手順のものなので、最善の手順の品質へ戻す。
+    pv_quality_ = root_retsq_line_quality;
+  } else if (!best_child_result_ ||
+             comparer(MakeMoveResult(n, child_result, ext_move), MakeMoveResult(n, *best_child_result_, best_move_))) {
     best_child_result_ = child_result;
     best_move_ = ext_move;
     reporter_->SetBestResult(child_result, !option_.enable_final_pv_construction || pv_failed_moves_.count(move) != 0,
@@ -1327,20 +1597,70 @@ std::optional<MovesFromRoot> KomoringHeights::ReadFinalCertificatePv(Node& n) {
     for (auto witness = proof->resolution.witness; witness; witness = witness->Next()) {
       moves.Push(witness->GetMove());
     }
-    if (ValidatePvSuffix(n, moves, nullptr) && IsStrictPvTerminal(n, moves)) {
+    if (IsStrictValidPv(n, moves)) {
       pv = std::move(moves);
     }
   }
   return pv;
 }
 
+KomoringHeights::FinalMatePv KomoringHeights::ResolveFinalMatePv(Node& n, MovesFromRoot best_pv, bool mate_search) {
+  // 最終検証は call 数で有界なので、外部 stop では中断しない。stop で中断すると完成済みの PV を捨てる。
+  FinalMatePv final_pv{};
+  final_pv.terminal = VerifyUsiMatePv(n, best_pv, [] { return true; }, &final_pv.unused);
+  if (mate_search && final_pv.terminal == diagnostic::FinalPvTerminal::kInvalid &&
+      option_.enable_final_pv_construction && !HasMoveInterpositionAtTerminal(n, best_pv)) {
+    if (auto certified = ReadFinalCertificatePv(n)) {
+      std::optional<std::uint32_t> certified_unused;
+      const auto certified_terminal = VerifyUsiMatePv(n, *certified, [] { return true; }, &certified_unused);
+      if (certified_terminal != diagnostic::FinalPvTerminal::kInvalid) {
+        best_pv = std::move(*certified);
+        final_pv.terminal = certified_terminal;
+        final_pv.unused = certified_unused;
+        final_pv.from_certificate = true;
+      }
+    }
+  }
+  final_pv.pv = std::move(best_pv);
+  return final_pv;
+}
+
+// 根の手の証明は根より前の対局の局面との千日手を見ないので、その手の PV も TT の証明も最終検証に落ちることがある。
+// そのときはその手を除いて残りの手を探す。最終出力が時間切れになる場合だけ動くので、出力できる結果は変えない。
+bool KomoringHeights::ExcludeUnverifiableBestMove(Node& n, std::uint32_t thread_id) {
+  if (Search::Limits.mate == 0 || option_.multi_pv != 1 || !option_.enable_final_pv_construction ||
+      n.GetNodeType() != NodeType::kOrNode || !best_child_result_ || best_child_result_->Pn() != 0 ||
+      best_move_.move == MOVE_NONE || pv_failed_moves_.count(best_move_.move) > 0 ||
+      monitor_->ShouldStop(thread_id, true)) {
+    return false;
+  }
+  const auto index = root_moves_.GetIndex(best_move_.move);
+  if (!index) {
+    return false;
+  }
+  const auto& stored_pv = root_moves_[*index].GetPV();
+  const auto final_pv = ResolveFinalMatePv(n, MovesFromRoot{stored_pv.begin(), stored_pv.end()}, true);
+  // TT から読み直した証明が別の根の手で始まるなら、最善手は検証に落ちている。除かずに出力すると、
+  // 残りの手を探さずにその証明を返し、より短い詰みを見落とす。
+  if (final_pv.terminal != diagnostic::FinalPvTerminal::kInvalid && !final_pv.pv.empty() &&
+      final_pv.pv[0] == best_move_.move) {
+    return false;
+  }
+  reporter_->DiagStream() << "final pv unverifiable; excluding root_move=" << best_move_.move;
+  pv_failed_moves_.insert(best_move_.move);
+  --proven_root_move_count_;
+  best_child_result_.reset();
+  best_move_ = ExtMove{MOVE_NONE, 0};
+  return true;
+}
+
 std::optional<std::size_t> KomoringHeights::OutputFinalResult(Node& n) {
   const auto root_node_type = n.GetNodeType();
-  const bool node_limit_hit =
+  const bool stopped_by_node_limit =
       option_.node_limit > 0 && monitor_ &&
       ((monitor_->StopReason() & kNodeLimit) != 0 || monitor_->NodeCount() >= option_.node_limit);
   const bool finite_mate = Search::Limits.mate != 0 && option_.node_limit != std::numeric_limits<std::uint64_t>::max();
-  if (node_limit_hit && (finite_mate || !root_pv_improvement_started_)) {
+  if (stopped_by_node_limit && (finite_mate || !root_pv_improvement_started_)) {
     std::optional<std::uint32_t> unused;
     const auto terminal = completed_stop_pv_ ? VerifyUsiMatePv(
                                                    n, *completed_stop_pv_, [] { return true; }, &unused)
@@ -1368,6 +1688,11 @@ std::optional<std::size_t> KomoringHeights::OutputFinalResult(Node& n) {
     OutputResult(NodeState::kUnknown, {});
     return std::nullopt;
   }
+  // 手順を作れなかった手は詰むか分からないので、残りの手が全て不詰でも不詰とは言えない。
+  if (root_node_type == NodeType::kOrNode && best_child_result_->Dn() == 0 && !pv_failed_moves_.empty()) {
+    OutputResult(NodeState::kUnknown, {});
+    return std::nullopt;
+  }
   const auto i_raw = root_moves_.GetIndex(best_move_.move);
   if (!i_raw) {
     OutputResult(NodeState::kUnknown, {});
@@ -1383,23 +1708,11 @@ std::optional<std::size_t> KomoringHeights::OutputFinalResult(Node& n) {
     if (mate_search && !option_.enable_final_pv_construction && !best_pv.empty()) {
       reporter_->DiagStream() << "kh_mate_proof status=proven pv=checking root=" << best_pv[0];
     }
-    // 最終検証は call 数で有界なので、外部 stop では中断しない。stop で中断すると完成済みの PV を捨てる。
-    std::optional<std::uint32_t> unused;
-    auto terminal = VerifyUsiMatePv(n, best_pv, [] { return true; }, &unused);
-    bool from_certificate = false;
-    if (mate_search && terminal == diagnostic::FinalPvTerminal::kInvalid && option_.enable_final_pv_construction &&
-        !HasMoveInterpositionAtTerminal(n, best_pv)) {
-      if (auto certified = ReadFinalCertificatePv(n)) {
-        std::optional<std::uint32_t> certified_calls;
-        const auto certified_terminal = VerifyUsiMatePv(n, *certified, [] { return true; }, &certified_calls);
-        if (certified_terminal != diagnostic::FinalPvTerminal::kInvalid) {
-          best_pv = std::move(*certified);
-          terminal = certified_terminal;
-          unused = certified_calls;
-          from_certificate = true;
-        }
-      }
-    }
+    auto final_pv = ResolveFinalMatePv(n, std::move(best_pv), mate_search);
+    best_pv = std::move(final_pv.pv);
+    const auto terminal = final_pv.terminal;
+    const auto unused = final_pv.unused;
+    const bool from_certificate = final_pv.from_certificate;
     const bool complete = terminal != diagnostic::FinalPvTerminal::kInvalid;
     if (!best_pv.empty()) {
       auto base_quality = pv_quality_;

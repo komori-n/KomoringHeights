@@ -55,9 +55,18 @@ class CheckPvDuplicationTest(unittest.TestCase):
         self.assertEqual(locations, ["e.cpp:2 A", "e.cpp:6 B"])
 
     def test_identifiers_counts_distinct_spellings(self):
-        self.write("x.hpp", "bool a_limit_hit; bool b_limit_hit_;\nif (a_limit_hit) {}\n")
+        self.write(
+            "x.hpp", 'bool a_limit_hit; bool b_limit_hit_;\nif (a_limit_hit) {}\nos << "c_limit_hit=\\"" << 1;\n'
+        )
         item = target.Item("k", "t", ("*",), "identifiers", pattern=r"\b\w*limit_hit\w*\b")
         self.assertEqual(self.count(item)[0], 2)
+
+    def test_calls_per_name_reports_the_most_called_name_and_skips_definitions(self):
+        self.write("x.cpp", "bool S::Foo(int) {\n  return Bar(1) && Foo(2);\n}\nvoid S::Run() { Bar(3); }\n")
+        item = target.Item("k", "t", ("*.cpp",), "calls_per_name", names=("Foo", "Bar"))
+        count, locations = self.count(item)
+        self.assertEqual(count, 2)
+        self.assertEqual(locations, ["x.cpp:2 Bar", "x.cpp:2 Foo", "x.cpp:4 Bar"])
 
     def test_main_fails_only_when_a_count_exceeds_its_limit(self):
         self.write("search/pv/x.hpp", "a <= b + 3;\n")

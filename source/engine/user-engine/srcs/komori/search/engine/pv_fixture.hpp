@@ -121,6 +121,41 @@ class PvFixture {
            core.ExpansionDepth() == 1 && !engine.Monitor().IsStopFlagRaised();
   }
   static void Table(FixtureIo& io, KomoringHeights& engine) { Table(io, engine.Tt()); }
+  /// 復元済みの TT、根の手、根の frame にある未確定の pn/dn を `factor` 倍する。証明・反証と無限大は変えない。
+  /// 刻みの違う版で保存した fixture を今の刻みで再生するために、digest の照合後に呼ぶ。
+  static void ScaleUnknownPnDn(tt::TranspositionTable& table, search::RootMoves& moves, SearchCore& core, PnDn factor) {
+    auto& regular = table.GetRegularTable();
+    constexpr std::size_t kChunk = 4096;
+    std::vector<tt::EntrySnapshot> entries(kChunk);
+    for (std::size_t first = 0; first < regular.Capacity(); first += kChunk) {
+      const auto count = std::min<std::size_t>(kChunk, regular.Capacity() - first);
+      regular.ReadEntries(first, count, entries.data());
+      for (std::size_t i = 0; i < count; ++i) {
+        auto fields = entries[i].ToFields();
+        if (fields.hand != kInvalidHand && fields.pn != 0 && fields.dn != 0) {
+          fields.pn = ScalePnDn(fields.pn, factor);
+          fields.dn = ScalePnDn(fields.dn, factor);
+          entries[i] = tt::EntrySnapshot::FromFields(fields);
+        }
+      }
+      regular.WriteEntries(first, entries.data(), count);
+    }
+    auto root_moves = moves.ToSnapshot();
+    for (auto& move : root_moves.moves) {
+      if (move.result) {
+        move.result = ScaleUnknownResult(*move.result, factor);
+      }
+    }
+    moves.Restore(root_moves);
+    auto& frame = core.GetTopExpansion();
+    auto saved = frame.ToSnapshot();
+    for (std::size_t i = 0; i < saved.moves.size(); ++i) {
+      auto& child = saved.children.children[i];
+      child.result = ScaleUnknownResult(child.result, factor);
+    }
+    saved.children.delta.delta_max = ScalePnDn(saved.children.delta.delta_max, factor);
+    frame.Restore(saved);
+  }
   /// worker 停止済みの境界で同容量の TT の論理 payload を処理する。
   /// 世代・lock bit は保存せず、読取り時は新しい atomic 状態として復元する。
   static void Table(FixtureIo& io, tt::TranspositionTable& table) {
@@ -235,6 +270,22 @@ class PvFixture {
            " min_depth=" + std::to_string(value.min_depth) + " num_not_used=" + std::to_string(value.unused) +
            " repetition_state=" + std::to_string(static_cast<unsigned>(value.possible_repetition)) +
            " pv_chain_complete=" + std::to_string(static_cast<unsigned>(value.pv_chain_complete));
+  }
+  static PnDn ScalePnDn(PnDn value, PnDn factor) {
+    if (value == 0 || value >= kInfinitePnDn) {
+      return value;
+    }
+    return static_cast<PnDn>(std::min<std::uint64_t>(std::uint64_t{value} * factor, kInfinitePnDn - 1));
+  }
+  static tt::SearchResult ScaleUnknownResult(const tt::SearchResult& result, PnDn factor) {
+    if (result.IsFinal()) {
+      return result;
+    }
+    const auto pn = ScalePnDn(result.Pn(), factor);
+    const auto dn = ScalePnDn(result.Dn(), factor);
+    return result.GetUnknownData().visit_state == VisitState::kFirstVisit
+               ? tt::SearchResult::MakeFirstVisit(pn, dn, result.SearchedLen())
+               : tt::SearchResult::MakeUnknown(pn, dn, result.SearchedLen());
   }
   static void Result(FixtureIo& io, tt::SearchResult& target) {
     auto result = target;

@@ -136,11 +136,11 @@ TEST_F(SearchCorePvFinalizationTest, TtWitnessThroughFailuresSkipsRecordingOnBud
 
     EXPECT_FALSE(ReadPvWitnessThroughCandidate(*path1, cand1, session));
     EXPECT_TRUE(cand1.witness_missing);
-    EXPECT_TRUE(session.tt_witness_limit_hit);
+    EXPECT_TRUE(session.stops.Has(PvStopReason::kTtWitnessReads));
     EXPECT_TRUE(session.tt_witness_through_failures.empty());
 
     session.tt_witness_read_limit = std::numeric_limits<std::uint64_t>::max();
-    session.tt_witness_limit_hit = false;
+    session.stops.Set(PvStopReason::kTtWitnessReads, false);
 
     EXPECT_FALSE(ReadPvWitnessThroughCandidate(*path2, cand2, session));
     EXPECT_TRUE(cand2.witness_missing);
@@ -169,11 +169,11 @@ TEST_F(SearchCorePvFinalizationTest, TtWitnessThroughFailuresSkipsRecordingOnBud
     EXPECT_FALSE(ReadPvWitnessThroughCandidate(*path1, cand1, session));
     EXPECT_TRUE(cand1.witness_missing);
     EXPECT_GT(session.stats.tt_witness_read_calls, 0U);
-    EXPECT_TRUE(session.resolve_mate_limit_hit);
+    EXPECT_TRUE(session.stops.Has(PvStopReason::kResolveMateCalls));
     EXPECT_TRUE(session.tt_witness_through_failures.empty());
 
     session.resolve_mate_call_limit = std::numeric_limits<std::uint64_t>::max();
-    session.resolve_mate_limit_hit = false;
+    session.stops.Set(PvStopReason::kResolveMateCalls, false);
     const std::uint64_t reads_after_first = session.stats.tt_witness_read_calls;
 
     EXPECT_FALSE(ReadPvWitnessThroughCandidate(*path2, cand2, session));

@@ -75,7 +75,7 @@ bool ApplyUnsigned(const TopLevelKey& key, EngineOption& option) {
 }
 
 /// 設定キーの正本。キーを足すときはここだけを変える。
-constexpr std::array<SettingKey, 14> kSettingKeys{{
+constexpr std::array<SettingKey, 15> kSettingKeys{{
     {"diag_debug_output", JsonKind::kBool, &ApplyDiagBool<&DiagnosticSettings::debug_output>},
     {"diag_pv_trace", JsonKind::kBool, &ApplyDiagBool<&DiagnosticSettings::pv_trace>},
     {"diag_pv_disable_fail_safe", JsonKind::kBool, &ApplyDiagBool<&DiagnosticSettings::pv_disable_fail_safe>},
@@ -85,11 +85,12 @@ constexpr std::array<SettingKey, 14> kSettingKeys{{
     {"diag_pv_work_limits", JsonKind::kString, &ApplyDiagText<&DiagnosticSettings::pv_work_limits, false>},
     {"diag_pv_capture", JsonKind::kString, &ApplyDiagText<&DiagnosticSettings::pv_capture, false>},
     {"diag_pv_capture_version", JsonKind::kNumber, &ApplyDiagText<&DiagnosticSettings::pv_capture_version, true>},
+    {"diag_pv_fixture_pndn_step", JsonKind::kNumber, &ApplyDiagText<&DiagnosticSettings::pv_fixture_pndn_step, true>},
     {"pv_length_first", JsonKind::kBool, &ApplyBool<&EngineOption::enable_pv_length_first>},
     {"pv_certified_repair", JsonKind::kBool, &ApplyBool<&EngineOption::enable_pv_certified_repair>},
+    {"root_retsq_line", JsonKind::kBool, &ApplyBool<&EngineOption::enable_root_retsq_line>},
     {"pv_iteration_extend_max", JsonKind::kNumber, &ApplyUnsigned<&EngineOption::pv_iteration_extend_max>},
     {"pre_pv_proof_factor", JsonKind::kNumber, &ApplyUnsigned<&EngineOption::pre_pv_proof_factor>},
-    {"pre_pv_proof_on_memo_mismatch", JsonKind::kBool, &ApplyBool<&EngineOption::enable_pre_pv_proof_on_memo_mismatch>},
     {"tca_reset_min_depth", JsonKind::kNumber, &ApplyUnsigned<&EngineOption::tca_reset_min_depth>},
 }};
 // 要素数が初期化子より多いと、名前が空で apply が nullptr の要素が末尾に残る。

@@ -63,13 +63,16 @@ jobs:
         run: ls -lR artifacts
 
       # 配布物をバイナリごとの zip にまとめ、本文を組み立てる。
+      # ロゴ類は MIT・GPLv3 の対象外(assets/brand/LICENSE)なので、本家の repository でだけ同梱する。
       - name: Package assets
         env:
           TAG: ${{ steps.tag.outputs.name }}
           REPOSITORY: ${{ github.repository }}
         run: |
+          brand=()
+          if [ "$REPOSITORY" = "komori-n/KomoringHeights" ]; then brand=(--with-brand); fi
           python3 script/package_release.py --tag "$TAG" --repository "$REPOSITORY" \
-            --artifacts artifacts --out dist --body release-body.md
+            --artifacts artifacts --out dist --body release-body.md "${brand[@]}"
 
       - name: Create release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6

@@ -462,7 +462,14 @@ ifeq ($(YANEURAOU_EDITION),USER_ENGINE)
                engine/user-engine/srcs/komori/search/engine/komoring_heights_fixture.cpp \
                engine/user-engine/srcs/komori/search/core/search_core.cpp \
                engine/user-engine/srcs/komori/search/core/search_core_diagnostics.cpp \
+               engine/user-engine/srcs/komori/search/construct/display/display_stage.cpp \
+               engine/user-engine/srcs/komori/search/construct/display/memo_root_display.cpp \
+               engine/user-engine/srcs/komori/search/construct/display/short_candidates_display.cpp \
+               engine/user-engine/srcs/komori/search/construct/refine/refine_selection.cpp \
+               engine/user-engine/srcs/komori/search/construct/refine/refine_iteration.cpp \
+               engine/user-engine/srcs/komori/search/construct/refine/refine_stage.cpp \
                engine/user-engine/srcs/komori/search/construct/interposition/interposition_stage.cpp \
+               engine/user-engine/srcs/komori/search/construct/interposition/redundancy_tighten.cpp \
                engine/user-engine/srcs/komori/search/construct/certified/certified_probe.cpp \
                engine/user-engine/srcs/komori/search/construct/certified/certified_repair.cpp \
                engine/user-engine/srcs/komori/search/construct/shorten/shorten_stage.cpp \

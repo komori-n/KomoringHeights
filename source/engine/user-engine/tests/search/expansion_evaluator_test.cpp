@@ -36,7 +36,7 @@ TEST_F(ExpansionEvaluatorTest, Phi) {
 TEST_F(ExpansionEvaluatorTest, Delta) {
   EXPECT_EQ(Delta(MakeView(), NodeType::kOrNode), 0);
   Push(3);
-  EXPECT_EQ(Delta(MakeView(), NodeType::kOrNode), 206);
+  EXPECT_EQ(Delta(MakeView(), NodeType::kOrNode), 202 + 2 * kPnDnUnit);
 }
 
 TEST_F(ExpansionEvaluatorTest, SecondPhi) {
@@ -45,9 +45,9 @@ TEST_F(ExpansionEvaluatorTest, SecondPhi) {
   EXPECT_EQ(SecondPhi(MakeView(), NodeType::kOrNode), 101);
 }
 
-TEST_F(ExpansionEvaluatorTest, CalcChildThresholdsUsesSecondPhiPlusOne) {
+TEST_F(ExpansionEvaluatorTest, CalcChildThresholdsUsesSecondPhiPlusStep) {
   Push(3);
-  EXPECT_EQ(CalcChildThresholds(MakeView(), NodeType::kOrNode, SearchThresholds{1000, 1000}).thpn, 102);
+  EXPECT_EQ(CalcChildThresholds(MakeView(), NodeType::kOrNode, SearchThresholds{1000, 1000}).thpn, 101 + kPnDnStep);
   // 親のしきい値は超えない。
   EXPECT_EQ(CalcChildThresholds(MakeView(), NodeType::kOrNode, SearchThresholds{100, 1000}).thpn, 100);
 }
@@ -60,7 +60,7 @@ TEST_F(ExpansionEvaluatorTest, UnknownSearchedLenComesFromBestChild) {
 
   ASSERT_FALSE(result.IsFinal());
   EXPECT_EQ(result.Pn(), 102);
-  EXPECT_EQ(result.Dn(), 206);
+  EXPECT_EQ(result.Dn(), 202 + 2 * kPnDnUnit);
   EXPECT_EQ(result.SearchedLen(), MateLen{8});
 }
 
@@ -75,7 +75,7 @@ TEST_F(ExpansionEvaluatorTest, AccumulateUnknownAndNodeUsesPhiAndDeltaInNodeOrde
 
   const auto result = Accumulate(ExpansionView<std::less<>>{ToSpan(mp), children}, *node);
   ASSERT_FALSE(result.IsFinal());
-  EXPECT_EQ(result.Pn(), 112);
+  EXPECT_EQ(result.Pn(), 110 + kPnDnUnit);
   EXPECT_EQ(result.Dn(), 200);
   EXPECT_EQ(result.SearchedLen(), MateLen{8});
 }

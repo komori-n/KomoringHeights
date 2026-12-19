@@ -1,6 +1,7 @@
 #ifndef KOMORI_SEARCH_EXPANSION_INITIAL_ESTIMATION_HPP_
 #define KOMORI_SEARCH_EXPANSION_INITIAL_ESTIMATION_HPP_
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
@@ -37,6 +38,8 @@ struct DfpnPlusParameters {
   PnDn or_capture_gold_silver = kPnDnUnit;
   PnDn or_capture_others = kPnDnUnit;
   PnDn or_others = 2 * kPnDnUnit;
+  /// 玉方の利きが2以上で攻方の利きと同数の升への王手。詰み率が高いので `or_others` より前へ出す。
+  PnDn or_contested_others = 3 * kPnDnStep / 2;
 
   PnDn and_capture_pn = 2 * kPnDnUnit;
   PnDn and_capture_dn = kPnDnUnit;
@@ -51,6 +54,21 @@ struct DfpnPlusParameters {
 inline constexpr DfpnPlusParameters kDefaultDfpnPlusParameters{};
 /// スレッドごとに乱数を加えるため `thread_local` にしている。
 thread_local inline DfpnPlusParameters tl_dfpn_plus_parameters = kDefaultDfpnPlusParameters;
+
+/// `dist(king_sq, to) * kEvaluateRoughlyDistanceWeight` の表。玉が無いとき `king_sq` は `SQ_NB` になる。
+inline constexpr auto kEvaluateRoughlyDistanceTerms = [] {
+  std::array<std::array<int, SQ_NB>, SQ_NB_PLUS1> terms{};
+  for (int king_sq = SQ_ZERO; king_sq < SQ_NB_PLUS1; ++king_sq) {
+    for (int to = SQ_ZERO; to < SQ_NB; ++to) {
+      // `dist()` と同じ値。`std::abs` は constexpr でないので差を自前で正にする。
+      const int file_diff = SquareToFile[king_sq] - SquareToFile[to];
+      const int rank_diff = SquareToRank[king_sq] - SquareToRank[to];
+      const int distance = std::max(file_diff < 0 ? -file_diff : file_diff, rank_diff < 0 ? -rank_diff : rank_diff);
+      terms[king_sq][to] = distance * kEvaluateRoughlyDistanceWeight;
+    }
+  }
+  return terms;
+}();
 }  // namespace detail
 
 namespace detail {
@@ -97,10 +115,16 @@ inline AttackCounts InitialAttackCounts(const Position& position, Square to, Ini
   return cache != nullptr ? cache->Get(position, to) : CountAttackers(position, to);
 }
 
-inline std::pair<PnDn, PnDn> InitialPnDnPlusOrNode(const Position& n, Move move, InitialAttackCache* cache) {
+/// 王手 1 手ごとの経験則で、初期 pn・dn の基礎値(`or_pn_base`・`or_dn_base`)へ足す量。
+/// pn 側は読んだ後も辺のコスト(`edge_cost.hpp`)として残す。
+struct CheckHeuristic {
+  PnDn pn;
+  PnDn dn;
+};
+
+FORCE_INLINE CheckHeuristic OrCheckHeuristic(const Position& n, Move move, InitialAttackCache* cache) {
   const auto& params = tl_dfpn_plus_parameters;
-  PnDn pn = params.or_pn_base;
-  PnDn dn = params.or_dn_base;
+  CheckHeuristic heuristic{0, 0};
 
   const Color us = n.side_to_move();
   const Color them = ~us;
@@ -112,24 +136,35 @@ inline std::pair<PnDn, PnDn> InitialPnDnPlusOrNode(const Position& n, Move move,
 
   if (defense_support >= 2) {
     // たくさん受け駒が利いている場合は後回し
-    pn += params.or_defense;
+    heuristic.pn += params.or_defense;
   }
 
   if (attack_support + (drop ? 1 : 0) > defense_support) {
     // 攻め駒がたくさんあるときは探索を優先する
-    dn += params.or_support;
+    heuristic.dn += params.or_support;
   } else if (auto captured_pc = n.piece_on(to); captured_pc != NO_PIECE) {
     const auto captured_pr = raw_type_of(captured_pc);
     if (captured_pr == GOLD || captured_pr == SILVER) {
-      dn += params.or_capture_gold_silver;
+      heuristic.dn += params.or_capture_gold_silver;
     } else {
-      pn += params.or_capture_others;
+      heuristic.pn += params.or_capture_others;
     }
+  } else if (defense_support >= 2 && attack_support + (drop ? 1 : 0) == defense_support) {
+    heuristic.pn += params.or_contested_others;
   } else {
-    pn += params.or_others;
+    heuristic.pn += params.or_others;
   }
 
-  return {pn, dn};
+  return heuristic;
+}
+
+FORCE_INLINE std::pair<PnDn, PnDn> OrInitialPnDn(const CheckHeuristic& heuristic) {
+  const auto& params = tl_dfpn_plus_parameters;
+  return {params.or_pn_base + heuristic.pn, params.or_dn_base + heuristic.dn};
+}
+
+FORCE_INLINE std::pair<PnDn, PnDn> InitialPnDnPlusOrNode(const Position& n, Move move, InitialAttackCache* cache) {
+  return OrInitialPnDn(OrCheckHeuristic(n, move, cache));
 }
 
 inline std::pair<PnDn, PnDn> InitialPnDnPlusAndNode(const Position& n, Move move, InitialAttackCache* cache) {
@@ -162,7 +197,8 @@ inline std::pair<PnDn, PnDn> InitialPnDnPlusAndNode(const Position& n, Move move
 
 /// 評価関数の設計は GPS 将棋を参考にした。
 /// https://gps.tanaka.ecc.u-tokyo.ac.jp/cgi-bin/viewvc.cgi/trunk/osl/std/osl/checkmate/libertyEstimator.h?view=markup
-inline std::pair<PnDn, PnDn> InitialPnDn(const Node& n, Move move, detail::InitialAttackCache* cache = nullptr) {
+// 展開の子ごとに呼ばれ、関数の出入りの命令が本体の 2 割を超えるので inline にする。
+FORCE_INLINE std::pair<PnDn, PnDn> InitialPnDn(const Node& n, Move move, detail::InitialAttackCache* cache = nullptr) {
   if (n.GetNodeType() == NodeType::kOrNode) {
     return detail::InitialPnDnPlusOrNode(n.Pos(), move, cache);
   }
@@ -195,7 +231,8 @@ inline int EvaluateRoughly(Color us, Square king_sq, Move move) {
   auto after_pt = type_of(Piece(move >> 16));
   // after_pt は PieceType の有効範囲にあり、探索ホットパスに std::array::at() を追加しない。
   value -= pt_values[after_pt];  // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
-  value += dist(king_sq, to) * detail::kEvaluateRoughlyDistanceWeight;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+  value += detail::kEvaluateRoughlyDistanceTerms[king_sq][to];
 
   return value;
 }

@@ -20,6 +20,20 @@ namespace {
 constexpr char kExampleB[] = "7nl/9/5+P1n1/6R1k/7Pp/5RPL1/nns2L1p1/sss6/bb7 w L4g13p 1";
 // 例C。捕獲後2、返却後2、合駒4、非合2で、L*2d は無効合。
 constexpr char kExampleC[] = "9/7gl/7n1/6R1k/7Pp/7p1/nn1g4N/ssss5/rbbg5 w G3l15p 1";
+// v6 unsound 2665 の 1i5e の後。返却則の応手の後の手数は N*4d が7、P*4d と S*4d と B*4d が5。
+constexpr char kV6Unsound2665After1i5e[] = "9/9/6k2/9/4B+R1L1/6+L2/7S1/6S2/9 w rb4g2s4n2l18p 1";
+// v6 unsound 2715 の 2c3d 4a3a の後。返却則では 3c の打合は L 8、r(s) 6 の無駄合、P*3b は L 10 で残る(値10)。
+constexpr char kUnsound2715[] = "6+R2/5+R1p1/9/6k2/9/8P/9/9/9 w GS2b3g3s4n4l16p 1";
+const std::vector<std::pair<std::string, std::uint16_t>> kUnsound2715Lens{
+    {"3d2c", 3}, {"3d2d", 3}, {"3d2e", 5}, {"P*3c", 7}, {"L*3c", 7}, {"N*3c", 7}, {"S*3c", 7}, {"G*3c", 7},
+    {"B*3c", 7}, {"P*3b", 9}, {"L*3b", 9}, {"N*3b", 9}, {"S*3b", 7}, {"G*3b", 7}, {"B*3b", 7}};
+// zukou72 の 5g6h の後(saved suite の focus19-fixed-514c-20261017-r01-zukou72)。8f8e の後は11手、7g の合を 6g7g で
+// 取った後と返却局面は12手で詰み、7g の合は返却則で無駄合である。
+constexpr char kZukou72After5g6h[] = "9/9/2ls5/9/2p6/lk1+P5/3+R2+b1+r/+pp1+B1g+p+p1/9 w S3g2s4n2l12p 24";
+// v6 unsound 4075 の 3f4g L*4f 5f4f の後。3g3f の後は5手、3f の合を 4f3f で取った後と返却局面は8手で詰む。
+constexpr char kV6Unsound4075After5f4f[] = "9/9/9/6R2/5B3/5R1k1/5Bg2/9/5G3 w GLg4s4n3l18p 1";
+const std::vector<std::pair<std::string, std::uint16_t>> kV6Unsound4075After5f4fLens{
+    {"L*3f", 13}, {"N*3f", 13}, {"S*3f", 13}, {"G*3f", 13}, {"P*3f", 9}, {"3g3f", 9}, {"2f1g", 1}, {"2f1e", 1}};
 }  // namespace
 
 class SearchCoreInvalidInterpositionTest : public testing::Test {
@@ -68,6 +82,14 @@ class SearchCoreInvalidInterpositionTest : public testing::Test {
     n.Pos().give_hand(captured);
   }
 
+  /// `drop` を王手駒 `capture` で取った局面(取り駒は攻方の持駒)に手数 `len` の証明を置く。
+  void StoreCapturedProof(TestNode& n, const std::string& drop, const std::string& capture, std::uint16_t len) {
+    n.Pos().set_nodes(&nodes_);
+    const auto drop_scope = n->DoMoveScoped(USI::to_move(n.Pos(), drop));
+    const auto capture_scope = n->DoMoveScoped(USI::to_move(n.Pos(), capture));
+    tt_.Store(*n, tt::SearchResult::MakeProven(n->OrHand(), MateLen{len}, 0));
+  }
+
   static const ResolveCandidate& Find(const std::vector<ResolveCandidate>& candidates, const std::string& move) {
     const auto it = std::find_if(candidates.begin(), candidates.end(),
                                  [&](const ResolveCandidate& candidate) { return USI::move(candidate.move) == move; });
@@ -77,6 +99,34 @@ class SearchCoreInvalidInterpositionTest : public testing::Test {
 
   void Mark(TestNode& n, std::vector<ResolveCandidate>& candidates, PvConstructionSession& session) {
     core_.interposition_.MarkInvalidInterpositions(*n, candidates, session);
+  }
+
+  void PreferRetSqExact(TestNode& n, std::vector<ResolveCandidate>& candidates, PvConstructionSession& session) {
+    core_.interposition_.PreferRetSqExactTiedReply(*n, candidates, session);
+  }
+
+  void Classify(TestNode& n, std::vector<ResolveCandidate>& candidates, PvConstructionSession& session) {
+    n.Pos().set_nodes(&nodes_);
+    core_.interposition_.ClassifyAndResponses(*n, candidates, session);
+  }
+
+  bool Tighten(TestNode& n, std::vector<ResolveCandidate>& candidates, PvConstructionSession& session) {
+    n.Pos().set_nodes(&nodes_);
+    return core_.interposition_.TightenValidRepliesForRedundancy(*n, candidates, session);
+  }
+
+  bool RevertMerged(TestNode& n, std::vector<ResolveCandidate>& candidates, PvConstructionSession& session) {
+    return core_.interposition_.RevertMergedDropsKeptByRetSq(*n, candidates, session);
+  }
+
+  static void MarkMerged(std::vector<ResolveCandidate>& candidates, const std::string& move) {
+    const auto it = std::find_if(candidates.begin(), candidates.end(),
+                                 [&](const ResolveCandidate& candidate) { return USI::move(candidate.move) == move; });
+    ASSERT_NE(it, candidates.end()) << move;
+    auto& candidate = *it;
+    candidate.merge_interposition = true;
+    candidate.invalid_interposition = true;
+    candidate.invalid_drop = true;
   }
 
   PvConstructionSession MakeSession() { return PvConstructionSession{core_, PvWorkBudget::SessionSettings(), true}; }
@@ -146,6 +196,130 @@ TEST_F(SearchCoreInvalidInterpositionTest, ExampleCVirtualCaptureReadsPastLongRe
   EXPECT_FALSE(drop.virtual_capture_valid);
   EXPECT_TRUE(drop.invalid_interposition);
   EXPECT_TRUE(drop.invalid_drop);
+}
+
+// TT に P*4d の古い上界(7)が残って N*4d(7)と並んでも、返却則で手数どおりの N*4d を先にする。P*4d は返却則で
+// 最長の応手でない。
+TEST_F(SearchCoreInvalidInterpositionTest, V6Unsound2665PrefersRetSqExactTiedReplyOverStaleUpperBound) {
+  TestNode n{kV6Unsound2665After1i5e, NodeType::kAndNode};
+  auto session = MakeSession();
+  auto candidates = Candidates(
+      n, session,
+      {{"3c3b", 1}, {"R*4d", 3}, {"B*4d", 5}, {"G*4d", 3}, {"S*4d", 5}, {"L*4d", 3}, {"P*4d", 7}, {"N*4d", 7}});
+  SortResolveCandidates(candidates, PreferResolveMateAndCandidate);
+  ASSERT_EQ(USI::move(candidates[0].move), "P*4d");
+  ASSERT_EQ(USI::move(candidates[1].move), "N*4d");
+
+  PreferRetSqExact(n, candidates, session);
+
+  EXPECT_EQ(USI::move(candidates.front().move), "N*4d");
+  EXPECT_EQ(USI::move(candidates[1].move), "P*4d");
+}
+
+// 返却局面の TT と全応手の読みは返却局面の無駄合も数える(10)。玉の隣の 3c の打合は、返却則の r(s) 6 で無効合とする。
+TEST_F(SearchCoreInvalidInterpositionTest, AdjacentDropInvalidByRetSqPastLongReturnedProof) {
+  TestNode n{kUnsound2715, NodeType::kAndNode};
+  StoreReturnedProof(n, "P*3c", "3a3c", 10);
+  auto session = MakeSession();
+  auto candidates = Candidates(n, session, kUnsound2715Lens);
+
+  Mark(n, candidates, session);
+
+  for (const char* move : {"P*3c", "L*3c", "N*3c", "S*3c", "G*3c", "B*3c"}) {
+    const auto& drop = Find(candidates, move);
+    EXPECT_FALSE(drop.virtual_capture_valid) << move;
+    EXPECT_TRUE(drop.invalid_interposition) << move;
+  }
+}
+
+// 合流の印で除くと AND の手数が縮む打合のうち、返却則で残る P*3b(L 10、値10)は有効合へ戻し、手数を値で数える。
+TEST_F(SearchCoreInvalidInterpositionTest, MergedDropKeptByRetSqIsReverted) {
+  TestNode n{kUnsound2715, NodeType::kAndNode};
+  auto session = MakeSession();
+  auto lens = kUnsound2715Lens;
+  for (auto& [move, len] : lens) {
+    if (move == "P*3b") {
+      len = 13;
+    }
+  }
+  auto candidates = Candidates(n, session, lens);
+  MarkMerged(candidates, "P*3b");
+
+  EXPECT_TRUE(RevertMerged(n, candidates, session));
+
+  const auto& drop = Find(candidates, "P*3b");
+  EXPECT_FALSE(drop.merge_interposition);
+  EXPECT_FALSE(drop.invalid_interposition);
+  ASSERT_TRUE(drop.memo_valid_len.has_value());
+  EXPECT_EQ(drop.memo_valid_len->Len(), 10U);
+}
+
+// 返却則で無駄合の打合(例C の L*2d)は、合流の印のまま残す。
+TEST_F(SearchCoreInvalidInterpositionTest, MergedFutileDropStaysMerged) {
+  TestNode n{kExampleC, NodeType::kAndNode};
+  auto session = MakeSession();
+  auto candidates = Candidates(n, session, {{"L*2d", 3}, {"1d1c", 1}});
+  MarkMerged(candidates, "L*2d");
+
+  EXPECT_FALSE(RevertMerged(n, candidates, session));
+
+  const auto& drop = Find(candidates, "L*2d");
+  EXPECT_TRUE(drop.merge_interposition);
+  EXPECT_TRUE(drop.invalid_interposition);
+}
+
+// TT の 8f8e の上界(15)を縮めて 7g の合の捕獲後の上界(TT の16)を縮めないと、N*7g が有効合として残り、取った桂が
+// 余る37手を返す(#1501 から #1510 まで)。捕獲後の上界も返却則の手数で縮め、7g の合を除く。
+TEST_F(SearchCoreInvalidInterpositionTest, Zukou72RemovesFutileDropDespiteInflatedCaptureBound) {
+  TestNode n{kZukou72After5g6h, NodeType::kAndNode};
+  for (const char* drop : {"N*7g", "S*7g", "G*7g"}) {
+    StoreCapturedProof(n, drop, "6g7g", 16);
+  }
+  StoreCapturedProof(n, "L*7g", "6g7g", 4);
+  StoreReturnedProof(n, "N*7g", "6g7g", 16);
+  auto session = MakeSession();
+  auto candidates = Candidates(n, session, {{"N*7g", 17}, {"S*7g", 17}, {"G*7g", 17}, {"L*7g", 5}, {"8f8e", 15}});
+
+  Classify(n, candidates, session);
+
+  for (const auto& candidate : candidates) {
+    EXPECT_FALSE(is_drop(candidate.move) && to_sq(candidate.move) == SQ_77) << USI::move(candidate.move);
+  }
+  EXPECT_EQ(USI::move(candidates.front().move), "8f8e");
+}
+
+// TT の 3g3f の上界(9)では 3f の合(捕獲後の上界10)を除くが、3g3f の後は返却則で5手なので、読んで上界を縮める(#1501)。
+TEST_F(SearchCoreInvalidInterpositionTest, V6Unsound4075ReadsValidReplyConfirmedByRetSq) {
+  TestNode n{kV6Unsound4075After5f4f, NodeType::kAndNode};
+  for (const char* drop : {"L*3f", "N*3f", "S*3f", "G*3f", "P*3f"}) {
+    StoreCapturedProof(n, drop, "4f3f", 8);
+    StoreReturnedProof(n, drop, "4f3f", 8);
+  }
+  auto session = MakeSession();
+  auto candidates = Candidates(n, session, kV6Unsound4075After5f4fLens);
+  Mark(n, candidates, session);
+  SortResolveCandidates(candidates, PreferResolveMateAndCandidate);
+
+  EXPECT_TRUE(Tighten(n, candidates, session));
+  EXPECT_EQ(Find(candidates, "3g3f").lookup.len, MateLen{5});
+}
+
+// 返却則の読み数が尽きて 3g3f の後を返却則で確かめられないときは、有限探索で読まない。読むと、返却則の無駄合まで
+// 残して部分木が膨らみ、構築が枠内に終わらない(dificulu-06 の P*2d の後)。
+TEST_F(SearchCoreInvalidInterpositionTest, V6Unsound4075SkipsValidReplyReadWithoutRetSq) {
+  TestNode n{kV6Unsound4075After5f4f, NodeType::kAndNode};
+  for (const char* drop : {"L*3f", "N*3f", "S*3f", "G*3f", "P*3f"}) {
+    StoreCapturedProof(n, drop, "4f3f", 8);
+    StoreReturnedProof(n, drop, "4f3f", 8);
+  }
+  auto session = MakeSession();
+  auto candidates = Candidates(n, session, kV6Unsound4075After5f4fLens);
+  Mark(n, candidates, session);
+  SortResolveCandidates(candidates, PreferResolveMateAndCandidate);
+  session.memo_exact_reads = PvWorkBudget::Default(PvLimit::kFallbackShortenNodes);
+
+  EXPECT_FALSE(Tighten(n, candidates, session));
+  EXPECT_EQ(Find(candidates, "3g3f").lookup.len, MateLen{9});
 }
 
 }  // namespace komori::search

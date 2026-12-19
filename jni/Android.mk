@@ -248,7 +248,14 @@ LOCAL_SRC_FILES += \
                 ../source/engine/user-engine/srcs/komori/search/engine/komoring_heights_fixture.cpp \
                 ../source/engine/user-engine/srcs/komori/search/core/search_core.cpp \
                 ../source/engine/user-engine/srcs/komori/search/core/search_core_diagnostics.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/display/display_stage.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/display/memo_root_display.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/display/short_candidates_display.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/refine/refine_selection.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/refine/refine_iteration.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/refine/refine_stage.cpp \
                 ../source/engine/user-engine/srcs/komori/search/construct/interposition/interposition_stage.cpp \
+                ../source/engine/user-engine/srcs/komori/search/construct/interposition/redundancy_tighten.cpp \
                 ../source/engine/user-engine/srcs/komori/search/construct/certified/certified_probe.cpp \
                 ../source/engine/user-engine/srcs/komori/search/construct/certified/certified_repair.cpp \
                 ../source/engine/user-engine/srcs/komori/search/construct/shorten/shorten_stage.cpp \

@@ -52,6 +52,9 @@ struct ResolveCandidate {
   bool inferred_drop_mate{false};
   bool grouped_invalid_drop{false};
   bool grouped_proven_new{false};
+  /// 返却則の規則4の区別。空中の合は玉の隣の残る打合の手数 A も基準に入れて除く。
+  bool adjacent_drop{false};
+  bool air_drop{false};
   /// T1合流判定で、取った局面が玉方の元の応手手順へ合流すると確かめられた合駒。
   bool merge_interposition{false};
   /// probe の未決着や予算切れで調べ残した候補。`resolved` は立てない。

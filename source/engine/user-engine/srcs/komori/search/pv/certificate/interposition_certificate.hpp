@@ -344,17 +344,15 @@ inline void ObserveInterpositionGeometry(const Node& n, PvInterpositionCandidate
   }
 }
 
-// 探索側の NeedsVirtualCaptureCheck(n, dest, distance) と同じ分類にする。
-// 玉方の利きがある遠い打合も、取って取り駒を返した局面との比較で無効合になりうる。
-inline bool NeedsInterpositionVirtualProof(const PvInterpositionCandidateEvidence& row) {
-  return is_drop(row.move) && row.distance &&
-         (*row.distance == 1 || row.defender_effect || (*row.distance == 2 && row.cross_point));
+inline DropInvalidity ClassifyPvInterpositionDrop(const PvInterpositionCandidateEvidence& row) {
+  if (!is_drop(row.move) || !row.distance) {
+    return DropInvalidity::kNever;
+  }
+  return ClassifyDropInvalidity(*row.distance, row.defender_effect, row.cross_point);
 }
 
-// 玉方の利きがない距離2以上の打合で、仮想比較を要しないもの。形だけで無効合とする。
-inline bool IsStaticInvalidPvInterposition(const PvInterpositionCandidateEvidence& row) {
-  return is_drop(row.move) && row.distance && *row.distance >= 2 && !row.defender_effect &&
-         !NeedsInterpositionVirtualProof(row);
+inline bool NeedsInterpositionVirtualProof(const PvInterpositionCandidateEvidence& row) {
+  return ClassifyPvInterpositionDrop(row) == DropInvalidity::kVirtualCapture;
 }
 
 // 表示専用の試行中だけ規則上界を使う。詰み探索と既存TTの意味は変えない。
@@ -1202,8 +1200,7 @@ inline std::optional<PvVirtualCaptureEvidence> detail::InterpositionProofReplay<
       return std::nullopt;
     }
     const PieceType piece = move_dropped_piece(drop);
-    n_.Pos().steal_hand(piece);
-    const auto restore_hand = Defer([&] { n_.Pos().give_hand(piece); });
+    const auto restore_hand = StealHandScoped(n_, piece);
     const auto adjusted = ReadVirtualAdjusted(*evidence, piece);
     if (!adjusted) {
       return std::nullopt;
@@ -1244,8 +1241,7 @@ inline std::optional<PvVirtualCaptureEvidence> detail::InterpositionProofReplay<
       continue;
     }
     const PieceType piece = move_dropped_piece(drop);
-    n_.Pos().steal_hand(piece);
-    const auto restore_hand = Defer([&] { n_.Pos().give_hand(piece); });
+    const auto restore_hand = StealHandScoped(n_, piece);
     const auto adjusted = ReadTerminal();
     if (adjusted) {
       return PvVirtualCaptureEvidence{capture, native, adjusted, MateLen::Zero()};
@@ -1472,7 +1468,7 @@ inline bool detail::InterpositionProofReplay<Consume>::CompleteRule(
       for (std::size_t i = 0; i < batch->candidates.size(); ++i) {
         const auto& row = batch->candidates[i];
         const auto upper = FixedCaptureInterpositionBranchUpper(row);
-        if (IsStaticInvalidPvInterposition(row) && !row.far_capture && b != MateLen::Zero() &&
+        if (ClassifyPvInterpositionDrop(row) == DropInvalidity::kStatic && !row.far_capture && b != MateLen::Zero() &&
             row.child_rule_upper + 1 > b && !(upper && *upper <= b + kRedundantInterpositionLengthSlack)) {
           order.push_back(i);
         } else if (!row.removed) {
@@ -1740,7 +1736,7 @@ inline std::optional<PvInterpositionBatchVerification> detail::InterpositionProo
     };
     if (recorded.far_capture) {
       // 形だけの無効合の行だけが持てる。捕獲直後のnative H/Rを同じ実履歴で全再認証する。
-      if (!IsStaticInvalidPvInterposition(row)) {
+      if (ClassifyPvInterpositionDrop(row) != DropInvalidity::kStatic) {
         return reject("unexpected_far_capture");
       }
       if (cyclic(recorded.far_capture->native_proof)) {
@@ -1771,8 +1767,7 @@ inline std::optional<PvInterpositionBatchVerification> detail::InterpositionProo
         return std::nullopt;
       }
       const PieceType piece = move_dropped_piece(row.move);
-      n.Pos().steal_hand(piece);
-      const auto restore_hand = Defer([&] { n.Pos().give_hand(piece); });
+      const auto restore_hand = StealHandScoped(n, piece);
       const auto adjusted = replay.ReadVirtualAdjusted(virtual_proof, piece);
       if (!adjusted) {
         return std::nullopt;

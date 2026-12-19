@@ -545,7 +545,7 @@ inline void AuditAndDefenses(const Expand& expand,
     }
   };
   assign(path);
-  if (!ValidatePvSuffix(n, suffix, nullptr) || !IsStrictPvTerminal(n, suffix)) {
+  if (!IsStrictValidPv(n, suffix)) {
     assign(original);
   }
 }

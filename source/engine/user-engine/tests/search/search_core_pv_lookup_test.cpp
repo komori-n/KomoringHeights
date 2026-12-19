@@ -62,7 +62,7 @@ class SearchCorePvLookupTest : public testing::Test {
     };
     const auto proof = ReadBoundedPvProofCertificate(n, MateLen{32}, guide, kAlwaysTrue, std::nullopt, status);
     if (proof) {
-      core_.certified_repair_state_.Retain(*proof);
+      core_.CertifiedRepair().Retain(*proof);
     }
     return proof;
   }
@@ -80,20 +80,20 @@ class SearchCorePvLookupTest : public testing::Test {
     return ReadShortenedPvDefenseProof(n, previous, hint, guide, consume, status, nullptr, capacity);
   }
 
-  bool Retain(const PvProofCertificate& proof) { return core_.certified_repair_state_.Retain(proof); }
+  bool Retain(const PvProofCertificate& proof) { return core_.CertifiedRepair().Retain(proof); }
 
   bool CommitCompleted(Node& n, const PvProofCertificate& proof, const PvProofCertificateReadStatus& status) {
-    return core_.certified_repair_state_.CommitCompletedH(n, proof, status, MateLen{32}, proof.root->NodeCount());
+    return core_.CertifiedRepair().CommitCompletedH(n, proof, status, MateLen{32}, proof.root->NodeCount());
   }
 
-  void ReplaceProof(const PvProofCertificate& proof) { core_.certified_repair_state_.proofs = {proof}; }
+  void ReplaceProof(const PvProofCertificate& proof) { core_.CertifiedRepair().proofs = {proof}; }
   std::shared_ptr<const PvProofCertificate> SearchSeed(const Node& n, MateLen limit) const {
-    return core_.certified_repair_state_.FindSearchSeed(n, limit);
+    return core_.CertifiedRepair().FindSearchSeed(n, limit);
   }
   std::optional<MateResolution> DisplaySeed(const Node& n, MateLen limit, bool recompare = false) {
-    const auto old = core_.recompare_nonzero_unused_seeds_;
-    core_.recompare_nonzero_unused_seeds_ = recompare;
-    const auto restore = Defer([&] { core_.recompare_nonzero_unused_seeds_ = old; });
+    const auto old = core_.RecompareNonzeroUnusedSeeds();
+    core_.RecompareNonzeroUnusedSeeds() = recompare;
+    const auto restore = Defer([&] { core_.RecompareNonzeroUnusedSeeds() = old; });
     return core_.LookupCertifiedRepairSeed(n, limit);
   }
 
@@ -172,7 +172,7 @@ class SearchCorePvLookupTest : public testing::Test {
     }
   }
 
-  void ClearCompletedProofs() { core_.certified_repair_state_.proofs.clear(); }
+  void ClearCompletedProofs() { core_.CertifiedRepair().proofs.clear(); }
 
   std::atomic_uint64_t& nodes_{ResetSearchNodes()};
   NodeCounters node_counters_{&nodes_};
@@ -375,7 +375,7 @@ TEST_F(SearchCorePvLookupTest, UnhintedDefenseReadStillRequiresCompleteBoundedAc
   EXPECT_EQ(status.reads, 0U);
   EXPECT_FALSE(ReadBoundedPvProofCertificate(*n, original->resolution.update.len + 1, guide, kAlwaysTrue, std::nullopt,
                                              &status, nullptr, 1));
-  EXPECT_TRUE(status.read_limit_hit);
+  EXPECT_TRUE(status.stops.Has(PvStopReason::kCertificateReads));
   const auto root_depth = n->GetDepth();
   tt_.Clear();
   const auto root_only = [&](const Node& current) -> std::optional<Move> {
@@ -428,7 +428,7 @@ TEST_F(SearchCorePvLookupTest, ShortenedDefenseStopAndCapacityKeepHistoryAndNoPa
       ReadShortenedDefense(*n, original->resolution.update.len + 2, hint, [&] { return ++reads < 3; }, &status));
   EXPECT_TRUE(status.stop_hit);
   EXPECT_FALSE(ReadShortenedDefense(*n, original->resolution.update.len + 2, hint, kAlwaysTrue, &status, 1));
-  EXPECT_TRUE(status.read_limit_hit || status.logical_limit_hit);
+  EXPECT_TRUE(status.stops.Has(PvStopReason::kCertificateReads) || status.stops.Has(PvStopReason::kCertificateLogical));
   EXPECT_EQ(n->Pos().sfen(), sfen);
   EXPECT_EQ(n->GetPathKey(), path);
 }
@@ -965,7 +965,7 @@ TEST_F(SearchCorePvLookupTest, ReusesDnFromInferiorHandEntryAtSuperiorPosition) 
   const auto lookup = Lookup(*current);
 
   ASSERT_TRUE(lookup.has_value());
-  EXPECT_EQ(lookup->pn, 1);
+  EXPECT_EQ(lookup->pn, kPnDnStep);
   EXPECT_EQ(lookup->dn, 102);
   EXPECT_FALSE(lookup->in_tt);
 }
@@ -980,7 +980,7 @@ TEST_F(SearchCorePvLookupTest, ReusesPnFromSuperiorHandEntryAtInferiorPosition) 
 
   ASSERT_TRUE(lookup.has_value());
   EXPECT_EQ(lookup->pn, 201);
-  EXPECT_EQ(lookup->dn, 1);
+  EXPECT_EQ(lookup->dn, kPnDnStep);
   EXPECT_FALSE(lookup->in_tt);
 }
 
