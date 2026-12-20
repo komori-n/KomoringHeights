@@ -57,6 +57,10 @@ struct PvConstructionRequest {
   bool resolve_interposition_detours{false};
   /// 根の改善で子の証明を短縮し直さない根の手。1回目の構築が `refinement_settled` で収束した手を渡す。
   Move settled_root_move{MOVE_NONE};
+  /// 根の手の子の構築の後に、根の PV の改善(`ImproveRootPv`)が続くか。
+  bool root_improvement_follows{false};
+  /// 0 でなければ、完成 PV を得た後の改善反復の境目で node 数がこの値に届いたら構築を譲って終える。
+  std::uint64_t yield_node_end{0};
 };
 
 /// `SearchCore::ConstructPv` の追加出力先。nullptr の項目は受け取らない。
@@ -73,6 +77,8 @@ struct PvConstructionOutputs {
   /// 改善反復の最後の段で手数も駒余りも変わらず、修復の上限・停止・PV メモリ上限のどれにも当たらずに終えたら true
   /// を書く。
   bool* refinement_settled{nullptr};
+  /// `PvConstructionRequest::yield_node_end` で構築を譲ったら true、譲らなければ false を書く。
+  bool* yielded{nullptr};
 };
 
 /// 局面の証明の値 (手数、証明駒、駒余り、pn/dn)。

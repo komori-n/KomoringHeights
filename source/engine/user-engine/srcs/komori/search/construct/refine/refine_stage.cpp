@@ -107,6 +107,14 @@ void RefineStage::RefinePvConstruction(ConstructPvFrame& f,
       ++end_iteration;
       f.iteration_limit = end_iteration;
     }
+    if (f.request.yield_node_end != 0 && last_successful_pv &&
+        core_.Monitor().NodeCount() >= f.request.yield_node_end) {
+      exit_reason = PvExitReason::kYield;
+      if (f.outputs.yielded) {
+        *f.outputs.yielded = true;
+      }
+      break;
+    }
     const bool iteration_start_had_witness = static_cast<bool>(selected_root_result);
     const auto iteration_start_len =
         last_successful_pv ? last_successful_pv->size() : std::numeric_limits<std::size_t>::max();
@@ -212,7 +220,9 @@ void RefineStage::RefinePvConstruction(ConstructPvFrame& f,
 
   session.refinement.last_iteration_settled = refinement_iterations > 0 && !previous_iteration_improved;
   display_.RestoreUnshortenedMemoExactProbe(f, before_memo_probe);
-  if (before_refinement && last_successful_pv &&
+  // メモ定義の証明が TT に無ければ読まない。この読みは 100 万読みまで使い、根の手の子の構築では根の PV の改善の
+  // 総枠を削る(hard500 rank 195)。
+  if (before_refinement && last_successful_pv && core_.Tt().MemoDefinitionProofsMayRemain() &&
       last_successful_pv->size() < before_refinement->last_successful_pv->size() &&
       display_.LineTooShort(n, *last_successful_pv)) {
     display_.RestoreSelectionSnapshot(f, *before_refinement);

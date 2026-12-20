@@ -247,6 +247,54 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 15
       pv_prefix: 1b2c+ 1c2c S*3d 2c3d 4a3a
+    # v6 unsound rank 665(返却則の最短11手)。4f3e 後の AND で、合流の印の 4g の打合(L 8、無駄合)を有効合へ戻して
+    # 値10で数え、それを基準に値を決める 4f の離れた合(L 10)を除いて9手を返していた。戻すのは L が値と等しい打合だけ。
+    - name: v6-unsound-665-merged-drop-shorter-than-value
+      sfen: 9/9/9/9/4+BRg2/5B3/4G1G2/5k3/9 b rg4s4n4l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 11
+      pv_prefix: 4f3e
+    # v6 unsound rank 2555(返却則の最短17手)と 855(17手)。665 と同じ理由で13手を返していた。
+    - name: v6-unsound-2555-merged-drop-shorter-than-value
+      sfen: 9/9/9/5+RS2/6BR1/5Sk1g/9/9/9 b b3g2s4n4l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 17
+    - name: v6-unsound-855-merged-drop-shorter-than-value
+      sfen: 9/9/9/9/2+R6/9/1+R2+L4/2G1gg+P2/4k4 b 2bg4s4n3l17p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 17
+    # v6 unsound rank 4235(返却則の最短15手)。4f4d 後の AND で、B*3d などの捕獲後の上界を返却則で縮めて無駄合として
+    # 除き、13手を返していた。r(3d) は 10 で逃げる手の 8 より長いので、返却則でも 3d の合は残る。
+    - name: v6-unsound-4235-retsq-tightened-drop-beyond-value
+      sfen: 9/9/4+N4/5l3/3+B1k3/3RRg3/9/5SG2/9 b b2g3s3n3l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 15
+      pv_prefix: 5f4f 4e3e G*2f 3e2d 4f4d
+    # v6 unsound rank 315(返却則の最短15手)。2h4f 後の AND で、L 10 の P*3e(r(3e) 10 > M 8)を捕獲後の上界で
+    # 無駄合として除き、13手を返していた。
+    - name: v6-unsound-315-retsq-kept-drop-beyond-value
+      sfen: 9/9/9/9/7N1/7k1/8P/6+P+B1/6+R2 b Srb4g3s3n4l16p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 15
+      pv_prefix: 3h2g 2f2e 2g1f 2e2d 2h4f
+    # v6 unsound rank 675(返却則の最短17手)。7e7g 後の AND で、TT の手数で玉の隣の 3g の合(返却則では無駄合)を
+    # A に数え、L 10 の 6g の空中の合(r(6g) 8 > M 4)を除いて15手を返していた。
+    - name: v6-unsound-675-air-drop-beyond-futile-adjacent
+      sfen: 9/9/1+R7/9/2R1B4/3Bk4/9/5S3/9 b 4g3s4n4l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 17
     # v6 unsound rank 501(返却則の最短19手)。根の返却則の読みは尽き、構築の手順が残る。N*1g 1i1g の後は
     # 1d の打合がすべて無効合で基準 M に入らず、1e〜1f の空中の合を除けずに N*1g・P*1h を残して23手を返していた。
     # 空中の合は、残る玉の隣の打合の手数 A も基準に入れて除く(返却則の規則4)。
@@ -369,6 +417,93 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 15
       exit: root_retsq_line
+    # やねうら王 mate11-07#4323(11手詰)。根の返却則の読みが 8M 読みで 11 手の手前で尽き、最初の証明(29手)の手順構築が
+    # 17手を返していた。尽きた後に node 数の倍数の予算で短い証明を探す(pre-PV 証明、既定 factor=4)と 11 手の証明が見つかる。
+    - name: yane-mate11-07-4323-pre-pv-proof-after-retsq-exhausted
+      sfen: l5g2/4k3+P/p1n2pn+L1/9/1p7/2p3P2/PPNP1PN2/2S1G4/4K2R1 b RB2G2SL8Pbsl 91
+      result: proven
+      mate_len: 11
+      construction_max_mate_len: 17
+      exit: root_retsq_line
+    # やねうら王 mate11-00#6405(11手詰)。最初の証明(B*5e の39手)は約3.4万 node と安く、node 数の4倍の予算では
+    # B*5e の27手までしか縮まず、構築は17手を返していた。読みの下界(11手)へ絞った証明探索は約79万 node で
+    # B*8h の11手の証明を見つける。読みを切った構築も、総枠で止まった17手の後に短い証明を探して11手を返す。
+    - name: yane-mate11-00-6405-pre-pv-proof-retsq-floor
+      sfen: ln4k1l/6s2/+P4g3/4pBpPp/1+r7/2SK4P/1P2P4/2G4+n1/LN6L w 2Prb2g2sn8p 150
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+    # やねうら王 mate11-02#59466(11手詰)。読みは下界11手で尽き、下界の11手の証明(B*4e)に約580万 node かかる。
+    # 下界の探索が200万 node までだと見つからず、L*6e の13手を返していた。
+    - name: yane-mate11-02-59466-pre-pv-proof-retsq-floor-budget
+      sfen: lng3p1+R/5s+Lp1/p1pkp3p/5+P3/9/2+s2G3/PP5PP/5K2R/7NL b 2B2G2SNL2Pn5p 105
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+    # やねうら王 mate7-08#73266(7手詰)。最初の証明は G*8b の21手で、G*8b の子の構築が短縮に総枠を使い切り、
+    # 根の PV の改善が動けず11手を返していた。改善に総枠の 1/8 を残すと、改善は TT にある7手の詰みを選ぶ。
+    - name: yane-mate7-08-73266-root-improvement-reserve
+      sfen: l3s4/2k1s1+RP1/2n6/p1ppP4/6P2/2PPS4/PGN6/5K3/L6+l+l b R2B3GS2N8Pp 125
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 7
+    # hard500 rank 195(17手詰)。根の手 3h4h の子の構築と根の PV の改善が同じ根の手の中を短縮し、17手を組む前に
+    # 総枠(7600万)が尽きて21手を返していた。子の構築の終わりの、結果を使わない返却則の読み(根の読みと手順の
+    # 確認、計約590万)を省くと、改善は総枠の内(約7410万)で17手を組む。
+    - name: hard500-195-root-improvement-total-budget
+      sfen: 9/9/9/9/2+R6/3+B1g2+R/4g4/2G1kg+L2/5b3 b 4s4n3l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      time_limit: 120000
+      result: proven
+      mate_len: 17
+    # やねうら王 mate9-03#31938、mate9-09#15884(9手詰)。読みを切ると構築の前に短い証明を探さず、最初の証明
+    # (5d5c+ の13手、L*2g の27手)からの構築と根の PV の改善が総枠を使い切り、11手と19手を返していた。総枠で
+    # 止まったときだけ短い証明を探すと、N*7e と B*3i の9手の証明から構築し直す。
+    - name: yane-mate9-03-31938-rebuild-after-total-budget-stop
+      sfen: lnS4+R1/2s1g2+P1/3kp1l2/p1p1Pp1p1/1P1p5/1GP3p2/P2P1PS2/3SR4/LN2KG1N1 b BGNL4Pb 85
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      time_limit: 120000
+      result: proven
+      mate_len: 9
+    - name: yane-mate9-09-15884-rebuild-after-total-budget-stop
+      sfen: l5k1l/3G+Pg3/p2N1s1g1/5s1pp/3n1Np2/2P3PRP/P2P2N2/3+s3K1/3+r4L w B4Pbgsl4p 122
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      time_limit: 120000
+      result: proven
+      mate_len: 9
+    # v6 default の3問(DB は9、7、9手)。DB が無駄合とする合を返却則は有効合として残す(#334 の
+    # kh_valid_interpose)ので、返却則の最短は DB より2手長い。solver を切った構築もこの最短を返す(#1598)。
+    - name: v6-default-train-00004-143904-construction-retsq-valid-interpose
+      sfen: 4+B4/9/2+P2b3/4kg+L2/9/6+R2/9/9/9 b r3g4s4n3l17p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 11
+    - name: v6-default-train-00005-340014-construction-retsq-valid-interpose
+      sfen: 9/9/9/6S2/6bNk/9/7+RS/9/9 b rb4g2s3n4l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 9
+    - name: v6-default-train-00006-227457-construction-retsq-valid-interpose
+      sfen: 9/5+Bn1k/5R1N1/7P1/9/9/9/9/9 b rb4g4s2n4l17p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 11
+    # やねうら王 mate9-02#13080(9手詰)。最初の証明(G*4g の23手)からの構築と根の PV の改善が総枠を使い切り、
+    # 15手を返していた。総枠で止まった後の構築し直しは根の手を選べないので、改善の前に短い証明を探す(#1598)。
+    - name: yane-mate9-02-13080-solver-off-improvement-proof
+      sfen: ln2k2n1/3g2s1+r/2ppppp2/pB7/4r4/PpS1Bl3/1+p2K2+p1/9/LN1sGG1N1 w gsl8p 110
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      time_limit: 120000
+      result: proven
+      mate_len: 9
     # scan112 の玉方が手番の根の局面(メモ定義10手)。N*6c の根の手ごとの構築で、7c6c 3c2d 後の OR は TT に長い
     # 証明しかないメモ定義の手 N*3f を選べず、4g4d の12手を返した。表示候補の探索で根の手ごとの構築の根(深さ1)の
     # 手を厳密探索の 7c6c に固定し、N*6c の後を10手に縮める。
@@ -494,6 +629,7 @@ pv_single_thread_regressions:
       sfen: 9/9/9/2R+B+P4/2gpS4/4k1g2/4g4/3+P5/3+B5 b rg3s4n4l15p 1
       result: proven
       mate_len: 15
+      construction_max_mate_len: 21
     - name: v6-unsound-3065-root-retsq-read-cap1-children
       sfen: 9/9/5+R3/5+R3/9/5Bk2/9/9/9 b b4g4s4n4l18p 1
       result: proven
@@ -596,3 +732,11 @@ pv_single_thread_regressions:
       mate_len: 15
       exit: root_retsq_line
       pv_prefix: 3f2g 3h3i 7g7i 3i2h 7i7h P*6h 7h6h P*5h 6h5h 2h1i 5h1h 1i2i 5g5i S*3i 6g5f
+    # v6 default train-00005-of-00027.parquet#477408(DB は5手)。8g4g の後の 3g の空中の合は、取った金を 1f に打つ
+    # 1手で詰むので返却則では無駄合になり、返却則の最短は3手である。
+    - name: train5-477408-air-drop-terminal
+      sfen: 9/9/9/9/7+N1/9/1R3g1k1/5B3/7+L1 b rb3g4s3n3l18p 1
+      result: proven
+      mate_len: 3
+      exit: root_retsq_line
+      pv_prefix: 2e2f 2g1g 8g4g

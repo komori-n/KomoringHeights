@@ -508,3 +508,6 @@ clean:
 	rm -f kh-test.profraw kh-test.profdata
 
 -include $(TEST_DEPENDS)
+
+# 追加の検査 tool(*.slow.mk)があれば取り込む。既定の target を変えないよう末尾に置く。
+-include $(wildcard *.slow.mk)

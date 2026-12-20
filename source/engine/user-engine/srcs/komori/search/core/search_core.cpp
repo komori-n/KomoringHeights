@@ -147,6 +147,7 @@ bool SearchCore::FilterRootRedundantInterpositions(Node& n) {
   // 内側の構築の session は残らない。KH の手順が返却則と同じ長さだと打合を判定し直す反復も始まらないので、
   // 打合の有効性をここで決め直さないと、返却則で残す打合を無駄合として根から除く。
   session.memo_exact_probe_active = true;
+  tt_.MarkMemoDefinitionProofs();
   // 仮想捕獲で有効合とした打合も返却則で判定する。
   session.retsq_judge_virtual_valid_drops = true;
   interposition_.ProbeCaptureDependentDrops(n, candidates, /*on_pv=*/true, session);
@@ -699,9 +700,15 @@ void SearchCore::SeedFallbackPv(Node& n,
   // witness はないので selected_root_result は空のまま。改善段の ShortenMate はこの手数から始める。
   selected_root_update = fallback_update;
   root_update = fallback_update;
-  // 初回の ResolveMate が PV 全体枠を使い切っても改善段が動けるよう、改善段の枠を残す。
+  // 初回の ResolveMate が PV 全体枠を使い切っても改善段が動けるよう、改善段の枠を残す。初回が深い部分木で枠を
+  // 使い切った局面の改善段の ResolveMate は fallback の短縮の枠(4M)を超えて 20M 近く要り、返却則の読みの巻き戻しで
+  // 総枠も先に尽きる。
+  constexpr std::uint64_t kImprovementBudgetFactor = 8;
+  constexpr std::uint64_t kImprovementTotalFactor = 12;
   if (owns_work_scope) {
-    PvWorkBudget::EnsureRemaining(monitor_.NodeCount(), PvWorkBudget::Get(PvLimit::kFallbackShortenNodes));
+    const auto fallback_nodes = PvWorkBudget::Get(PvLimit::kFallbackShortenNodes);
+    PvWorkBudget::EnsureRemaining(monitor_.NodeCount(), kImprovementBudgetFactor * fallback_nodes);
+    PvWorkBudget::EnsureTotalRemaining(TotalPvNodes(), kImprovementTotalFactor * fallback_nodes);
   }
   if (reporter_) {
     reporter_->DiagStream() << "pv construction fallback seed: len=" << last_successful_pv->size()
@@ -766,6 +773,9 @@ std::optional<MovesFromRoot> SearchCore::ConstructPv(Node& n,
   if (outputs.fallback_pv_seeded) {
     *outputs.fallback_pv_seeded = false;
   }
+  if (outputs.yielded) {
+    *outputs.yielded = false;
+  }
   // 詰み探索から呼ばれても、手順構築中はPV専用の停止条件を必ず評価する。
   const bool old_ordinary_stop = ordinary_stop_;
   ordinary_stop_ = false;
@@ -814,8 +824,18 @@ std::optional<MovesFromRoot> SearchCore::ConstructPv(Node& n,
   auto session_storage = std::make_unique<PvConstructionSession>(*this, quality_scope.Get(), work_scope.Owner());
   PvConstructionSession& session = *session_storage;
   // 修復予算は単調増加の計数なので、終了時点で上限に達していたかどうかを「到達した上限」として記録する。
+  // 検証済みの手順を採用した出口は、止まった原因（PV の node 予算など）で名前を変えない。原因は stopped へ出す。
+  const bool* selected_validated = nullptr;
   const auto record_quality = Defer([&] {
-    last_pv_quality_.exit = PvExitReasonName(ShouldStop() ? PvExitReason::kStop : exit_reason);
+    const bool stopped = ShouldStop();
+    const bool undecided = exit_reason == PvExitReason::kNoRefinement || exit_reason == PvExitReason::kIterationLimit ||
+                           exit_reason == PvExitReason::kStop;
+    if (stopped && undecided) {
+      exit_reason =
+          selected_validated != nullptr && *selected_validated ? PvExitReason::kStopWithValidated : PvExitReason::kStop;
+    }
+    last_pv_quality_.exit = PvExitReasonName(exit_reason);
+    last_pv_quality_.stopped = !stopped ? "none" : ShouldStopShared() ? "search" : "pv_budget";
     last_pv_quality_.origin = repair_walk_seeded ? "repair_walk" : fallback_seeded ? "fallback" : "resolve_mate";
     auto& exits = *SessionExitSink();
     exits.push_back(last_pv_quality_.exit);
@@ -843,6 +863,7 @@ std::optional<MovesFromRoot> SearchCore::ConstructPv(Node& n,
   session.root_construction = n.GetDepth() == 0;
   session.root_improvement = session.root_construction && root_baseline != nullptr;
   session.settled_root_move = session.root_improvement ? request.settled_root_move : MOVE_NONE;
+  session.root_improvement_follows = work_scope.Owner() && n.GetDepth() > 0 && request.root_improvement_follows;
   auto display_reserved_calls = n.GetDepth() == 0 && n.GetNodeType() == NodeType::kOrNode
                                     ? std::min<std::uint64_t>(30000, session.certified_repair_call_limit)
                                     : 0;
@@ -947,6 +968,7 @@ std::optional<MovesFromRoot> SearchCore::ConstructPv(Node& n,
 
   bool restoring_attempted = false;
   bool selected_line_validated = false;
+  selected_validated = &selected_line_validated;
   bool selected_strict = false;
   bool selected_capture_terminal = false;
   std::optional<std::size_t> initial_validated_len;

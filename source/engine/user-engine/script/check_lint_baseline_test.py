@@ -209,5 +209,62 @@ class MainTest(unittest.TestCase):
             self.assertEqual(self.run_cli(root, "--warn-only").returncode, 1)
 
 
+class StagedTest(unittest.TestCase):
+    """--staged は、その commit が基準値を上げずに抑制を増やしたときだけ失敗にする。"""
+
+    def git(self, root: Path, *args: str) -> None:
+        env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@e",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@e",
+        }
+        subprocess.run(["git", *args], cwd=root, env=env, check=True, capture_output=True)
+
+    def test_only_commits_that_add_suppressions_without_raising_baseline_fail(self):
+        run = MainTest.run_cli
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.git(root, "init", "-q")
+            sample_tree(root)
+            base = root / "lint-baseline.json"
+            target.write_baseline({**dict.fromkeys(target.MEASURED_KEYS, 0), target.OPTIONAL_KEY: 0}, base)
+            self.git(root, "add", ".")
+            self.assertEqual(run(self, root, "--update").returncode, 0)
+            self.git(root, "add", ".")
+            self.git(root, "commit", "-qm", "base")
+
+            # 抑制に触れない commit は通る (全体が基準値を超えていても止めない)
+            target.write_baseline({**dict.fromkeys(target.MEASURED_KEYS, 0), target.OPTIONAL_KEY: 0}, base)
+            write(root, "docs/f.md", "別の内容\n")
+            self.git(root, "add", ".")
+            r = run(self, root, "--staged", "--warn-only")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("抑制が増えています", r.stderr)
+            self.git(root, "checkout", "-q", "--", "lint-baseline.json")
+            self.git(root, "reset", "-q")
+            self.git(root, "checkout", "-q", "--", ".")
+
+            # 抑制を足し、基準値を上げない commit は失敗する
+            write(root, "srcs/a.cpp", f"// {NOLINT}\n// {NOLINT}\nint a;\n// check-file-lines: ignore 理由\n")
+            self.git(root, "add", ".")
+            r = run(self, root, "--staged", "--warn-only")
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("nolint", r.stderr)
+
+            # 同じ commit で基準値を上げれば通る
+            self.assertEqual(run(self, root, "--update").returncode, 0)
+            self.git(root, "add", ".")
+            r = run(self, root, "--staged", "--warn-only")
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+            # 抑制を減らす commit は通る
+            self.git(root, "commit", "-qm", "raise")
+            write(root, "srcs/a.cpp", "int a;\n")
+            self.git(root, "add", ".")
+            self.assertEqual(run(self, root, "--staged", "--warn-only").returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@
 
 #include "komori/search/construct/display/display_stage.hpp"
 #include "komori/search/construct/port/pv_construction_session.hpp"
+#include "komori/search/construct/port/retsq_oracle.hpp"
 #include "komori/search/pv/budget/memory_budget.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/shogi/node.hpp"
@@ -20,9 +21,8 @@ bool DisplayStage::RootHasNoShorterRetSqMate(Node& n, PvConstructionSession& ses
   if (n.GetDepth() > 0 || n.GetNodeType() != NodeType::kOrNode || len < 3 || core_.ShouldStop()) {
     return false;
   }
-  auto solver = core_.MakeMemoExactSolver(kPvProbeLimit, memo_exact::Rule::kRetSq);
-  const bool shorter = solver.Within(n, len - 2).ok;
-  const bool no_shorter = !shorter && !solver.Exhausted() && solver.Cutoffs() == 0;
+  RetSqOracle oracle{core_, kPvProbeLimit};
+  const bool no_shorter = oracle.Within(n, len - 2).IsNoMate();
   session.memo_root.tied_root_checked_len = len;
   session.memo_root.tied_root_no_shorter = no_shorter;
   return no_shorter;
@@ -71,13 +71,14 @@ bool DisplayStage::CanCheckMemoRoot(const ConstructPvFrame& f) {
 // 根の手順より短い詰みを返却則で読む。見つけた手数と根の手は強制表示だけに渡す。
 DisplayStage::RetSqRootRead DisplayStage::FindRetSqShorterRoot(ConstructPvFrame& f, int max_len) {
   retsq_root_solver_.reset();
-  auto solver = core_.MakeMemoExactSolver(kPvStageLimit, memo_exact::Rule::kRetSq);
-  const int len = solver.Shortest(f.n, max_len);
+  RetSqOracle oracle{core_, kPvStageLimit};
+  const auto shortest = oracle.Shortest(f.n, max_len);
+  const int len = shortest.len;
   if (core_.Reporter()) {
     core_.Reporter()->DiagStream() << "pv memo root retsq: max_len=" << max_len << " len=" << len
-                                   << " cutoffs=" << solver.Cutoffs() << " reads=" << solver.TotalReads();
+                                   << " cutoffs=" << oracle.CutoffCount() << " reads=" << oracle.TotalReads();
   }
-  if (len == -2 || solver.Cutoffs() != 0) {
+  if (len == -2 || shortest.cut_off) {
     return RetSqRootRead::kUnknown;
   }
   if (len < 0) {
@@ -89,34 +90,34 @@ DisplayStage::RetSqRootRead DisplayStage::FindRetSqShorterRoot(ConstructPvFrame&
     memo_root.retsq_len = len;
     return RetSqRootRead::kShorter;
   }
-  const Move best = solver.Within(f.n, len).best;
+  const Move best = oracle.Within(f.n, len).best;
   if (best == MOVE_NONE) {
     return RetSqRootRead::kUnknown;
   }
   memo_root.retsq_len = len;
   memo_root.retsq_root_moves.push_back(best);
   // 根の手の選択に依り、選んだ手では強制表示が作れないことがある。強制表示が失敗したときのために、ほかの手も集める。
-  for (const Move m : solver.MovesWithin(f.n, len)) {
+  for (const Move m : oracle.Solver().MovesWithin(f.n, len)) {
     if (m != best) {
       memo_root.retsq_root_moves.push_back(m);
     }
   }
-  retsq_root_solver_.emplace(std::move(solver));
+  retsq_root_solver_.emplace(std::move(oracle));
   return RetSqRootRead::kShorter;
 }
 
 // `line` の各局面で、残りの手数が返却則の最短手数と一致するか。
 bool DisplayStage::LineIsRetSqShortest(Node& n, const MovesFromRoot& line) {
-  std::optional<memo_exact::ExactSolver> own;
-  memo_exact::ExactSolver* solver_ptr = nullptr;
+  std::optional<RetSqOracle> own;
+  RetSqOracle* oracle_ptr = nullptr;
   if (retsq_root_solver_) {
-    solver_ptr = &*retsq_root_solver_;
-    solver_ptr->ResetBudget(kPvStageLimit, memo_exact::ExactSolver::Clock::time_point::max());
+    oracle_ptr = &*retsq_root_solver_;
+    oracle_ptr->ResetBudget(kPvStageLimit);
   } else {
-    solver_ptr = &own.emplace(core_.MakeMemoExactSolver(kPvStageLimit, memo_exact::Rule::kRetSq));
+    oracle_ptr = &own.emplace(core_, kPvStageLimit);
   }
-  auto& solver = *solver_ptr;
-  const auto cutoffs = solver.Cutoffs();
+  auto& oracle = *oracle_ptr;
+  oracle.Rebase();
   const auto along = [&](const auto& self, std::uint32_t i) -> bool {
     if (i == line.size()) {
       return true;
@@ -124,7 +125,11 @@ bool DisplayStage::LineIsRetSqShortest(Node& n, const MovesFromRoot& line) {
     const auto scope = n.DoMoveScoped(line[i]);
     const int rest = static_cast<int>(line.size() - i - 1);
     // 深い局面から読むと、浅い局面の読みが表を使える。
-    return self(self, i + 1) && solver.Shortest(n, rest) == rest && solver.Cutoffs() == cutoffs;
+    if (!self(self, i + 1)) {
+      return false;
+    }
+    const auto shortest = oracle.Shortest(n, rest);
+    return shortest.len == rest && !shortest.cut_off;
   };
   return along(along, 0);
 }
@@ -132,7 +137,7 @@ bool DisplayStage::LineIsRetSqShortest(Node& n, const MovesFromRoot& line) {
 // 返却則は捕獲の詰みの地平を持たないので、読み切れた結論をそのまま使う。読み切れない局面が残れば不明とし、
 // 手順を捨てない。
 bool DisplayStage::LineTooShort(Node& n, const MovesFromRoot& line) {
-  auto solver = core_.MakeMemoExactSolver(kPvStageLimit, memo_exact::Rule::kRetSq);
+  RetSqOracle oracle{core_, kPvStageLimit};
   bool unknown = false;
   const auto along = [&](const auto& self, std::uint32_t i) -> bool {
     if (i < line.size()) {
@@ -144,10 +149,9 @@ bool DisplayStage::LineTooShort(Node& n, const MovesFromRoot& line) {
     if (unknown || n.GetNodeType() != NodeType::kAndNode) {
       return false;
     }
-    const auto cutoffs = solver.Cutoffs();
-    const bool ok = solver.Within(n, static_cast<int>(line.size() - i)).ok;
-    unknown = solver.Exhausted() || solver.Cutoffs() != cutoffs;
-    return !ok && !unknown;
+    const auto answer = oracle.Within(n, static_cast<int>(line.size() - i));
+    unknown = !answer.Settled();
+    return !answer.IsMate() && !unknown;
   };
   return along(along, 0);
 }
@@ -163,8 +167,7 @@ bool DisplayStage::NeedsMemoExactProbe(ConstructPvFrame& f) {
     return session.memo_root.probe_needed;
   }
   // 局面数は反復の予算から戻す。戻さないと、続く反復の打切りが変わる。
-  auto* const thread_nodes = core_.Monitor().ThreadCounter(core_.ThreadId());
-  const auto started_nodes = thread_nodes->load(std::memory_order_relaxed);
+  std::optional<NodeRollback> rollback_nodes{std::in_place, core_};
   session.memo_root.retsq_len = 0;
   session.memo_root.retsq_root_moves.clear();
   bool shorter = false;
@@ -177,9 +180,7 @@ bool DisplayStage::NeedsMemoExactProbe(ConstructPvFrame& f) {
       session.memo_root.root_len = shorter ? session.memo_root.retsq_len : len;
     }
   }
-  const auto spent_nodes = thread_nodes->load(std::memory_order_relaxed) - started_nodes;
-  thread_nodes->fetch_sub(spent_nodes, std::memory_order_relaxed);
-  core_.Monitor().AddRolledBack(spent_nodes);
+  rollback_nodes.reset();
   session.memo_root.checked_len = len;
   // 根の手ごとの構築では、手数の差が小さいときだけ反復を足す。読み切れないまま縮めると、根の構築が別の根の手で
   // 縮める道筋を塞ぐことがある(short1000 rank 729)。
@@ -227,6 +228,11 @@ bool DisplayStage::StartMemoExactProbe(ConstructPvFrame& f,
     }
     return false;
   };
+  // 最終化で終えた根の手の子の構築は、根の読みを強制表示にしか使わない。後に続く根の PV の改善が、この子を含む根を
+  // 同じ手数で読み、強制表示も試す。ここで100万読みを使うと、改善の総枠が足りなくなる(hard500 rank 195)。
+  if (finalized && f.n.GetDepth() > 0 && session.root_improvement_follows) {
+    return restore_root_only();
+  }
   // メモ定義の反復は、縮まなければ反復前の手順へ戻す。
   const bool needs_probe = NeedsMemoExactProbe(f);
   if (!needs_probe && session.memo_root.retsq_len == 0) {
@@ -252,6 +258,7 @@ bool DisplayStage::StartMemoExactProbe(ConstructPvFrame& f,
   snapshot.emplace(TakeSelectionSnapshot(f));
   session.memo_exact_probe_active = true;
   core_.PvTt().MemoExactProbeRunning() = true;
+  core_.Tt().MarkMemoDefinitionProofs();
   session.capture_dependence_probes.clear();
   f.exit_reason = PvExitReason::kIterationLimit;
   if (iteration + 1 >= end_iteration) {

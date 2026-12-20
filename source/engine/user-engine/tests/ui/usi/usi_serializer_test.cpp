@@ -350,7 +350,7 @@ TEST(UsiSerializer, OutputResultPvQualityLine) {
   EXPECT_EQ(output, (std::vector<std::string>{"info string kh_pv_quality exit=iteration_limit origin=fallback "
                                               "repair_budget_hit=nodes "
                                               "unused=2 terminal=strict rolled_back=7 "
-                                              "session_exits=iteration_limit,repeated_frontier",
+                                              "session_exits=iteration_limit,repeated_frontier stopped=none",
                                               "info score mate 1 pv 3c4d", "checkmate 3c4d"}));
   output.clear();
 
@@ -360,7 +360,7 @@ TEST(UsiSerializer, OutputResultPvQualityLine) {
   EXPECT_EQ(output, (std::vector<std::string>{"info string kh_pv_quality exit=iteration_limit origin=fallback "
                                               "repair_budget_hit=nodes "
                                               "unused=2 terminal=strict rolled_back=7 "
-                                              "session_exits=iteration_limit,repeated_frontier",
+                                              "session_exits=iteration_limit,repeated_frontier stopped=none",
                                               "info pv 3c4d"}));
   output.clear();
 
@@ -369,6 +369,7 @@ TEST(UsiSerializer, OutputResultPvQualityLine) {
   state.final_pv_status = search::FinalPvStatus::kIncomplete;
   state.nodes = 9;
   state.pv_quality->exit = "stop";
+  state.pv_quality->stopped = "search";
   state.pv_quality->repair_budget_hit = "none";
   state.pv_quality->unused = std::nullopt;
   state.pv_quality->terminal = "invalid";
@@ -381,7 +382,7 @@ TEST(UsiSerializer, OutputResultPvQualityLine) {
       (std::vector<std::string>{
           "info string kh_pv_quality exit=stop origin=none repair_budget_hit=none unused=unknown terminal=invalid "
           "rolled_back=0 "
-          "session_exits=none",
+          "session_exits=none stopped=search",
           "info nodes 9 string kh_mate_proof status=proven pv=unavailable reason=incomplete root=3c4d",
           "checkmate timeout"}));
   output.clear();

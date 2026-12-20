@@ -64,5 +64,46 @@ TEST(MemoLineTest, ReturnsNulloptWhenBudgetRunsOut) {
   EXPECT_EQ(n->GetDepth(), depth);
 }
 
+// 根の手の子だけを読んで手順を取り出す。v6 unsound rank 2861 の最短15手の初手から、子の14手を読む。
+TEST(MemoLineTest, ExtractsRetSqLineThroughRootMoveByReadingChildOnly) {
+  const char* sfen = "9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1";
+  ::TestNode root{sfen, NodeType::kOrNode};
+  ExactSolver full{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  ASSERT_EQ(full.Shortest(*root, 19), 15);
+  const auto expected = memo_exact::ExtractRetSqShortestLine(full, *root, 15, kBudget);
+  ASSERT_TRUE(expected.has_value());
+
+  ::TestNode n{sfen, NodeType::kOrNode};
+  ExactSolver solver{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  const auto line = memo_exact::ExtractRetSqLineThroughMove(solver, *n, (*expected)[0], 15, kBudget);
+  ASSERT_TRUE(line.has_value());
+  EXPECT_EQ(line->size(), 15U);
+  EXPECT_EQ((*line)[0], (*expected)[0]);
+  EXPECT_TRUE(IsCheckmateLine(*n, *line));
+}
+
+// 子の最短手数が根の手数 - 1 に一致しない手(より長い詰み)や、読みが尽きたときは手順を返さず、従来の構築へ進む。
+TEST(MemoLineTest, ThroughRootMoveReturnsNulloptWhenChildIsLongerOrBudgetRunsOut) {
+  const char* sfen = "9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1";
+  ::TestNode root{sfen, NodeType::kOrNode};
+  ExactSolver full{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  ASSERT_EQ(full.Shortest(*root, 19), 15);
+  const auto expected = memo_exact::ExtractRetSqShortestLine(full, *root, 15, kBudget);
+  ASSERT_TRUE(expected.has_value());
+
+  ::TestNode n{sfen, NodeType::kOrNode};
+  const auto depth = n->GetDepth();
+  {
+    // 13手以内の詰みは無いので、根の手数を13とすると子の13手以内は読み切れても一致しない。
+    ExactSolver solver{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+    EXPECT_FALSE(memo_exact::ExtractRetSqLineThroughMove(solver, *n, (*expected)[0], 13, kBudget).has_value());
+  }
+  {
+    ExactSolver solver{1, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+    EXPECT_FALSE(memo_exact::ExtractRetSqLineThroughMove(solver, *n, (*expected)[0], 15, kBudget).has_value());
+  }
+  EXPECT_EQ(n->GetDepth(), depth);
+}
+
 }  // namespace
 }  // namespace komori::search

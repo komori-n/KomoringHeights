@@ -63,3 +63,11 @@ pv_budget_regressions:
     - name: bare-kings-no-mate
       sfen: 4k4/9/9/9/9/9/9/9/4K4 b - 1
       nomate: true
+    # v6 default train-00005-of-00027.parquet#477408(DB は5手)。8g4g の後の 3g の空中の合は、取った金を 1f に打つ
+    # 1手で詰むので返却則では無駄合になり、返却則の最短は3手である。
+    - name: train5-477408-air-drop-terminal-concurrent
+      sfen: 9/9/9/9/7+N1/9/1R3g1k1/5B3/7+L1 b rb3g4s3n3l18p 1
+      result: proven
+      mate_len: 3
+      exit: root_retsq_line
+      pv_prefix: 2e2f 2g1g 8g4g

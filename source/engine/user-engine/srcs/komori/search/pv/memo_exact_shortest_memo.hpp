@@ -8,7 +8,7 @@
 namespace komori::search::memo_exact {
 
 /// 1局面の最短手数の読みの結果。返却則の読みは上限によらず同じ順に手数を 2 ずつ増やして進み、上限は打ち切る位置
-/// だけを変えるので、上限の違う問いにも読み直さずに答えられる。上限で地平を決める kAirSqValid には使えない。
+/// だけを変えるので、上限の違う問いにも読み直さずに答えられる。
 struct ShortestMemo {
   static constexpr int kUndecided = -2;
 

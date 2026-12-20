@@ -264,8 +264,7 @@ class alignas(64) SearchCore final : public PvCorePort {
   /// 長く戻らない処理の途中から呼ぶ進捗表示。主スレッドの core だけが表示する。
   void TickBlockingProgress();
   /// 読みの途中でも `PvInterval` ごとの進捗表示が出るようにした solver を作る。
-  memo_exact::ExactSolver MakeMemoExactSolver(std::uint64_t read_limit,
-                                              memo_exact::Rule rule = memo_exact::Rule::kAirSqValid) override;
+  memo_exact::ExactSolver MakeMemoExactSolver(std::uint64_t read_limit, memo_exact::Rule rule) override;
   std::optional<MovesFromRoot> FinishPvConstruction(ConstructPvFrame& f);
   void TracePvSelectionCandidate(Node& n,
                                  bool trace_enabled,

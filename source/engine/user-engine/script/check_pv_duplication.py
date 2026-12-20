@@ -221,6 +221,33 @@ ITEMS = (
         limit=0,
         goal="停止理由の型 1 つ",
     ),
+    Item(
+        "retsq_solver_outcome_calls",
+        "構築と engine が返却則の solver の `Cutoffs()` と `Exhausted()` を直に呼ぶ箇所 (結果は `RetSqOracle` の `RetSqAnswer` で読む)",
+        ("search/construct/**/*", "search/engine/**/*"),
+        "matches",
+        pattern=r"\b(?:\w*solver|oracle)(?:\.|->)(?:Cutoffs|Exhausted)\(\)",
+        limit=0,
+        goal="0",
+    ),
+    Item(
+        "retsq_solver_makers",
+        "構築と engine が返却則の solver を `RetSqOracle` を介さず作る箇所",
+        ("search/construct/**/*", "search/engine/**/*"),
+        "matches",
+        pattern=r"\bcore\w*(?:\.|->)MakeMemoExactSolver\(",
+        limit=1,
+        goal="1 (`RetSqOracle` の構築)",
+    ),
+    Item(
+        "retsq_node_rollback_sites",
+        "構築と engine が node 数を monitor へ戻す箇所 (返却則の読みの戻しは `retsq_oracle.hpp` の 1 箇所。残りは短縮の確認の巻き戻し 1)",
+        ("search/construct/**/*", "search/engine/**/*"),
+        "matches",
+        pattern=r"\bAddRolledBack\(",
+        limit=2,
+        goal="2",
+    ),
 )
 
 

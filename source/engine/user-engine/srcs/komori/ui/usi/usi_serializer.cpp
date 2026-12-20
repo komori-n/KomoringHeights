@@ -173,6 +173,7 @@ void UsiSerializer::OutputResult(const search::SearchState& state, MovesFromRoot
     if (quality.session_exits.empty()) {
       oss << "none";
     }
+    oss << " stopped=" << quality.stopped;
     fn_(oss.str());
   }
 

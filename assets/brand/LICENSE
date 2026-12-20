@@ -1,7 +1,7 @@
 Copyright (c) 2026 komori-n. All rights reserved.
 
 KomoringHeights のロゴ・アイコン・バナー(リポジトリの assets/brand/ 内のファイル、
-および配布物の eval/banner.png・KomoringHeights.ico)は、
+および配布物の banner.png・KomoringHeights.ico)は、
 KomoringHeights のソースコードに適用される MIT License・GPLv3 の対象外です。
 次の場合に限り、改変せずに利用できます。
 1. KomoringHeights の配布物を無改変のまま再配布する場合
@@ -10,7 +10,7 @@ KomoringHeights のソースコードに適用される MIT License・GPLv3 の�
 上記以外の利用(改変、派生ソフトウェアや別の製品の表示への利用など)には、著作権者の許諾が必要です。
 
 The KomoringHeights logos, icons, and banners (the files in assets/brand/ of the repository,
-and eval/banner.png and KomoringHeights.ico in the distributed packages) are not covered by
+and banner.png and KomoringHeights.ico in the distributed packages) are not covered by
 the MIT License or the GPLv3 that apply to the KomoringHeights source code.
 You may use them without modification only in the following cases:
 1. Redistributing an unmodified KomoringHeights distribution package

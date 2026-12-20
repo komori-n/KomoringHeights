@@ -453,6 +453,8 @@ int main(int argc, char** argv) {
       std::cout << "valid certified capture mate descending_long_effect\n";
     } else if (terminal == FinalPvTerminal::kActualCaptureTree) {
       std::cout << "valid certified capture mate actual_capture_tree\n";
+    } else if (terminal == FinalPvTerminal::kReturnRule) {
+      std::cout << "valid certified capture mate return_rule\n";
     } else {
       std::cout << "invalid PV: " << error << "\n";
     }
@@ -461,7 +463,8 @@ int main(int argc, char** argv) {
     }
     Threads.set(0);
     return terminal == FinalPvTerminal::kStrict || terminal == FinalPvTerminal::kImmediate ||
-                   terminal == FinalPvTerminal::kDescendingLongEffect || terminal == FinalPvTerminal::kActualCaptureTree
+                   terminal == FinalPvTerminal::kDescendingLongEffect ||
+                   terminal == FinalPvTerminal::kActualCaptureTree || terminal == FinalPvTerminal::kReturnRule
                ? 0
                : 3;
   }

@@ -910,6 +910,13 @@ CertifiedRepairOutcome CertifiedStage::TryCertifiedAndRepair(Node& n,
   const Depth read_depth_limit = current_comparison || private_h_cap
                                      ? std::min<Depth>(kMaxDepthFromRoot - n.GetDepth(), current_h_cap.Len() + 3)
                                      : kPvProofReadDepthLimit;
+  // 合駒の比較依存の取得で reader が読むのは相対深さ read_depth_limit までで、その先は完成済みの R の再利用でしか
+  // 閉じない。目標がこの深さを超える長い子では専有探索が局所枠を使い切って終わり、構築の枠を削る
+  // (microcosmos1525 の 1500 手級の子で各 300 万 node を使い、短縮が pv_nodes で止まる)。
+  if (normal_rule && comparison_child_dependency && !private_h_cap &&
+      acquisition_max_len.Len() > static_cast<std::uint32_t>(read_depth_limit)) {
+    return {};
+  }
   const auto bytes_per_node = PvWorkBudget::kBytesPerActualNode;
   // 通常の子repairが全枠を使い切らず、短いOR提案を全AND認証する親枠を残す。
   const auto parent_reserve = normal_rule && !forced_root_move ? PvWorkBudget::ProofBytes() / 4 : 0;

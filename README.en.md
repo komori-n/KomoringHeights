@@ -75,7 +75,7 @@ If a file carries a copyright or license notice, that notice takes precedence.
 If you distribute code from `source/engine/user-engine` combined with code provided under GPLv3, the combined work and the generated binaries are distributed under the GPLv3 terms. Keep the copyright and license notices of third-party code as well.
 
 The engines of official releases are distributed under the GPLv3 terms. Each release zip includes the full text (`Copying.txt`).
-The `eval/banner.png` and `KomoringHeights.ico` bundled with releases are not covered by the GPLv3; they are licensed under `LICENSE-brand.txt` in the zip.
+The `banner.png` and `KomoringHeights.ico` bundled with releases are not covered by the GPLv3; they are licensed under `LICENSE-brand.txt` in the zip.
 
 You do not need prior permission to use KomoringHeights in computer shogi tournaments, whether modified or not.
 If you do use it, we would appreciate a mention in your promotional materials.

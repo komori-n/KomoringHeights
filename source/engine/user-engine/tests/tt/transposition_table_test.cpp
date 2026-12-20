@@ -146,6 +146,18 @@ TEST_F(TranspositionTableTest, Clear) {
   tt_.Clear();
 }
 
+TEST_F(TranspositionTableTest, MemoDefinitionProofsRemainUntilClear) {
+  EXPECT_FALSE(tt_.MemoDefinitionProofsMayRemain());
+  tt_.MarkMemoDefinitionProofs();
+  EXPECT_CALL(tt_.GetRepetitionTable(), NewSearch).Times(1);
+  tt_.NewSearch();
+  EXPECT_TRUE(tt_.MemoDefinitionProofsMayRemain());
+  EXPECT_CALL(tt_.GetRegularTable(), Clear).Times(1);
+  EXPECT_CALL(tt_.GetRepetitionTable(), Clear).Times(1);
+  tt_.Clear();
+  EXPECT_FALSE(tt_.MemoDefinitionProofsMayRemain());
+}
+
 TEST_F(TranspositionTableTest, AdvanceProtectionGeneration) {
   EXPECT_CALL(tt_.GetRegularTable(), AdvanceProtectionGeneration).Times(1);
   tt_.AdvanceProtectionGeneration();

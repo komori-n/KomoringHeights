@@ -154,6 +154,7 @@ EngineOption MakeTestOption() {
   option.diag.debug_output = true;  // 内部診断のメッセージを検査するテストが多いため有効にする。
   // 最初の証明から PV を作る経路を確かめるテストが多く、根の返却則の読みで構築を省くと検査が成り立たない。
   option.enable_root_retsq_line = false;
+  option.enable_improvement_proof_without_read = false;
   return option;
 }
 
@@ -3639,6 +3640,7 @@ TEST(KomoringHeights, PvConstructionScoreDoesNotRegressOnCompletion) {
     ASSERT_TRUE(option.has_value());
     // 証明長より短い PV を構築する場面を作るので、根の返却則の読みで構築を省かない。
     option->enable_root_retsq_line = false;
+    option->enable_improvement_proof_without_read = false;
     if (fast_mode) {
       option->enable_pv_validation = false;
     }

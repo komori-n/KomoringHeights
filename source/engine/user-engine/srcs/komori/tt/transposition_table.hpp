@@ -69,6 +69,7 @@ class TranspositionTableImpl {
     regular_table_.Resize(static_cast<std::size_t>(regular_bytes));
     repetition_table_.Resize(static_cast<std::size_t>(rep_bytes));
     pv_integrity_failed_.store(false, std::memory_order_release);
+    memo_definition_proofs_.store(false, std::memory_order_release);
   }
 
   /// 前回の全探索thread停止後に呼ぶ。千日手テーブルは epoch で論理無効化するが、
@@ -167,10 +168,15 @@ class TranspositionTableImpl {
   void MarkPvIntegrityFailure() { pv_integrity_failed_.store(true, std::memory_order_release); }
   bool PvIntegrityFailed() const { return pv_integrity_failed_.load(std::memory_order_acquire); }
 
+  /// メモ定義で縮めた証明は探索をまたいで TT に残るので、`Clear()` まで下ろさない。
+  void MarkMemoDefinitionProofs() { memo_definition_proofs_.store(true, std::memory_order_release); }
+  bool MemoDefinitionProofsMayRemain() const { return memo_definition_proofs_.load(std::memory_order_acquire); }
+
   void Clear() {
     regular_table_.Clear();
     repetition_table_.Clear();
     pv_integrity_failed_.store(false, std::memory_order_release);
+    memo_definition_proofs_.store(false, std::memory_order_release);
   }
 
   void AdvanceProtectionGeneration() { regular_table_.AdvanceProtectionGeneration(); }
@@ -546,6 +552,7 @@ class TranspositionTableImpl {
   mutable EntryUndoLog entry_undo_log_{};
 
   std::atomic_bool pv_integrity_failed_{false};
+  std::atomic_bool memo_definition_proofs_{false};
 };
 }  // namespace detail
 

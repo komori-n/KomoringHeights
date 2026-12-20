@@ -435,13 +435,36 @@ std::optional<MateResolution> ResolveStage::ReadCompletePvChain(Node& n,
 
     std::optional<Move> selected_move;
     if (n.GetNodeType() == NodeType::kOrNode) {
-      SortResolveCandidates(candidates, PreferTtPvOrCandidate);
-      const auto selected = std::find_if(candidates.begin(), candidates.end(), [&](const ResolveCandidate& candidate) {
-        return candidate.lookup.pn == 0 &&
-               !(expected_lookup.len == MateLen{1} && candidate.lookup.len != MateLen::Zero());
-      });
-      if (selected != candidates.end()) {
-        selected_move = selected->move;
+      const auto select = [&](std::vector<ResolveCandidate>& items) -> std::optional<Move> {
+        SortResolveCandidates(items, PreferTtPvOrCandidate);
+        const auto selected = std::find_if(items.begin(), items.end(), [&](const ResolveCandidate& candidate) {
+          return candidate.lookup.pn == 0 &&
+                 !(expected_lookup.len == MateLen{1} && candidate.lookup.len != MateLen::Zero());
+        });
+        return selected != items.end() ? std::optional<Move>{selected->move} : std::nullopt;
+      };
+      selected_move = select(candidates);
+      // 短縮が完成鎖へ書けずに隠した短い証明を子の値に重ねて、鎖の手が選ばれるなら鎖のまま読む。
+      // 鎖の手の TT の値は短縮前の長いままなので、重ねないと別の手を選んで局所修復へ進み、失敗して枠を使い切る。
+      if (selected_move && *selected_move != parent_record->move && !core_.PvTt().ShortenStore().hidden.empty()) {
+        std::vector<ResolveCandidate> with_hidden = candidates;
+        for (ResolveCandidate& candidate : with_hidden) {
+          if (candidate.lookup.pn != 0) {
+            continue;
+          }
+          const auto hidden =
+              core_.PvTt().LookupHiddenShortProof(n.BoardKeyAfter(candidate.move), n.OrHandAfter(candidate.move));
+          if (hidden &&
+              ComparePvCandidate(PvSide::kAttacker, hidden->len, hidden->effective_unused, candidate.lookup.len,
+                                 candidate.lookup.effective_unused) == PvOrder::kLhsBetter) {
+            const bool resolved = candidate.lookup.resolved;
+            candidate.lookup = *hidden;
+            candidate.lookup.resolved = resolved;
+          }
+        }
+        if (select(with_hidden) == parent_record->move) {
+          selected_move = parent_record->move;
+        }
       }
     } else {
       std::vector<ResolveCandidate> ordered_candidates;

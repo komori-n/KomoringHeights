@@ -481,17 +481,19 @@ inline bool HasCertifiedCaptureMateTerminal(Node& n,
   return true;
 }
 
+/// 盤上で玉と飛び駒の間の升は最多7つ。同じ飛び駒が取り返す合の続きは7段で尽きる。
+inline constexpr int kMaxCaptureTreePairs = 7;
+
 /// 診断専用。実履歴を保持し、全応手に対して合駒の捕獲だけで詰む有限木を検査する。
 template <typename Consume>
 inline bool HasActualCaptureTreeTerminal(Node& n,
                                          const MovesFromRoot& suffix,
                                          const Consume& consume,
-                                         PvCaptureTerminalStatus* output = nullptr) {
+                                         PvCaptureTerminalStatus* output = nullptr,
+                                         int max_pairs = kMaxCaptureTreePairs) {
   if (output) {
     *output = {};
   }
-  // 盤上で玉と飛び駒の間の升は最多7つ。同じ飛び駒が取り返す合の続きは7段で尽きる。
-  constexpr int kMaxPairs = 7;
   constexpr std::uint64_t kMaxWork = 50000;
   bool stopped = false;
   std::uint64_t work = 0;
@@ -499,8 +501,8 @@ inline bool HasActualCaptureTreeTerminal(Node& n,
     stopped = stopped || work++ >= kMaxWork || !IsCallableSet(consume) || !consume();
     return !stopped;
   };
-  if (n.GetDepth() > kMaxDepthFromRoot - 2 * kMaxPairs ||
-      suffix.size() > static_cast<std::size_t>(kMaxDepthFromRoot - 2 * kMaxPairs - n.GetDepth())) {
+  if (n.GetDepth() > kMaxDepthFromRoot - 2 * max_pairs ||
+      suffix.size() > static_cast<std::size_t>(kMaxDepthFromRoot - 2 * max_pairs - n.GetDepth())) {
     return false;
   }
   std::size_t applied = 0;
@@ -566,7 +568,7 @@ inline bool HasActualCaptureTreeTerminal(Node& n,
     }
     return true;
   };
-  if (!visit(visit, kMaxPairs) || result.evasions == 0 || !step()) {
+  if (!visit(visit, max_pairs) || result.evasions == 0 || !step()) {
     return false;
   }
   result.kind = PvCaptureTerminalKind::kActualCaptureTree;

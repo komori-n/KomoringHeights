@@ -127,7 +127,7 @@ repos:
     types_or: [c, c++]
   - id: check-lint-baseline
     name: check lint baseline
-    entry: python3 source/engine/user-engine/script/check_lint_baseline.py --warn-only
+    entry: python3 source/engine/user-engine/script/check_lint_baseline.py --staged --warn-only
     verbose: true
     language: system
     pass_filenames: false

@@ -144,6 +144,9 @@ void RestoreRetainedResolveCandidates(std::vector<ResolveCandidate>& candidates,
 }
 
 bool IsRedundantInterposition(const ResolveCandidate& candidate, MateLen valid_len) {
+  if (candidate.retsq_kept_drop) {
+    return false;
+  }
   if (candidate.merge_interposition && candidate.lookup.pn == 0) {
     return true;
   }

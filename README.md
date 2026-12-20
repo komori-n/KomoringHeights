@@ -74,7 +74,7 @@ PGO は clang 専用です。
 `source/engine/user-engine` のコードを、GPLv3 で提供されるコードと結合して配布する場合、結合物および生成されたバイナリは GPLv3 の条件に従って配布します。第三者コードの著作権表示およびライセンス表示も保持してください。
 
 公式リリースのエンジンは、GPLv3 の条件に従って配布します。各配布 zip に全文（`Copying.txt`）を同梱します。
-リリース品に同梱の `eval/banner.png`・`KomoringHeights.ico` は GPLv3 の対象外で、ライセンスはzip内の `LICENSE-brand.txt` に従います。
+リリース品に同梱の `banner.png`・`KomoringHeights.ico` は GPLv3 の対象外で、ライセンスはzip内の `LICENSE-brand.txt` に従います。
 
 KomoringHeightsを使用してコンピュータ将棋大会等へ参加する場合、改変の有無にかかわらず事前に許可を取る必要はありません。
 もし使用していただける場合、アピール文書等で言及していただけると嬉しいです。

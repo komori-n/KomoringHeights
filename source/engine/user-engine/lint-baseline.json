@@ -1,8 +1,8 @@
 {
   "counts": {
-    "nolint": 173,
+    "nolint": 174,
     "check_file_lines_ignore": 2,
-    "markdownlint_disable": 1,
+    "markdownlint_disable": 2,
     "shellcheck_disable": 2,
     "noqa": 0,
     "tsan_excluded_gtests": 3,

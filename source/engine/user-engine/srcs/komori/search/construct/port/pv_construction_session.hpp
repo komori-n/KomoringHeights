@@ -73,7 +73,7 @@ inline constexpr PnDn kUnreadProbeThpn = kPnDnUnit;
 
 inline constexpr PnDn kInfiniteThreshold = kInfinitePnDn - 1;
 
-/// 無限しきい値の ProbeOr 反復で、候補の pn/dn/len が変わらないまま許す連続回数。
+/// ResolveMateAnd/ResolveMateOr の probe 反復で、候補の値が変わらないまま許す連続回数。
 /// TT 満杯時は TCA で1局面展開して戻る反復が続き、手順構築は go の時計を見ないため予算枯渇まで抜けなくなる。
 /// 実測の最大連続数(十数回)に対して十分な余裕を取る。
 inline constexpr std::uint32_t kProbeStallLimit = 256;
@@ -433,6 +433,8 @@ struct ShortenStageState {
   std::map<std::tuple<Key, std::uint32_t, std::uint16_t>, std::uint16_t> far_longer_reprobe_failures;
   /// 仮想捕獲の有限探索を試した (ANDの局面key, 打つ升, 目標手数)。同じ試行は一度だけ行う。
   std::unordered_set<std::uint64_t> virtual_capture_probes;
+  /// 未解決の子の probe を始めてよい node 数の上限。超えた後の probe は省き、調べ残しとして次の段へ回す。
+  std::uint64_t unknown_probe_node_end{std::numeric_limits<std::uint64_t>::max()};
 };
 
 /// ResolveMate の段だけが使う状態。
@@ -579,6 +581,8 @@ struct PvConstructionSession {
   bool root_improvement{false};
   // 根の改善で、子の証明を短縮し直さない根の手(`PvConstructionRequest::settled_root_move`)。
   Move settled_root_move{MOVE_NONE};
+  // 根の手の子の構築で、根の PV の改善が後に続くか(`PvConstructionRequest::root_improvement_follows`)。
+  bool root_improvement_follows{false};
   // 根の手順構築で、PV上の節点からPV外へ降りたときに合駒の分類probeを行う最深の深さ。-1 なら行わない。
   int off_pv_interposition_probe_depth{-1};
   PvSelectedRepairFrontier certified_frontier;
@@ -840,6 +844,8 @@ enum class PvExitReason : std::uint8_t {
   kUnchangedSelection,
   kRepeatedFrontier,
   kPvMemoryCap,
+  kYield,
+  kStopWithValidated,
   kStop,
 };
 
@@ -867,6 +873,10 @@ constexpr const char* PvExitReasonName(PvExitReason reason) {
       return "repeated_frontier";
     case PvExitReason::kPvMemoryCap:
       return "pv_memory_cap";
+    case PvExitReason::kYield:
+      return "yield";
+    case PvExitReason::kStopWithValidated:
+      return "stop_with_validated";
     case PvExitReason::kStop:
       return "stop";
   }

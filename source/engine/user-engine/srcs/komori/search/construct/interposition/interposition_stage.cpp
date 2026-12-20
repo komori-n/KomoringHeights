@@ -17,6 +17,7 @@
 
 #include "komori/search/construct/port/proof_cycle_repair.hpp"
 #include "komori/search/construct/port/pv_construction_session.hpp"
+#include "komori/search/construct/port/retsq_oracle.hpp"
 #include "komori/search/pv/budget/stop_reason.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/search/pv/byte_bounded_state_set.hpp"
@@ -238,6 +239,7 @@ void InterpositionStage::MarkInvalidInterpositions(Node& n,
     candidate.virtual_capture_valid = false;
     candidate.adjacent_drop = false;
     candidate.air_drop = false;
+    candidate.retsq_kept_drop = false;
     candidate.fixed_capture.reset();
   }
 
@@ -1196,19 +1198,17 @@ bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMat
     return false;
   }
   const bool refuted = [&] {
-    const ReadNodesRollback rollback_nodes{core_};
     // 返した局面の詰みを取った駒を持つ局面へ流用してよいかを、返却則の厳密探索で確かめる読み数の上限。
-    auto solver = core_.MakeMemoExactSolver(kPvProbeLimit, memo_exact::Rule::kRetSq);
-    const auto count_reads = Defer([&] { memo_.retsq_refutes_captured_mate_reads += solver.TotalReads(); });
+    RetSqOracle oracle{core_,
+                       kPvProbeLimit,
+                       memo_exact::Rule::kRetSq,
+                       {&memo_.retsq_refutes_captured_mate_reads, /*roll_back_nodes=*/true}};
     int returned_len = -1;
     {
       const auto drop_scope = n.DoMoveScoped(drop);
       const auto capture_scope = n.DoMoveScoped(capture);
-      memo_exact::ReturnPosition returned{n, move_dropped_piece(drop)};
-      const auto add_returned_nodes =
-          Defer([&] { core_.Monitor().AddRolledBack(returned.nodes.load(std::memory_order_relaxed)); });
-      returned_len = solver.Shortest(*returned.node, static_cast<int>(max_len.Len()), /*ret_depth=*/1);
-      if (returned_len < 0 || solver.Within(n, returned_len).ok) {
+      returned_len = oracle.ShortestReturned(n, move_dropped_piece(drop), static_cast<int>(max_len.Len())).len;
+      if (returned_len < 0 || oracle.Within(n, returned_len).IsMate()) {
         return false;
       }
     }
@@ -1219,11 +1219,11 @@ bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMat
         continue;
       }
       const auto reply_scope = n.DoMoveScoped(reply.move);
-      if (returned_len < 2 || !solver.Within(n, returned_len - 2).ok) {
+      if (returned_len < 2 || !oracle.Within(n, returned_len - 2).IsMate()) {
         return false;
       }
     }
-    return !solver.Exhausted() && solver.Cutoffs() == 0;
+    return oracle.AllSettled();
   }();
   memo_.retsq_refutes_captured_mate_cache.emplace(cache_key, refuted);
   return refuted;
@@ -1247,7 +1247,7 @@ InterpositionStage::CaptureShortening InterpositionStage::ReadCaptureShortening(
   if (reads >= kPvStageLimit) {
     return {};
   }
-  const ReadNodesRollback rollback_nodes{core_};
+  const NodeRollback rollback_nodes{core_};
   const PieceType captured = move_dropped_piece(drop);
   const auto drop_scope = n.DoMoveScoped(drop);
   std::vector<Move> captures;
@@ -1317,12 +1317,13 @@ bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMat
     return false;
   }
   const bool confirmed = [&] {
-    const ReadNodesRollback rollback_nodes{core_};
-    auto solver = core_.MakeMemoExactSolver(kPvProbeLimit, memo_exact::Rule::kRetSq);
-    const auto count_reads = Defer([&] { memo_.retsq_confirms_returned_proof_reads += solver.TotalReads(); });
+    RetSqOracle oracle{core_,
+                       kPvProbeLimit,
+                       memo_exact::Rule::kRetSq,
+                       {&memo_.retsq_confirms_returned_proof_reads, /*roll_back_nodes=*/true}};
     const auto drop_scope = n.DoMoveScoped(drop);
     const auto capture_scope = n.DoMoveScoped(capture);
-    return solver.Within(n, static_cast<int>(len.Len())).ok;
+    return oracle.Within(n, static_cast<int>(len.Len())).IsMate();
   }();
   memo_.retsq_confirms_returned_proof_cache.emplace(cache_key, confirmed);
   return confirmed;
@@ -1362,17 +1363,6 @@ bool InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMat
   return false;
 }
 
-InterpositionStage::ReadNodesRollback::ReadNodesRollback(PvCorePort& core)
-    : monitor_{core.Monitor()},
-      thread_nodes_{monitor_.ThreadCounter(core.ThreadId())},
-      started_nodes_{thread_nodes_->load(std::memory_order_relaxed)} {}
-
-InterpositionStage::ReadNodesRollback::~ReadNodesRollback() {
-  const std::uint64_t spent_nodes = thread_nodes_->load(std::memory_order_relaxed) - started_nodes_;
-  thread_nodes_->fetch_sub(spent_nodes, std::memory_order_relaxed);
-  monitor_.AddRolledBack(spent_nodes);
-}
-
 InterpositionStage::RetSqDropJudgment InterpositionStage::JudgeDropByRetSq(Node& n,
                                                                            Move drop,
                                                                            int cap,
@@ -1387,16 +1377,15 @@ InterpositionStage::RetSqDropJudgment InterpositionStage::JudgeDropByRetSq(Node&
   if (session.memo_exact_reads >= PvWorkBudget::Default(PvLimit::kFallbackShortenNodes)) {
     return {};
   }
-  const ReadNodesRollback rollback_nodes{core_};
   // 時間で打ち切ると結果が実行ごとに変わるので、読み数だけで打ち切る。
-  auto solver = core_.MakeMemoExactSolver(kPvStageLimit, memo_exact::Rule::kRetSq);
-  const auto count_reads = Defer([&] { session.memo_exact_reads += solver.TotalReads(); });
-  const auto decided = [&] { return !solver.Exhausted() && solver.Cutoffs() == 0; };
+  RetSqOracle oracle{
+      core_, kPvStageLimit, memo_exact::Rule::kRetSq, {&session.memo_exact_reads, /*roll_back_nodes=*/true}};
+  const auto decided = [&] { return oracle.AllSettled(); };
   // 玉方の局面の値は打合ごとに変わらないので、同じ局面の打合で読み直さない。-2 は読み切れなかったことを表す。
   const std::uint64_t and_key = static_cast<std::uint64_t>(n.Pos().key()) ^ cap_key;
   auto and_it = memo_.retsq_and_len_cache.find(and_key);
   if (and_it == memo_.retsq_and_len_cache.end()) {
-    const int len = solver.Shortest(n, cap);
+    const int len = oracle.Shortest(n, cap).len;
     and_it = memo_.retsq_and_len_cache.emplace(and_key, decided() ? len : -2).first;
   }
   const int and_len = and_it->second;
@@ -1405,7 +1394,7 @@ InterpositionStage::RetSqDropJudgment InterpositionStage::JudgeDropByRetSq(Node&
   // 打合を残しても値は変わらない。返却則の空中の合の規則も含めて、この比較だけで決まる。
   if (and_len >= 2) {
     const auto drop_scope = n.DoMoveScoped(drop);
-    const bool within = solver.Within(n, and_len - 1).ok;
+    const bool within = oracle.Within(n, and_len - 1).IsMate();
     if (decided()) {
       judgment = {within ? Verdict::kKept : Verdict::kFutile, and_len};
     }
@@ -1424,15 +1413,10 @@ std::optional<int> InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKi
     return std::nullopt;
   }
   const auto capture_scope = n.DoMoveScoped(capture);
-  auto solver = core_.MakeMemoExactSolver(kPvProbeLimit, memo_exact::Rule::kRetSq);
-  const auto count_reads = Defer([&] { session.memo_exact_reads += solver.TotalReads(); });
-  const int returned_len = [&] {
-    memo_exact::ReturnPosition returned{n, captured};
-    const int result = solver.Shortest(*returned.node, len, /*ret_depth=*/1);
-    core_.Monitor().AddRolledBack(returned.nodes.load(std::memory_order_relaxed));
-    return result;
-  }();
-  if (returned_len == -2 || solver.Exhausted() || solver.Cutoffs() != 0) {
+  RetSqOracle oracle{
+      core_, kPvProbeLimit, memo_exact::Rule::kRetSq, {&session.memo_exact_reads, /*roll_back_nodes=*/false}};
+  const int returned_len = oracle.ShortestReturned(n, captured, len).len;
+  if (returned_len == -2 || !oracle.AllSettled()) {
     return std::nullopt;
   }
   if (returned_len == -1) {
@@ -1440,8 +1424,8 @@ std::optional<int> InterpositionStage::ReadReturnedMateAs(detail::ReturnedMateKi
   }
   // 全応手で数えた len は T(P) の上界にすぎない。捕獲後の合が無駄合なら T(P) はもっと短く、len で比べると
   // 取った駒で縮む有効合を無効合と誤る(v3 short10000 rank 7809 の S*2h、T(P) = 6、T(P返却) = len = 8)。
-  const int captured_len = solver.Shortest(n, returned_len - 2);
-  if (captured_len < 0 || solver.Exhausted() || solver.Cutoffs() != 0) {
+  const int captured_len = oracle.Shortest(n, returned_len - 2).len;
+  if (captured_len < 0 || !oracle.AllSettled()) {
     return std::nullopt;
   }
   return captured_len;
@@ -1605,7 +1589,7 @@ bool InterpositionStage::ProbeCaptureDependentDrops(Node& n,
       break;
     }
     // この全幅探索の局面数は短縮の予算から戻す。戻さないと、打合が見つからなくても短縮が早く打ち切られる。
-    const ReadNodesRollback rollback_nodes{core_};
+    const NodeRollback rollback_nodes{core_};
     const auto [captured_len, dependent] = ReadCaptureDependence(n, candidate, classified, max_len, session);
     // 上の全幅探索は合駒を全て数えるので、遠い無効合の先で上界と下界が離れると、どちらにも決まらない。
     // そこは返却則の厳密探索で決める。判定はこの構築の session だけに残す。memo_.capture_dependent_drops は

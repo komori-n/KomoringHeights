@@ -27,6 +27,7 @@
 #include <usi.h>
 
 #include "komori/common/defer.hpp"
+#include "komori/search/pv/memo_exact_return_rule.hpp"
 #include "komori/search/pv/rule/redundant_interposition.hpp"
 #include "komori/shogi/node.hpp"
 #include "komori/shogi/path_keys.hpp"
@@ -38,6 +39,8 @@ using komori::IsInterposition;
 using komori::Node;
 using komori::NodeType;
 using komori::TryGetCheckerSquare;
+using komori::search::memo_exact::RetResp;
+using komori::search::memo_exact::ReturnRuleValue;
 
 constexpr int kNoAncDep = 100000;
 // 規則に依らない下界用: 玉方の打ちをすべて禁じる(--skip-drops)。raw mode だけで効く。
@@ -2293,60 +2296,6 @@ class ExactSolver {
     return unk ? -1 : 0;
   }
 
-  // 返却則の判定に使う応手ごとの値。L は cap + 2 まで(超えれば cap + 4)、r は cap まで(超えれば cap + 2)。
-  // cap 以下かを問うだけなら、この打ち切った値で定義どおりに計算した答えは正しい(超えた値どうしの比較が
-  // 答えを変えるのは、どちらにしても cap を超える応手が残るときだけである)。
-  struct RetResp {
-    Move move;
-    bool drop;
-    bool air;
-    bool adjacent;
-    int L;
-    int r;
-    bool inv{false};
-    bool futile{false};
-  };
-
-  // 定義どおりに無効合と無駄合の印を付け、残る応手の L の最大を返す。
-  static int ReturnRuleValue(std::vector<RetResp>& rs) {
-    for (auto& x : rs) {
-      x.inv = false;
-      for (const auto& o : rs) {
-        x.inv = x.inv || (x.drop && o.drop && to_sq(o.move) == to_sq(x.move) && o.L > o.r);
-      }
-    }
-    int m = 0;
-    for (const auto& x : rs) {
-      if (!x.inv && !x.air) {
-        m = std::max(m, x.L);
-      }
-    }
-    int a = 0;
-    for (auto& x : rs) {
-      x.futile = x.inv && x.r <= m;
-      if (x.drop && x.adjacent && !x.futile) {
-        a = std::max(a, x.L);
-      }
-    }
-    int m2 = m;
-    for (auto& x : rs) {
-      if (x.air) {
-        x.futile = x.futile || x.L <= std::max(m, a) + 2 || (x.inv && x.r <= std::max(m, a));
-        if (!x.futile && !x.inv) {
-          m2 = std::max(m2, x.L);
-        }
-      }
-    }
-    int v = 0;
-    for (auto& x : rs) {
-      x.futile = x.futile || (x.inv && x.r <= m2);
-      if (!x.futile) {
-        v = std::max(v, x.L);
-      }
-    }
-    return v;
-  }
-
   bool IsAirDrop(const Node& n, Move d, bool& adjacent) const {
     const int delta = std::max(1, komori::search::detail::InterpositionDistanceFromKing(n, d).value_or(1));
     adjacent = delta == 1;
@@ -4550,7 +4499,7 @@ int main(int argc, char* argv[]) {
     const int v = ShortestValue(solver.ShortestProven(n, max_cap, true), max_cap);
     std::string res = "skip";
     int dv = -9;
-    std::vector<ExactSolver::RetResp> rs;
+    std::vector<RetResp> rs;
     auto value_of = [&](Node& c, int cap, int big) {
       const int t = ShortestValue(solver.ShortestProven(c, cap, true), cap);
       return t == -3 ? -3 : t < 0 ? big : t;
@@ -4560,7 +4509,7 @@ int main(int argc, char* argv[]) {
       std::array<int, SQ_NB> r_sq;
       r_sq.fill(-1);
       for (const Move e : LegalMovesOrdered(n)) {
-        ExactSolver::RetResp x{e, is_drop(e) && IsInterposition(n, e), false, false, v + 4, v + 2};
+        RetResp x{e, is_drop(e) && IsInterposition(n, e), false, false, v + 4, v + 2};
         if (x.drop) {
           x.air = solver.IsAirDrop(n, e, x.adjacent);
         }
@@ -4591,7 +4540,7 @@ int main(int argc, char* argv[]) {
         }
         rs.push_back(x);
       }
-      dv = ExactSolver::ReturnRuleValue(rs);
+      dv = ReturnRuleValue(rs);
       res = solver.Exhausted() ? "cutoff" : unknown ? "unknown" : dv == v ? "same" : "DIFF";
     } else if (v == -3) {
       res = solver.Exhausted() ? "cutoff" : "unknown";

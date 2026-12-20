@@ -210,15 +210,28 @@ class KomoringHeights {
                                                     MovesFromRoot& shown_pv);
 
   /// 最初のroot証明の後、手順構築の前に、`initial_len` より短い子の証明を `node_budget`(最小 1 万)の node 数で探す。
-  /// root の手の変更も許す。見つかれば最短の子の手と結果を返す。
+  /// root の手の変更も許す。返却則の読みが尽きていれば、その下界の手数から探す。見つかれば最短の子の手と結果を返す。
   std::optional<std::pair<ExtMove, tt::SearchResult>> SearchShorterRootProof(Node& n,
                                                                              std::uint32_t thread_id,
                                                                              LocalExpansion& local_expansion,
                                                                              MateLen initial_len,
                                                                              std::uint64_t node_budget);
 
+  /// 根の手 `move` の子の構築が譲った後、`n` を根へ戻し、構築した子の手順 `constructed_child_len` より短い
+  /// 子の証明を探して TT に残す。根の PV の改善の前の探索の代わりになる。
+  void SearchShorterRootProofOnYield(Node& n,
+                                     Move move,
+                                     std::uint32_t thread_id,
+                                     LocalExpansion& local_expansion,
+                                     MateLen constructed_child_len);
+
+  /// 最初の証明からの構築が総枠で止まったら、構築の前に省いた短い証明の探索を行い、見つかった根の手から構築し直す。
+  /// 構築し直したら true。
+  bool RebuildFromShorterRootProof(Node& n, std::uint32_t thread_id);
+
   /// 根 OR を返却則で `max_len` 手以内まで読み、読み切れた最短手順が検査を通れば根の手の手順として採る。採ったら true。
   bool AdoptRootRetSqLine(Node& n, std::uint32_t thread_id, int max_len);
+  bool AdoptRootMoveRetSqLine(Node& n, Move move, int floor, std::uint32_t thread_id);
   bool CanReadRootRetSqLine(Node& n) const;
   /// 根の手 `move` の構築と並行に、返却則の読みを sub thread で行う。読み切った手順が検査を通ればその時点で構築を
   /// 止めてその手順を採り、通らなければ構築の手順を採る。読みを始められなければ何もせず false。
@@ -307,7 +320,10 @@ class KomoringHeights {
   std::optional<PvWorkBudget::TotalScope> pv_total_budget_scope_;
   bool root_move_filter_completed_{false};
   bool pre_pv_proof_attempted_{false};
+  std::optional<std::uint64_t> deferred_pre_pv_proof_nodes_;  ///< 構築の前の探索を省いた最初の証明の node 数
+  bool yield_proof_searched_{false};                          ///< 構築が譲った後に、根の PV の改善の前の探索を済ませた
   bool root_retsq_line_attempted_{false};
+  std::optional<int> root_retsq_floor_;   ///< 返却則の読みが尽きたときの最短手数の下界
   Move root_retsq_line_move_{MOVE_NONE};  ///< 返却則の読みで手順を確定した根の手
 };
 }  // namespace komori::search

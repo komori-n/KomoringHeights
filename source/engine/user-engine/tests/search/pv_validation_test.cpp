@@ -903,6 +903,28 @@ TEST(PvValidation, FinalVerifierCertifiesFiveInterpositionCaptures) {
             diagnostic::FinalPvTerminal::kActualCaptureTree);
 }
 
+// 合と取り返しの木の段数上限を 4 に戻しても、形の判定に当たらない終端は返却則の問いで認める。
+TEST(PvValidation, FinalVerifierAcceptsFiveInterpositionCapturesByReturnRule) {
+  ::TestNode n{"l5k1l/4B4/r3n+B3/ppsg1G1p1/4P4/4sP3/PPN1g1p2/2G4Rp/L1K5L b N6P2sn3p 145", NodeType::kOrNode};
+  const auto pv = ParseValidatedMoves(*n, "N*2c 3a2b 4d3c 2b1b 2h1h");
+  diagnostic::FinalPvOptions options;
+  options.max_capture_pairs = 4;
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr, options),
+            diagnostic::FinalPvTerminal::kReturnRule);
+  options.return_rule_reads = 1;
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr, options),
+            diagnostic::FinalPvTerminal::kInvalid);
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysFalse, nullptr, options),
+            diagnostic::FinalPvTerminal::kInvalid);
+}
+
+// 返却則で値が 0 でない終端(手順が伸びる合が残る)は捨てる。
+TEST(PvValidation, FinalVerifierRejectsReturnRuleNonZeroTerminal) {
+  ::TestNode n{"9/5+B3/1S7/p8/k8/9/2G6/9/9 b 2Rb3g3s4n4l17p 1", NodeType::kOrNode};
+  const auto pv = ParseValidatedMoves(*n, "R*8e 9e8e R*8f");
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr), diagnostic::FinalPvTerminal::kInvalid);
+}
+
 TEST(PvValidation, ActualCaptureTreeRejectsEscapeAndRepetition) {
   ::TestNode escape{"6pk1/6b1P/8+P/9/9/9/9/9/7R1 w rb4g4s4n3l15p 1", NodeType::kAndNode};
   EXPECT_FALSE(HasActualCaptureTreeTerminal(*escape, {}, kAlwaysTrue));

@@ -172,6 +172,26 @@ bool ReachedResolveOrNodeLimit(SearchInfoReporter* reporter,
   return true;
 }
 
+/// 千日手候補がない OR の先頭が pn と dn を変えない probe を `kProbeStallLimit` 回続けたら、診断行を出して true
+/// を返す。
+bool ReachedResolveOrStallLimit(SearchInfoReporter* reporter,
+                                const Node& n,
+                                std::uint32_t stall_count,
+                                std::uint64_t main_loop_nodes) {
+  if (stall_count < kProbeStallLimit) {
+    return false;
+  }
+  if (reporter) {
+    auto&& os = reporter->DiagStream();
+    os << "pv resolve_mate or stall: depth=" << n.GetDepth() << " nodes=" << main_loop_nodes
+       << " limit=" << kProbeStallLimit << " moves=";
+    for (const Move history_move : n.MovesFromStart()) {
+      os << ' ' << USI::move(history_move);
+    }
+  }
+  return true;
+}
+
 /// ResolveMateOr/ResolveMateAnd の共通部分。失敗メモにある局面は `recompare` を呼び直さず、
 /// `retained` が strict なら、その規則の証明と結果を比べ直す。
 template <typename Recompare, typename Stopped>
@@ -655,6 +675,7 @@ std::optional<MateResolution> ResolveStage::ResolveMateOrRecompare(Node& n,
   // 候補は常に並び順を保ち、先頭の状態ごとに 1 つの作業をして並べ直す。先頭が選べる詰みになったら抜ける。
   std::vector<Move> shortened_moves;
   bool constructing_replies = false;
+  std::uint32_t stall_count = 0;
   for (bool settled = false; !settled && !core_.ShouldStop();) {
     ResolveCandidate& front = candidates.front();
     const OrFrontWork work = NextOrFrontWork(front, max_len, require_witness, constructing_replies, shortened_moves);
@@ -697,8 +718,15 @@ std::optional<MateResolution> ResolveStage::ResolveMateOrRecompare(Node& n,
           return std::nullopt;
         }
         const LookupEntry& after = candidates.front().lookup;
-        if (!made_progress && candidates.front().move == move && after.pn == before.pn && after.dn == before.dn &&
-            after.len == before.len) {
+        const bool same_pn_dn = candidates.front().move == move && after.pn == before.pn && after.dn == before.dn;
+        if (!made_progress && same_pn_dn && after.len == before.len) {
+          return std::nullopt;
+        }
+        // probe が pn しきい値の手前で返り続けると、made_progress が立ったまま OR の上限まで読む。
+        // 未決着の値の len は読むたびに揺れるので、停滞は pn と dn だけで判定する。
+        stall_count = same_pn_dn && !has_repetition_candidate ? stall_count + 1 : 0;
+        if (ReachedResolveOrStallLimit(core_.Reporter(), n, stall_count,
+                                       core_.Monitor().NodeCount() - main_loop_start_nodes)) {
           return std::nullopt;
         }
         break;

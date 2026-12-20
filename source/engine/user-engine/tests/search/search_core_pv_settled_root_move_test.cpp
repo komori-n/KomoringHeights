@@ -97,5 +97,50 @@ TEST_F(SettledRootMoveTest, RootImprovementKeepsValidLineOfSettledMove) {
   EXPECT_TRUE(IsStrictPvTerminal(*n, *pv));
 }
 
+// 検証済みの手順を返して終わった構築は、反復が決めた出口を持つ。止まった原因は出口と別の欄に出る。
+TEST_F(SettledRootMoveTest, ExitKeepsIterationReasonWhenPvNodeBudgetIsHit) {
+  ::TestNode n{kMateInNine, NodeType::kOrNode};
+  const auto len = ProveAndStore(n);
+  const auto validator = [&n](const MovesFromRoot& pv) { return ValidatePvSuffix(*n, pv, nullptr); };
+  // 予算を倍々に増やすと、最終化の段で終わる構築と、予算に当たったまま検証済みの手順を採用する構築が現れる。
+  bool finalization_without_stop = false;
+  bool budget_hit_with_line = false;
+  for (std::uint64_t budget = 1; budget <= (1U << 16); budget *= 2) {
+    PvWorkBudget::Scope work{monitor_.NodeCount()};
+    work.Settings().Default(PvLimit::kPvNodes, budget);
+    const auto pv = core_.ConstructPv(*n, PvConstructionRequest{len, validator});
+    const auto& quality = core_.LastPvQuality();
+    if (!pv) {
+      continue;
+    }
+    EXPECT_NE(quality.exit, "stop") << "budget=" << budget;
+    finalization_without_stop |= quality.exit == "finalization_kept_validated_fallback" && quality.stopped == "none";
+    budget_hit_with_line |= quality.stopped == "pv_budget" && quality.exit != "stop";
+  }
+  EXPECT_TRUE(finalization_without_stop);
+  EXPECT_TRUE(budget_hit_with_line);
+}
+
+TEST_F(SettledRootMoveTest, ExitIsStopWithoutValidatedLineWhenExternallyStopped) {
+  ::TestNode n{kMateInNine, NodeType::kOrNode};
+  const auto len = ProveAndStore(n);
+  stop_ = true;
+
+  (void)core_.ConstructPv(*n, PvConstructionRequest{len});
+
+  EXPECT_EQ(core_.LastPvQuality().exit, "stop");
+  EXPECT_EQ(core_.LastPvQuality().stopped, "search");
+}
+
+TEST_F(SettledRootMoveTest, StoppedIsNoneWhenConstructionFinishes) {
+  ::TestNode n{kMateInNine, NodeType::kOrNode};
+  const auto len = ProveAndStore(n);
+
+  ASSERT_TRUE(core_.ConstructPv(*n, PvConstructionRequest{len}).has_value());
+
+  EXPECT_NE(core_.LastPvQuality().exit, "stop");
+  EXPECT_EQ(core_.LastPvQuality().stopped, "none");
+}
+
 }  // namespace
 }  // namespace komori::search

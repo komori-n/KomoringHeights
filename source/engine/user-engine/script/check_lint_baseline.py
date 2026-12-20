@@ -11,7 +11,9 @@
 
 使い方:
   python3 script/check_lint_baseline.py            # 比較 (超過は失敗)
-  python3 script/check_lint_baseline.py --warn-only # 超過を表示するだけ (pre-commit から呼ぶ)
+  python3 script/check_lint_baseline.py --warn-only # 超過を表示するだけ
+  python3 script/check_lint_baseline.py --staged --warn-only
+      # pre-commit から呼ぶ。staged 差分が基準値を上げずに抑制を増やしたときだけ失敗し、全体の超過は表示だけにする
   python3 script/check_lint_baseline.py --update   # 実測値で基準値ファイルを書き換える (optional_access は保つ)
 """
 
@@ -61,27 +63,71 @@ def list_tracked_files(root: Path) -> list[str]:
     return list(dict.fromkeys(p for p in out.split("\0") if p))
 
 
+def count_text(rel: str, text: str) -> dict[str, int]:
+    """相対パス `rel` のファイルの内容 `text` に含まれる、種類別の抑制件数を返す。"""
+    counts = dict.fromkeys(MEASURED_KEYS, 0)
+    suffix = Path(rel).suffix
+    rules = [(k, rx) for k, (sfx, rx, prefix) in LINE_RULES.items() if suffix in sfx and rel.startswith(prefix)]
+    is_makefile = Path(rel).name == "Makefile"
+    if not rules and not is_makefile:
+        return counts
+    for line in text.splitlines():
+        for key, rx in rules:
+            if rx.search(line):
+                counts[key] += 1
+        if is_makefile:
+            m = _TSAN_RE.match(line)
+            if m:
+                counts["tsan_excluded_gtests"] += len([t for t in m["value"].split(":") if t])
+    return counts
+
+
 def measure(root: Path, relative_paths: list[str]) -> dict[str, int]:
     """`root` 基準の `relative_paths` を走査し、種類別の抑制件数を返す。"""
     counts = dict.fromkeys(MEASURED_KEYS, 0)
     for rel in relative_paths:
-        suffix = Path(rel).suffix
-        rules = [(k, rx) for k, (sfx, rx, prefix) in LINE_RULES.items() if suffix in sfx and rel.startswith(prefix)]
-        is_makefile = Path(rel).name == "Makefile"
-        if not rules and not is_makefile:
-            continue
         path = root / rel
         if not path.is_file():
             continue
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            for key, rx in rules:
-                if rx.search(line):
-                    counts[key] += 1
-            if is_makefile:
-                m = _TSAN_RE.match(line)
-                if m:
-                    counts["tsan_excluded_gtests"] += len([t for t in m["value"].split(":") if t])
+        for key, n in count_text(rel, path.read_text(encoding="utf-8", errors="replace")).items():
+            counts[key] += n
     return counts
+
+
+def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    # linked worktree の hook は GIT_DIR を渡す。残すと root 基準のパスにならない。
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE")}
+    return subprocess.run(["git", *args], cwd=root, env=env, capture_output=True, check=False)
+
+
+def _git_show(root: Path, spec: str) -> str | None:
+    r = _git(root, "show", spec)
+    return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else None
+
+
+def staged_increases(root: Path) -> list[str]:
+    """staged 差分が抑制を増やし、かつ同じ commit で基準値を上げていない種類の説明を返す。"""
+    out = _git(root, "diff", "--cached", "--relative", "--name-only", "--diff-filter=ACMRD", "-z", "--", ".")
+    delta = dict.fromkeys(MEASURED_KEYS, 0)
+    for rel in (p for p in out.stdout.decode("utf-8").split("\0") if p):
+        new_counts = count_text(rel, _git_show(root, f":./{rel}") or "")
+        old_counts = count_text(rel, _git_show(root, f"HEAD:./{rel}") or "")
+        for key in MEASURED_KEYS:
+            delta[key] += new_counts[key] - old_counts[key]
+    grown = [k for k in MEASURED_KEYS if delta[k] > 0]
+    if not grown:
+        return []
+    name = BASELINE_PATH.name
+    try:
+        new_base = json.loads(_git_show(root, f":./{name}") or "")["counts"]
+        old_base = json.loads(_git_show(root, f"HEAD:./{name}") or "")["counts"]
+    except (ValueError, KeyError, TypeError):
+        new_base, old_base = {}, {}
+    return [
+        f"{k}: +{delta[k]} 件 (基準値 {old_base.get(k)} -> {new_base.get(k)})"
+        for k in grown
+        if not (isinstance(new_base.get(k), int) and isinstance(old_base.get(k), int) and new_base[k] > old_base[k])
+    ]
 
 
 def load_baseline(path: Path | None = None) -> dict[str, int]:
@@ -125,7 +171,19 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--update", action="store_true", help="実測値で基準値ファイルを書き換える")
     parser.add_argument("--warn-only", action="store_true", help="超過を表示するだけで成功にする (pre-commit 用)")
+    parser.add_argument(
+        "--staged", action="store_true", help="staged 差分が基準値を上げずに抑制を増やしていれば失敗にする"
+    )
     args = parser.parse_args(argv[1:])
+    grown = staged_increases(USER_ENGINE_DIR) if args.staged else []
+    for line in grown:
+        print(f"この commit が抑制を増やしています: {line}", file=sys.stderr)
+    if grown:
+        print(
+            f"増やす理由がある場合は、同じ commit で `{BASELINE_PATH.name}` を書き換えてください"
+            " (`--update`)。基準値を上げる理由は commit message に書いてください",
+            file=sys.stderr,
+        )
 
     measured = measure(USER_ENGINE_DIR, list_tracked_files(USER_ENGINE_DIR))
     if args.update:
@@ -149,6 +207,8 @@ def main(argv: list[str]) -> int:
         )
     for line in notices:
         print(f"抑制が減っています。`--update` で基準値を下げてください: {line}")
+    if grown:
+        return 1
     return 1 if errors and not args.warn_only else 0
 
 

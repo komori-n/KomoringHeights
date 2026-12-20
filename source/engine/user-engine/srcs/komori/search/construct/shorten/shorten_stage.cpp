@@ -197,6 +197,12 @@ std::optional<ShortenStage::ShortenResult> ShortenStage::ShortenMate(Node& n,
     return std::nullopt;
   }
   bool selection_changed = true;
+  // 長い PV では各 OR の未解決の子の probe が pv_nodes を使い切り、既存証明をたどる再帰の結果ごと捨てられる
+  // (microcosmos1525 の 1529 手)。1 段分の node を使った後の probe は省き、再帰を最後まで行う。
+  // 残り枠の比率にはしない。枠の小さい短縮まで probe が減り、枠切れの短縮が TT に残す途中結果が変わる。
+  const auto old_probe_end = std::exchange(session.shorten.unknown_probe_node_end,
+                                           PvWorkBudget::End(core_.Monitor().NodeCount(), kPvLargeStageLimit));
+  const auto restore_probe_end = Defer([&] { session.shorten.unknown_probe_node_end = old_probe_end; });
   const std::optional<MateShortening> shorten_entry =
       n.GetNodeType() == NodeType::kOrNode
           ? ShortenMateOr(n, max_len, max_len, session.probe_thpn_max, session, expected_witness, &selection_changed)
@@ -430,6 +436,11 @@ void ShortenStage::ShortenOrUnknownChild(ShortenOrLoop& loop, ResolveCandidate& 
   Node& n = loop.n;
   PvConstructionSession& session = loop.session;
   if (candidate.lookup.pn >= kInfiniteThreshold || candidate.lookup.resolved || loop.node_max_len <= MateLen{1}) {
+    return;
+  }
+  if (core_.Monitor().NodeCount() >= session.shorten.unknown_probe_node_end) {
+    candidate.alternatives_incomplete = true;
+    session.alternatives_incomplete = true;
     return;
   }
   const auto shorter_len = RootShorterProbeLen(loop, candidate);

@@ -74,11 +74,21 @@ jobs:
           python3 script/package_release.py --tag "$TAG" --repository "$REPOSITORY" \
             --artifacts artifacts --out dist --body release-body.md "${brand[@]}"
 
-      - name: Create release
+      # 変更不可リリース(公開後は zip を足せない)でも動くよう、下書きに zip を上げてから公開する。
+      # action は rc(prerelease)を先に公開してから zip を上げるため、draft で止めて次の段で公開する。
+      - name: Create draft release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
           tag_name: ${{ steps.tag.outputs.name }}
           files: dist/*.zip
           fail_on_unmatched_files: true
           body_path: release-body.md
+          draft: true
           prerelease: ${{ contains(steps.tag.outputs.name, '-rc.') }}
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.name }}
+          REPOSITORY: ${{ github.repository }}
+        run: gh release edit "$TAG" --repo "$REPOSITORY" --draft=false

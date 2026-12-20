@@ -17,7 +17,7 @@
 | `run_test_with_timeout.py` | `timeout(1)` が無い環境（macOS）で、`Makefile` がテストコマンドを制限時間内に実行する。超過時は SIGTERM、5 秒後に SIGKILL をプロセスグループへ送り、終了コード 124 を返す | ○ |
 | `check_slow_gtest_list.py` | `tests/slow_gtests.txt` を読み、`make test` / `make test-slow` 用の `--gtest_filter` を作る。一致するテストがない行があれば失敗する | ○ |
 | `check_usi_options_ja.py` | 通常 engine の `usi` 出力（オプション名と combo の `var` 名）と、将棋所用の訳 `docs/usi_options_ja.txt` のキーが過不足なく一致するか、書式（UTF-8・BOM なし・LF・訳に空白なし）が正しいかを検査する。`--engine`・`--ja-file` で対象を変えられる。`check_usi_options_ja_test.py` 経由で `make test-python` が実行する | ○ |
-| `check_lint_baseline.py` | 抑制コメント（`NOLINT` 系・`check-file-lines: ignore`・`markdownlint-disable`・`shellcheck disable`・`noqa`・`TSAN_EXCLUDED_GTESTS`）の種類別件数を `lint-baseline.json` と比べ、増えていたら失敗する。pre-commit は `--warn-only` で呼び、表示だけにする。`--update` で基準値を実測値に書き換える | ○ |
+| `check_lint_baseline.py` | 抑制コメント（`NOLINT` 系・`check-file-lines: ignore`・`markdownlint-disable`・`shellcheck disable`・`noqa`・`TSAN_EXCLUDED_GTESTS`）の種類別件数を `lint-baseline.json` と比べ、増えていたら失敗する。pre-commit は `--staged --warn-only` で呼び、全体の超過は表示だけにして、基準値を上げずに抑制を増やす commit だけ失敗にする。`--update` で基準値を実測値に書き換える | ○ |
 | `measure_search_metrics.py` | `srcs/komori/search` の行数・複雑度・メンバ数・include 依存・`NOLINT` などの指標を測る。`--check-baseline fast` は clang 不要の 5 指標を `lint-baseline.json` と比べ（pre-commit は `--warn-only` で呼び、表示だけにする）、`--check-baseline full` は全 23 指標を比べる（`make lint-full` から呼ぶ）。`--targets` で `targets.json` の目標値と照合する | ○ |
 | `targets.json` | search と pv のリファクタ指標の目標値（23 指標）。`measure_search_metrics.py --targets` の入力 | |
 | `kh_env_policy_test.py` | `srcs/komori` が環境変数を読まないことを検査する方針テスト。単独のテストで、対になるツールは無い | |
@@ -26,7 +26,7 @@
 | `heavy_lock.py` | ロックファイルを `fcntl.flock` で排他に取ってからコマンドを exec する(`flock -w <秒> -E <code>` の代わり。macOS には `flock(1)` がない)。待ちが上限を超えたら指定の終了コードで失敗する。`make test` などの重い検査の直列化に使う | ○ |
 | `check_commit_msg.py` | `commit-msg` hook の本体。`subject-ascii` は件名が ASCII だけかを検査する。 | ○ |
 | `check_glossary.py` | commit で足した行（staged diff の追加行）の Markdown 本文と C++ コメントに、`docs/dev/glossary.md` の「確定済みの完全一致リスト」にある禁止表記があれば、正式な表記を示して止める。インラインコードとコードフェンスは見ない。「完了後に有効化」付きの行は無効。既存の行は止めず、誤検知は用語集の表から外して直す。pre-commit の `check-glossary` から呼ぶ | ○ |
-| `check_file_lines.py` | `srcs` 配下の C++ ファイルの行数が上限（p99）を超えていないか検査する。pre-commit は `--warn-only` で呼び、表示だけにする。既存の超過ファイルは先頭10行以内の `// check-file-lines: ignore` 行コメントで除外する | ○ |
+| `check_file_lines.py` | `srcs` 配下の C++ ファイルの行数が上限（p99）を超えていないか検査する。pre-commit は `--staged --warn-only` で呼び、全体の超過は表示だけにして、基準値を上げずに抑制を増やす commit だけ失敗にする。既存の超過ファイルは先頭10行以内の `// check-file-lines: ignore` 行コメントで除外する | ○ |
 | `check_include_layers.py` | `srcs/komori` のディレクトリ間の `#include "komori/..."` 依存を `srcs/komori/DEPENDENCIES` のルールに照らして検査する。pre-commit の `check-include-layers` hook から呼ぶ | ○ |
 | `check_pv_duplication.py` | 手順構築の重複(`+ 3` 直書き、返却局面の詰みを読む入口、静的な無効合の条件、engine 層の構築の流れ、ResolveMate の OR/AND 共通処理、`ShortenWriteUndo` の手書き、表示の仕上げの呼び出し、`limit_hit` の名前)を名前と場所の表で数え、上限を超えたら失敗する。`--list` で場所を出す。pre-commit の `check-pv-duplication` hook は `--warn-only` で呼び、表示だけにする | ○ |
 | `run_clang_tidy_full.py` | `make lint-full` と `make lint-changed` の本体。`--changed [BASE]` は BASE（既定 HEAD）から変更した `srcs`・`tests` のファイルだけを検査し、変更した `.hpp` はそれを include する `.cpp` を翻訳単位にする（`make lint-changed`）。optional-access の件数は `lint-baseline.json` と比べ、超過なら失敗する。一時 compile database を作り `run-clang-tidy` で `srcs`・`tests` の全 `.cpp` を検査する（約4分）。commit 時の clangd-tidy が実行しない `bugprone-use-after-move` と `bugprone-unchecked-optional-access` を補う。optional は PV 側に既知の件があるため基準値との比較だけで、`--fail-on-optional` で全件を失敗に数える | ○ |

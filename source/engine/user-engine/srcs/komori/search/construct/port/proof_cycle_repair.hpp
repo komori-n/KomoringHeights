@@ -15,6 +15,7 @@
 #include "komori/common/defer.hpp"
 #include "komori/search/construct/port/proof_state_table.hpp"
 #include "komori/search/construct/port/pv_core_port.hpp"
+#include "komori/search/construct/port/retsq_oracle.hpp"
 #include "komori/search/pv/budget/stop_reason.hpp"
 #include "komori/search/pv/fail_safe_pv.hpp"
 #include "komori/search/pv/rule/validation.hpp"
@@ -755,17 +756,18 @@ class LazyProofWalker {
       if (MemoTailBudget() == 0) {
         break;
       }
-      auto solver = MakeMemoTailSolver({});
+      auto oracle = MakeMemoTailOracle({});
       // 上限の手数から直接読むより、短い手数から順に読むほうが読みが少ない(dificulu 12 の 970 手目で約半分)。
-      const int len = solver.Shortest(n_, static_cast<int>(size - played) - 2);
+      const auto shortest = oracle.Shortest(n_, static_cast<int>(size - played) - 2);
+      const int len = shortest.len;
       const bool ok = len > 0;
-      stats_.memo_tail_reads += solver.TotalReads();
-      if (solver.Exhausted()) {
+      stats_.memo_tail_reads += oracle.TotalReads();
+      if (shortest.budget_out) {
         break;
       }
-      if (ok && solver.Cutoffs() == 0) {
+      if (ok && !shortest.cut_off) {
         // 直前の Shortest が TT に残した結果を引くだけなので、読みはほとんど増えない。
-        if (const Move move = solver.Within(n_, len).best; move != MOVE_NONE) {
+        if (const Move move = oracle.Within(n_, len).best; move != MOVE_NONE) {
           starts.push_back({played, len, move});
         }
       }
@@ -803,6 +805,8 @@ class LazyProofWalker {
       }
       if (ValidatePvSuffix(n_, shortened, nullptr)) {
         stats_.memo_tail_shortened = static_cast<std::uint32_t>(size - shortened.size());
+        // 旧メモ定義の手順は構築の seed になり、その証明が TT に入る。
+        core_.Tt().MarkMemoDefinitionProofs();
         pv = shortened;
         return;
       }
@@ -818,14 +822,14 @@ class LazyProofWalker {
   /// メモ定義の探索器。TT には、先読みのメモを捨てた後の修復のメモリ上限の残りを使う。
   /// LongestMemoReply は合駒を自分の手数で比べるので、旧メモ定義で読む。airsqv では dificulu 12 の 970 手目を
   /// 予算内に読み切れない。
-  memo_exact::ExactSolver MakeMemoTailSolver(const std::vector<Key>& path) {
-    auto solver = core_.MakeMemoExactSolver(MemoTailBudget(), memo_exact::Rule::kMemo);
+  RetSqOracle MakeMemoTailOracle(const std::vector<Key>& path) {
+    RetSqOracle oracle{core_, MemoTailBudget(), memo_exact::Rule::kMemo};
     const std::uint64_t used = MemoryBytes();
-    solver.SetTableByteLimit(limits_.max_bytes > used ? limits_.max_bytes - used : 0);
+    oracle.Solver().SetTableByteLimit(limits_.max_bytes > used ? limits_.max_bytes - used : 0);
     for (const Key key : path) {
-      solver.AddBaseBloom(key);
+      oracle.Solver().AddBaseBloom(key);
     }
-    return solver;
+    return oracle;
   }
 
   /**
@@ -847,21 +851,22 @@ class LazyProofWalker {
       Move next = MOVE_NONE;
       int next_rem = 0;
       {
-        auto solver = MakeMemoTailSolver(path);
-        const auto spend = Defer([&] { stats_.memo_tail_reads += solver.TotalReads(); });
+        auto oracle = MakeMemoTailOracle(path);
+        const auto spend = Defer([&] { stats_.memo_tail_reads += oracle.TotalReads(); });
         if (n_.GetNodeType() == NodeType::kOrNode) {
-          const int len = solver.Shortest(n_, rem);
-          if (len < 0 || solver.Cutoffs() != 0) {
+          const auto shortest = oracle.Shortest(n_, rem);
+          const int len = shortest.len;
+          if (len < 0 || shortest.cut_off) {
             return false;
           }
-          next = solver.Within(n_, len).best;
+          next = oracle.Within(n_, len).best;
           next_rem = len - 1;
         } else {
           const auto moves = memo_exact::LegalMovesOrdered(n_);
           if (rem == 0 || moves.empty()) {
             return n_.Pos().in_check();
           }
-          const auto reply = LongestMemoReply(solver, moves, rem);
+          const auto reply = LongestMemoReply(oracle, moves, rem);
           if (!reply) {
             return false;
           }
@@ -883,21 +888,17 @@ class LazyProofWalker {
 
   /// 現局面（AND）の無駄合でない応手のうち、メモ定義の手数が最長のものと、その手数。応手が全て無駄合なら MOVE_NONE。
   /// 読み切れないか、`rem` 手以内に詰まない応手があれば nullopt。
-  std::optional<std::pair<int, Move>> LongestMemoReply(memo_exact::ExactSolver& solver,
-                                                       const std::vector<Move>& moves,
-                                                       int rem) {
-    const auto reset = [&] {
-      solver.ResetBudget(MemoTailBudget(solver.TotalReads()), memo_exact::ExactSolver::Clock::time_point::max());
-    };
+  std::optional<std::pair<int, Move>> LongestMemoReply(RetSqOracle& oracle, const std::vector<Move>& moves, int rem) {
+    const auto reset = [&] { oracle.ResetBudget(MemoTailBudget(oracle.TotalReads())); };
     std::vector<std::pair<int, Move>> replies;
     for (const Move move : moves) {
       int len = 0;
       {
         const auto scope = n_.DoMoveScoped(move);
         reset();
-        len = solver.Shortest(n_, rem - 1);
+        len = oracle.Shortest(n_, rem - 1).len;
       }
-      if (len == -2 || solver.Cutoffs() != 0) {
+      if (len == -2 || oracle.AnyCutOff()) {
         return std::nullopt;
       }
       replies.emplace_back(len, move);
@@ -909,13 +910,12 @@ class LazyProofWalker {
     });
     for (const auto& reply : replies) {
       if (is_drop_block(reply.second)) {
-        int min_anc = memo_exact::kNoAncDep;
         reset();
-        const bool invalid = solver.IsDropInvalidGeneral(n_, reply.second, rem + 1, min_anc);
-        if (solver.Exhausted() || solver.Cutoffs() != 0) {
+        const auto invalid = oracle.DropInvalid(n_, reply.second, rem + 1);
+        if (!oracle.AllSettled()) {
           return std::nullopt;
         }
-        if (invalid) {
+        if (invalid.IsMate()) {
           continue;
         }
       }

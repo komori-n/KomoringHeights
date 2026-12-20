@@ -63,6 +63,8 @@ class InterpositionStage {
     /// 返却則の打合の判定と、その基準の玉方の局面の値。手順構築の回をまたいで同じ局面を解き直さない。
     std::unordered_map<std::uint64_t, RetSqDropJudgment> retsq_drop_cache;
     std::unordered_map<std::uint64_t, int> retsq_and_len_cache;
+    /// 打合の手数が玉方の局面の値に届くかの読み。読み切れなければ持たない。
+    std::unordered_map<std::uint64_t, bool> retsq_drop_reaches_value_cache;
     std::unordered_map<std::uint64_t, bool> retsq_refutes_captured_mate_cache;
     std::unordered_map<std::uint64_t, CaptureShortening> captured_piece_shortens_mate_cache;
     std::uint64_t captured_piece_shortens_mate_reads{0};
@@ -161,6 +163,9 @@ class InterpositionStage {
                                             MateLen max_len,
                                             PvConstructionSession& session,
                                             Move* selected_capture);
+  /// 打合 `drop` の升の r(s) が `max_len` を超えると読み切れれば true、`max_len` 以下なら false、読み切れなければ
+  /// nullopt。
+  std::optional<bool> RetSqReturnedMateBeyond(Node& n, Move drop, int max_len, PvConstructionSession& session);
   /// ProbeVirtualCaptureDrops と ProbeCaptureDependentDrops を両方行い、どちらかが true なら true。
   bool ProbeInterpositionDrops(Node& n,
                                const std::vector<ResolveCandidate>& candidates,
@@ -201,6 +206,8 @@ class InterpositionStage {
   /// 合流の印で除くと AND の手数が縮む打合のうち、返却則で残る打合を有効合へ戻す。合流先は Q の応手の TT の手数で
   /// 集めるので、TT の手数が無駄合を数えた上界だと Q の最短でない続きへの合流で打合を除く(v6 unsound 2715 の P*3b)。
   bool RevertMergedDropsKeptByRetSq(Node& n, std::vector<ResolveCandidate>& candidates, PvConstructionSession& session);
+  /// 打合 `drop` の返却則の手数が玉方の局面の値 `and_len` と等しいと読み切れたら true。
+  bool RetSqDropReachesValue(Node& n, Move drop, int and_len, PvConstructionSession& session);
   /// 無駄合の除去の基準 valid_len は有効応手の手数の上界で、最短より長いと取らせても延びる合駒まで除き、AND の手数が
   /// 縮む。AND の値を決める合駒を除くときは、合駒を残す手数以内に返却則で詰む有効応手だけ証明を読み、上界を縮める。
   /// `read_proofs` が false なら証明を読まず、返却則で縮めるだけにする(TT の手順を読み直す経路)。
@@ -211,6 +218,13 @@ class InterpositionStage {
   /// 残る打合のうち手数の最長の組から、返却則の手数で無駄合になる打合の捕獲後の上界を縮める。TT の捕獲後の値は
   /// 短縮前の証明の手数のことがあり、返却則の無駄合が残って AND の値と応手の選択を誤る(v6 unsound 3485 の S*4e)。
   void TightenKeptDropsByRetSq(Node& n, std::vector<ResolveCandidate>& candidates, PvConstructionSession& session);
+  /// 打合 `drop` の捕獲後の上界を返却則で縮めてよいか(除いても `valid_len` の AND の値が変わらないか)。
+  /// 返却則で無駄合でないと読み切れれば `retsq_kept_drop` を付ける。
+  bool RetSqDropTightenable(Node& n,
+                            ResolveCandidate& drop,
+                            const std::vector<ResolveCandidate>& candidates,
+                            int valid_len,
+                            PvConstructionSession& session);
   /// 手数の同じ応手が先頭に並ぶとき、後が返却則でその手数より短く詰む応手より、手数どおりの応手を先にする。TT の
   /// 手数は無駄合を数えた上界のことがあり、そのまま選ぶと最長でない応手を選ぶ(v6 unsound 3485 の 4h3h と 4h5i)。
   void PreferRetSqExactTiedReply(Node& n, std::vector<ResolveCandidate>& candidates, PvConstructionSession& session);
@@ -256,21 +270,6 @@ class InterpositionStage {
                                           Move* selected_capture);
 
  private:
-  /// 破棄までにこのスレッドで進んだ node 数を monitor の数から戻す。返却則の読みは読み数の上限で抑えるので、node 数の
-  /// 枠に数えない。数えると読みが短縮の局所枠を使い切り、縮めた証明を捨てる(v6 unsound 778 の 9d7d 4d4c の後)。
-  class ReadNodesRollback {
-   public:
-    explicit ReadNodesRollback(PvCorePort& core);
-    ~ReadNodesRollback();
-    ReadNodesRollback(const ReadNodesRollback&) = delete;
-    ReadNodesRollback& operator=(const ReadNodesRollback&) = delete;
-
-   private:
-    SearchMonitor& monitor_;
-    std::atomic_uint64_t* thread_nodes_;
-    std::uint64_t started_nodes_;
-  };
-
   PvCorePort& core_;
   InterpositionMemo memo_;
 };

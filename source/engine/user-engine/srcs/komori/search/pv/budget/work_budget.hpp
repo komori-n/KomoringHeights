@@ -263,6 +263,16 @@ class PvWorkBudget {
     auto& limit = scope->config_.values[0].value;
     limit = std::max(limit, End(nodes - scope->start_, count));
   }
+  /// `EnsureRemaining` と同じ目的で、総 node 枠(`pv_total_nodes`)の残りが count 未満なら広げる。
+  /// 総枠を診断設定で明示したときは何もしない。
+  static void EnsureTotalRemaining(std::uint64_t total_nodes, std::uint64_t count) {
+    auto* total = TotalScope::Current();
+    const auto* scope = Current();
+    if (!total || !scope || total_nodes < total->start_ || scope->config_.supplied[1]) {
+      return;
+    }
+    total->limit_ = std::max(total->limit_, End(total_nodes - total->start_, count));
+  }
   /// 最外 scope の node 数から `count` を除き、`pv_nodes` へ数えない。手順構築前の解き直しだけが使う。
   static void Exclude(std::uint64_t count) {
     if (auto* scope = Current()) {
@@ -375,6 +385,28 @@ class PvWorkBudget {
     return scope->limit_ - std::min(scope->limit_, total_nodes - scope->start_);
   }
   static bool TotalExhausted(std::uint64_t total_nodes) { return TotalActive() && TotalRemaining(total_nodes) == 0; }
+
+  /// 総枠の末尾 count を、この scope の間だけ使えなくする。総枠は広げず、後の工程の分を先に取り置く。
+  class TotalReserveScope {
+   public:
+    explicit TotalReserveScope(std::uint64_t count) : scope_{TotalScope::Current()} {
+      if (scope_) {
+        reserved_ = std::min(count, scope_->limit_);
+        scope_->limit_ -= reserved_;
+      }
+    }
+    ~TotalReserveScope() {
+      if (scope_) {
+        scope_->limit_ += reserved_;
+      }
+    }
+    TotalReserveScope(const TotalReserveScope&) = delete;
+    TotalReserveScope& operator=(const TotalReserveScope&) = delete;
+
+   private:
+    TotalScope* scope_;
+    std::uint64_t reserved_{0};
+  };
 
   /// 任意のwork checkpointとは分離し、証明の実read箇所だけ共通枠へ課金する。
   class ReadScope : public PvNestedScope<ReadScope> {

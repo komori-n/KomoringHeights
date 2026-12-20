@@ -26,13 +26,13 @@
 namespace komori::search {
 namespace {
 /// OR局面 `n` のメモ定義の最短手数(`max_len` 以下)とその初手。詰まないか読み切れなければ値を持たない。
-std::optional<std::pair<int, Move>> ShortestMemoWithin(memo_exact::ExactSolver& solver, Node& n, int max_len) {
+std::optional<std::pair<int, Move>> ShortestMemoWithin(RetSqOracle& oracle, Node& n, int max_len) {
   for (int len = 1; len <= max_len; len += 2) {
-    const auto within = solver.Within(n, len);
-    if (solver.Exhausted()) {
+    const auto within = oracle.Within(n, len);
+    if (within.budget_out) {
       return std::nullopt;
     }
-    if (within.ok) {
+    if (within.IsMate()) {
       return std::pair{len, within.best};
     }
   }
@@ -210,17 +210,17 @@ bool DisplayStage::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
     std::array<Move, kMaxMemoForcedDisplayLen> ordering_hint{};
     ordering_hint.fill(MOVE_NONE);
     bool unknown_root_candidate = false;
-    std::optional<memo_exact::ExactSolver> own_memo_solver;
-    memo_exact::ExactSolver* memo_solver = nullptr;
+    std::optional<RetSqOracle> own_memo_solver;
+    RetSqOracle* memo_solver = nullptr;
     bool shallow_retried = false;
     if (forced_root != MOVE_NONE) {
       // 根の返却則の読みが証明した詰みの表を引き継ぐ。作り直すと、表示の最初の玉方の局面の読みだけで予算の半分を
       // 使い、表示が作れないことがある(v6 unsound rank 2201)。読みの上限は作り直すときと同じである。
       if (retsq_root_solver_) {
         memo_solver = &*retsq_root_solver_;
-        memo_solver->ResetBudget(kPvStageLimit, memo_exact::ExactSolver::Clock::time_point::max());
+        memo_solver->ResetBudget(kPvStageLimit);
       } else {
-        memo_solver = &own_memo_solver.emplace(core_.MakeMemoExactSolver(kPvStageLimit, memo_exact::Rule::kRetSq));
+        memo_solver = &own_memo_solver.emplace(core_, kPvStageLimit);
       }
     }
     const auto keep_worst_defense = [](std::optional<DisplayLine>& worst, Move move, const DisplayLine& child) {
@@ -237,15 +237,19 @@ bool DisplayStage::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
     const auto visit_memo_and = [&](auto&& visit, int left, const auto& responses) -> std::optional<DisplayLine> {
       // メモ定義で left 手以内に詰むなら、left 手で詰まない合駒は無効合なので防御から除く。
       // TT の手数で無効合を決めると、TT に長い詰みが残った合駒を有効合と誤る。
-      bool mated = memo_solver->Within(n, left).ok;
+      const auto first_read = memo_solver->Within(n, left);
+      bool mated = first_read.IsMate();
+      bool budget_out = first_read.budget_out;
       // 上限の手数を直接読むと予算を使い切り、浅い上限から順に読めば足りる局面がある(v6 unsound rank 4420 の
       // 1手目の後は、airsqv で直接読むと 100 万読みで尽き、浅い上限からは 51 万読み)。尽きたら1回だけ読み直す。
-      if (memo_solver->Exhausted() && !shallow_retried) {
+      if (budget_out && !shallow_retried) {
         shallow_retried = true;
-        memo_solver->ResetBudget(kPvStageLimit, memo_exact::ExactSolver::Clock::time_point::max());
-        mated = memo_solver->Shortest(n, left) > 0;
+        memo_solver->ResetBudget(kPvStageLimit);
+        const auto shortest = memo_solver->Shortest(n, left);
+        mated = shortest.len > 0;
+        budget_out = shortest.budget_out;
       }
-      if (!mated || memo_solver->Exhausted()) {
+      if (!mated || budget_out) {
         return std::nullopt;
       }
       std::optional<DisplayLine> worst;
@@ -256,11 +260,11 @@ bool DisplayStage::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
         if (drop_block && futile_sq[to_sq(response.move)]) {
           continue;
         }
-        if (drop_block && memo_solver->RetSqFutileDrop(n, response.move, left)) {
+        if (drop_block && memo_solver->FutileDrop(n, response.move, left).IsMate()) {
           futile_sq[to_sq(response.move)] = true;
           continue;
         }
-        if (memo_solver->Exhausted()) {
+        if (memo_solver->BudgetOut()) {
           return std::nullopt;
         }
         std::optional<DisplayLine> child;
@@ -268,8 +272,9 @@ bool DisplayStage::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
           const auto scope = n.DoMoveScoped(response.move);
           // 無効合を全攻方手で読み切ってから捨てると、読みが step_limit を超える。
           if (drop_block) {
-            const bool mated = memo_solver->Within(n, left - 1).ok;
-            if (memo_solver->Exhausted()) {
+            const auto child_read = memo_solver->Within(n, left - 1);
+            const bool mated = child_read.IsMate();
+            if (child_read.budget_out) {
               return std::nullopt;
             }
             if (!mated) {

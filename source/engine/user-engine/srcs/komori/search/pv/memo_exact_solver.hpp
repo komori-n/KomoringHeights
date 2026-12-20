@@ -1,9 +1,9 @@
 #ifndef KOMORI_SEARCH_PV_MEMO_EXACT_SOLVER_HPP_
 #define KOMORI_SEARCH_PV_MEMO_EXACT_SOLVER_HPP_
 
-// メモ定義(script/exact_memo_probe.cpp の --rule airsqv、--rule retsq、--rule
+// メモ定義(script/exact_memo_probe.cpp の --rule retsq、--rule
 // memo)の厳密探索器。手順構築で打合の有効・無効と 根の手数を判定するのに使う。探索器は exact_memo_probe.cpp
-// の複製で、規則を変えるときは両方を直す。
+// と別の実装で、規則の値の計算(memo_exact_return_rule.hpp)だけを共有する(突き合わせは SolverCrossCheckTest)。
 
 #include <algorithm>
 #include <array>
@@ -24,6 +24,7 @@
 #include "komori/common/defer.hpp"
 #include "komori/search/pv/memo_exact_bloom.hpp"
 #include "komori/search/pv/memo_exact_pool.hpp"
+#include "komori/search/pv/memo_exact_return_rule.hpp"
 #include "komori/search/pv/rule/redundant_interposition.hpp"
 #include "komori/shogi/node.hpp"
 #include "mate/mate.h"
@@ -198,17 +199,15 @@ struct ReturnPosition {
   }
 };
 
-/// kAirSqValid は同じ升の無効合へ有効合の手数をそろえ、空中の合を無駄合にしうる規則。
-/// kMemo はそれを使わない旧規則で、製品では修復の手順の末尾の置き換えだけが使う。
+/// kMemo は旧メモ定義で、製品では修復の手順の末尾の置き換えだけが使う。
 /// kRetSq は返却則の規則の値で、製品の手順構築の判定はこれで読む。
-/// kNoDrop は合をすべて無駄合とみなす規則。値が airsqv の値を超えないので、airsqv の不詰の証明の枝刈りに使う。
-enum class Rule { kMemo, kAirSqValid, kRetSq, kNoDrop };
+enum class Rule { kMemo, kRetSq };
 
 class ExactSolver {
  public:
   using Clock = std::chrono::steady_clock;
 
-  ExactSolver(std::uint64_t budget, Clock::time_point deadline, Rule rule = Rule::kAirSqValid) : rule_{rule} {
+  ExactSolver(std::uint64_t budget, Clock::time_point deadline, Rule rule) : rule_{rule} {
     ResetBudget(budget, deadline);
   }
   ExactSolver(ExactSolver&&) = default;
@@ -218,18 +217,6 @@ class ExactSolver {
     if (tables_ && progress_) {
       tables_->Release(progress_);
     }
-  }
-
-  /// 規則を変えて読み直す。TT と捕獲の詰みの地平は規則ごとに違うので捨て、読みの上限も最初から数える。
-  void SwitchRule(Rule rule) {
-    // bucket の領域は残す(TableBytes() に数える)。返した node は次の node に使う。
-    tables_->tt.clear();
-    dep_blooms_ = {};
-    tables_->inv_tt.clear();
-    rule_ = rule;
-    capture_mate_horizon_ = 0;
-    cutoffs_ = 0;
-    ResetBudget(budget_, deadline_);
   }
 
   bool Exhausted() const { return exhausted_; }
@@ -246,8 +233,9 @@ class ExactSolver {
   }
   /// TT の領域の上限。読みの上限と同じく、超えると読みを打ち切る(`Exhausted()`)。
   void SetTableByteLimit(std::uint64_t limit) { table_byte_limit_ = limit; }
-  /// airsqv の玉方の局面を読む前に `bound`(kNoDrop)で読み、詰まなければ不詰とする。`bound` は this より長く生かす。
-  void SetNoDropBound(ExactSolver* bound) { no_drop_bound_ = bound; }
+  /// 返却則の製品だけの枝刈り 3 つ(cap 1 と cap 0 の子を読まずに決める、空中でない応手の L の打ち切り)を切る。
+  /// 切っても値は変わらないはずで、test が入れた読みと突き合わせる。
+  void SetProductPrunes(bool enabled) { product_prunes_ = enabled; }
   /// 返却局面の入れ子を打ち切った回数。0 でなければ不詰の結果は読み切りでない。
   std::uint64_t Cutoffs() const { return cutoffs_; }
   /// 予算切れで -2 を返した Shortest で、手数が下回らないと分かった値(cap - 2 までは詰まなかった)。
@@ -289,7 +277,6 @@ class ExactSolver {
   }
 
   WithinResult WithinBody(Node& n, int cap, int ret_depth) {
-    SetDefaultHorizon(n, cap);
     ++total_reads_;
     ++reads_;
     // 表の領域は 256 読みごとに見る。その間に足す局面は読み 1 回につき数件で、上限を超える量は数十 KiB にとどまる。
@@ -361,30 +348,11 @@ class ExactSolver {
       const Move hint = (it != tt.end()) ? it->second.best_move : MOVE_NONE;
       return WithinOr(n, std::move(moves), hint, f);
     }
-    switch (rule_) {
-      case Rule::kMemo:
-        return WithinMemoAnd(n, moves, f);
-      case Rule::kRetSq:
-        return WithinReturnAnd(n, moves, f);
-      case Rule::kNoDrop:
-        return WithinNoDropAnd(n, moves, f);
-      case Rule::kAirSqValid:
-        break;
-    }
-    // airsqv は非合を除かないので、非合に cap - 1 手で詰まない手があれば詰まない。kNoDrop の不詰はこれだけで
-    // 示すので、airsqv でも不詰である。詰む非合の下の合の分類を読まずに済む。
-    if (no_drop_bound_ != nullptr && !no_drop_bound_->exhausted_) {
-      const auto bound = no_drop_bound_->Within(n, cap);
-      if (!no_drop_bound_->exhausted_ && !bound.ok) {
-        return No(f, bound.min_anc, MOVE_NONE);
-      }
-    }
-    return WithinAnd(n, moves, f);
+    return rule_ == Rule::kMemo ? WithinMemoAnd(n, moves, f) : WithinReturnAnd(n, moves, f);
   }
 
   /// 最短手数。上限まで詰まなければ -1、予算切れなら -2。
   int Shortest(Node& n, int max_cap, int ret_depth = 0) {
-    SetDefaultHorizon(n, max_cap);
     const int start = n.GetNodeType() == NodeType::kOrNode ? 1 : 0;
     for (int cap = start; cap <= max_cap; cap += 2) {
       const auto res = Within(n, cap, ret_depth);
@@ -399,77 +367,12 @@ class ExactSolver {
     return -1;
   }
 
-  /// `len` 手で詰む手順をたどり、玉方の局面だけ airsqv の規則(同じ升のそろえ方と空中の合)で数え直して、
-  /// どの攻方の手を選んでも手数が延びるか。玉方は最も長い応手だけをたどり、その下は今の規則の値のまま数える。
-  /// 最善手の手順を数え切れなければ nullopt。ほかの手を調べる途中で予算が切れれば、最善手の結果を返す。
-  std::optional<bool> LineLengthensUnderAirSq(Node& n, int len) {
-    if (len <= 0) {
-      return false;
-    }
-    if (n.GetNodeType() == NodeType::kOrNode) {
-      const auto r = Within(n, len);
-      if (exhausted_) {
-        return std::nullopt;
-      }
-      if (!r.ok || r.best == MOVE_NONE) {
-        return false;
-      }
-      auto moves = LegalMovesOrdered(n);
-      std::stable_partition(moves.begin(), moves.end(), [&](Move m) { return m == r.best; });
-      for (const Move m : moves) {
-        const bool first = m == r.best;
-        const auto scope = n.DoMoveScoped(m);
-        const auto child = Within(n, len - 1);
-        if (exhausted_) {
-          return first ? std::nullopt : std::optional<bool>{true};
-        }
-        if (!child.ok) {
-          continue;
-        }
-        const auto longer = LineLengthensUnderAirSq(n, len - 1);
-        if (!longer) {
-          return first ? std::nullopt : std::optional<bool>{true};
-        }
-        if (!*longer) {
-          return false;
-        }
-      }
-      return true;
-    }
-    std::vector<RespInfo> infos;
-    int min_anc = kNoAncDep;
-    Bloom bl;
-    if (!ClassifyAnd(n, len, 0, infos, min_anc, bl)) {
-      return exhausted_ ? std::nullopt : std::optional<bool>{true};
-    }
-    int value = 0;
-    Move next = MOVE_NONE;
-    for (const auto& r : infos) {
-      if (r.futile) {
-        continue;
-      }
-      if (r.L < 0 || r.L > len) {
-        return true;
-      }
-      if (r.L > value) {
-        value = r.L;
-        next = r.move;
-      }
-    }
-    if (next == MOVE_NONE) {
-      return false;
-    }
-    const auto scope = n.DoMoveScoped(next);
-    return LineLengthensUnderAirSq(n, value - 1);
-  }
-
   /// 攻方の局面で `cap` 手以内に詰む手を、指し手の順にすべて返す。予算が切れたら、それまでに見つけた手を返す。
   std::vector<Move> MovesWithin(Node& n, int cap) {
     std::vector<Move> found;
     if (n.GetNodeType() != NodeType::kOrNode) {
       return found;
     }
-    SetDefaultHorizon(n, cap);
     const Bloom saved_bloom = path_bloom_;
     path_bloom_ |= BitOf(n.BoardKey());
     const auto restore_bloom = Defer([&] { path_bloom_ = saved_bloom; });
@@ -530,50 +433,20 @@ class ExactSolver {
     return false;
   }
 
-  /// `cap` 手以内に詰む玉方の局面の、airsqv で無駄合になる応手。読み切れないか詰まなければ nullopt。
-  std::optional<std::vector<Move>> FutileReplies(Node& n, int cap) {
-    SetDefaultHorizon(n, cap);
-    std::vector<RespInfo> infos;
-    int min_anc = kNoAncDep;
-    Bloom bl;
-    if (!ClassifyAnd(n, cap, 0, infos, min_anc, bl) || exhausted_ || cutoffs_ != 0) {
-      return std::nullopt;
-    }
-    std::vector<Move> futile;
-    for (const auto& r : infos) {
-      if (r.futile) {
-        futile.push_back(r.move);
-      }
-    }
-    return futile;
-  }
-
   // 空中の合: 玉から2升以上離れ、玉方の利きが無い升の打合。
   static bool IsAirDrop(const Node& n, Move d, int& delta) {
     delta = std::max(1, detail::InterpositionDistanceFromKing(n, d).value_or(1));
     return delta >= 2 && !detail::HasUnpinnedDefenderEffectTo(n, to_sq(d));
   }
 
-  /// 無効合の判定で T(P) を探す地平(根からの手数)。kMemo の既定の 0 では T(P) を L(d)-2 手までしか探さない。
-  /// kAirSqValid の既定は最初に読む局面の上限までで、exact_memo_probe.cpp の既定(--max-cap)に合わせる。
-  void SetCaptureMateHorizon(int horizon) { capture_mate_horizon_ = horizon; }
-
-  /// 取った局面 `p` から取り駒を返した局面 `returned` の最短手数。地平は `p` の深さから数える。
-  int ShortestReturned(const Node& p, Node& returned, int max_cap, int ret_depth) {
-    const ReturnDepthScope depth_scope{*this, p};
-    return Shortest(returned, max_cap, ret_depth);
-  }
-
-  // 定義は T(P) に上限を置かない。最短の続きに捕獲が無い合(T(P) > L(d)-2)も無効合になりうるので、
-  // L(d)-2 ではなく根からの地平まで探し、それを超える捕獲は詰まないとみなす。地平を局面ごとの固定の手数に
-  // すると、T(P) の探索の中の合でまた同じ手数を読み、入れ子が際限なく深くなる。
+  // 旧メモ定義(kMemo)の無効合の判定。T(P) は L(d)-2 手までしか探さない。
   bool IsDropInvalidGeneral(Node& n, Move d, int max_l_cap, int& min_anc, int ret_depth = 0) {
     if (ret_depth > 8) {
       ++cutoffs_;
       return false;
     }
     const auto d_scope = n.DoMoveScoped(d);
-    const int tp_cap = std::max(max_l_cap - 2, capture_mate_horizon_ - EffectiveDepth(n));
+    const int tp_cap = max_l_cap - 2;
     // 同じ AND 局面は cap を変えて何度も分類し直すので、同じ合の判定を繰り返す。経路に依らない結果だけを残し、
     // TT の詰みと同じく、依存した局面(bloom)が今の経路と重なれば計算し直す。
     const InvKey ikey{MakeKey(n), tp_cap, EffectiveDepth(n), ret_depth};
@@ -698,14 +571,6 @@ class ExactSolver {
   };
   int EffectiveDepth(const Node& n) const { return static_cast<int>(n.GetDepth()) + depth_offset_; }
 
-  // kAirSqValid の同じ升の判定は、L(d)-2 手より先に捕獲の詰みがある無効合を有効合と誤ると、手数が 2 手延びる
-  // (short1000 rank 36)。表の結果が地平に依るので、地平は最初の読みで決めて変えない。
-  void SetDefaultHorizon(const Node& n, int cap) {
-    if (capture_mate_horizon_ == 0 && rule_ == Rule::kAirSqValid) {
-      capture_mate_horizon_ = EffectiveDepth(n) + cap;
-    }
-  }
-
   struct Frame {
     TtKey key;
     Bloom self_bit;
@@ -760,7 +625,7 @@ class ExactSolver {
       const auto scope = n.DoMoveScoped(m);
       // 返却則の cap 0 の玉方の局面は、合以外の応手があれば詰まない(WithinReturnAnd)。根の返却則の読みの 7 割が
       // この子の読みだった(v6 unsound rank 3733)ので、子を読まずに決める。
-      if (f.cap == 1 && rule_ == Rule::kRetSq && HasNonDropReply(n)) {
+      if (f.cap == 1 && rule_ == Rule::kRetSq && product_prunes_ && HasNonDropReply(n)) {
         continue;
       }
       const auto child = Within(n, f.cap - 1, f.ret_depth);
@@ -905,25 +770,6 @@ class ExactSolver {
     return No(f, min_anc, long_drops.front());
   }
 
-  WithinResult WithinNoDropAnd(Node& n, const std::vector<Move>& moves, const Frame& f) {
-    Bloom union_bl = f.self_bit;
-    for (const Move e : moves) {
-      if (is_drop(e) && IsInterposition(n, e)) {
-        continue;
-      }
-      const auto scope = n.DoMoveScoped(e);
-      const auto child = Within(n, f.cap - 1, f.ret_depth);
-      if (exhausted_) {
-        return kExhausted;
-      }
-      if (!child.ok) {
-        return No(f, child.min_anc, e);
-      }
-      union_bl |= child.bloom;
-    }
-    return Yes(f, moves.front(), union_bl);
-  }
-
   /// 合駒以外の受けのうち、ちょうど cap 手かかるものがあるか。
   bool NonDropReachesCap(Node& n, const std::vector<Move>& non_drops, const Frame& f, int& min_anc) {
     for (const Move e : non_drops) {
@@ -1021,516 +867,6 @@ class ExactSolver {
       }
     }
     return false;
-  }
-
-  struct RespInfo {
-    Move move{MOVE_NONE};
-    bool block{false};
-    int delta{1};
-    int L{-1};
-    bool cand{false};
-    bool futile{false};
-    bool air{false};
-  };
-
-  // n で e を指した後の L = 1 + T を [2, hi] で求める。hi を超えれば -1、打ち切りなら -2。
-  int ExactL(Node& n, Move e, int hi, int ret_depth, int& min_anc, Bloom& bl) {
-    const auto scope = n.DoMoveScoped(e);
-    for (int l = 2; l <= hi; l += 2) {
-      const auto r = Within(n, l - 1, ret_depth);
-      if (exhausted_) {
-        return -2;
-      }
-      min_anc = std::min(min_anc, r.min_anc);
-      if (r.ok) {
-        bl |= r.bloom;
-        return l;
-      }
-    }
-    return -1;
-  }
-
-  // 全応手の L と無駄合を求める。L は cap + 2 まで求め、超えた合は L = -1(長い)とする。無駄合でない応手に
-  // L < 0 か L > cap があれば値は cap を超える。M と A はどちらも cap 以下でなければ値が cap を超えるので、
-  // 無駄合のしきい値は cap + 2 以下になり、L を cap + 2 より先まで求める必要は無い。
-  bool ClassifyAnd(Node& n, int cap, int ret_depth, std::vector<RespInfo>& out, int& min_anc, Bloom& bl) {
-    out.clear();
-    for (const Move e : LegalMovesOrdered(n)) {
-      RespInfo r;
-      r.move = e;
-      r.block = is_drop(e) && IsInterposition(n, e);
-      if (r.block) {
-        r.air = IsAirDrop(n, e, r.delta);
-      }
-      r.L = ExactL(n, e, r.block ? cap + 2 : cap, ret_depth, min_anc, bl);
-      if (r.L == -2 || (r.L < 0 && !r.block)) {
-        return false;
-      }
-      out.push_back(r);
-    }
-    // 升に無効合があれば長い合も有効合なら升の L に下げるので、長い合の判定も要る。
-    for (auto& r : out) {
-      if (!r.block) {
-        continue;
-      }
-      int dep = kNoAncDep;
-      r.cand = IsDropInvalidGeneral(n, r.move, r.L < 0 ? cap + 2 : r.L, dep, ret_depth);
-      if (exhausted_) {
-        return false;
-      }
-      min_anc = std::min(min_anc, dep);
-    }
-    std::array<int, SQ_NB> sq_l;
-    sq_l.fill(-1);
-    for (const auto& r : out) {
-      const Square sq = to_sq(r.move);
-      if (r.block && r.cand && r.L >= 0 && (sq_l[sq] < 0 || r.L < sq_l[sq])) {
-        sq_l[sq] = r.L;
-      }
-    }
-    for (auto& r : out) {
-      if (r.block && sq_l[to_sq(r.move)] >= 0) {
-        r.L = r.cand ? r.L : sq_l[to_sq(r.move)];
-        r.cand = true;
-      }
-    }
-    int m = 0;
-    for (const auto& r : out) {
-      if (!r.cand && !r.air) {
-        m = std::max(m, r.L);
-      }
-    }
-    for (auto& r : out) {
-      r.futile = r.cand && !r.air && r.L >= 0 && r.L <= m + 2;
-    }
-    int a = 0;
-    for (const auto& r : out) {
-      if (r.block && r.delta == 1 && !r.futile) {
-        a = std::max(a, r.L);
-      }
-    }
-    for (auto& r : out) {
-      if (r.air) {
-        r.futile = r.L >= 0 && r.L <= std::max(m, a) + 2;
-      }
-    }
-    // 空中の合の規則は無駄合を足すだけにする。除かれずに残った空中の有効合も M に入れて、無効合を比べ直す。
-    int m2 = m;
-    for (const auto& r : out) {
-      if (r.air && !r.cand && !r.futile) {
-        m2 = std::max(m2, r.L);
-      }
-    }
-    for (auto& r : out) {
-      if (r.cand && !r.futile && r.L >= 0 && r.L <= m2 + 2) {
-        r.futile = true;
-      }
-    }
-    return true;
-  }
-
-  /// airsqv 規則の AND 局面を読む間の、合の手数と無効合の判定の控え。
-  struct AndScope {
-    AndScope(Node& node, const std::vector<Move>& responses, const Frame& frame)
-        : n{node}, moves{responses}, f{frame}, union_bl{frame.self_bit} {
-      sq_inv_l.fill(-1);
-    }
-    bool IsLong(Move d) const { return std::find(long_drops.begin(), long_drops.end(), d) != long_drops.end(); }
-
-    Node& n;
-    const std::vector<Move>& moves;
-    const Frame& f;
-    int min_anc{kNoAncDep};
-    Bloom union_bl;
-    std::vector<Move> drops;
-    std::vector<Move> long_drops;
-    std::vector<std::pair<Move, int>> l_cache;
-    std::vector<std::pair<Move, bool>> inv_cache;
-    /// 升ごとの無効合の L の最小。-1 は未計算、-3 は無効合が無い、-2 は打切。
-    std::array<int, SQ_NB> sq_inv_l{};
-  };
-
-  // airsqv 規則(--rule airsqv)の AND 局面。
-  // 規則は応手を除くか、升の打合の L を同じ升の無効合の L にそろえるだけなので、値は全応手の L の最大を超えない。
-  // 全応手が cap 以内で詰めば分類を省ける。非合は除かれないので、cap を超えれば値も cap を超える。
-  WithinResult WithinAnd(Node& n, const std::vector<Move>& moves, const Frame& f) {
-    AndScope s{n, moves, f};
-    if (const auto r = ReadAndChildren(s)) {
-      return *r;
-    }
-    bool need_m = false;
-    bool need_ma = false;
-    if (const auto r = ReadLongDrops(s, need_m, need_ma)) {
-      return *r;
-    }
-    // 長い合が無駄合になる条件は M >= cap(または max(M, A) >= cap)。候補が無くても M = 0 なので、cap <= 0
-    // なら成り立つ。
-    bool witness = (!need_m && !need_ma) || f.cap <= 0;
-    if (!witness) {
-      const auto w = NonDropReachesCapAirSq(s);
-      if (!w) {
-        return kExhausted;
-      }
-      witness = *w;
-    }
-    bool adj_inv_at_cap = false;
-    if (!witness) {
-      const auto w = GroundDropReachesCapAirSq(s, adj_inv_at_cap);
-      if (!w) {
-        return kExhausted;
-      }
-      witness = *w;
-    }
-    if (!witness) {
-      if (const auto r = ReadAirValidDropAtCap(s)) {
-        return *r;
-      }
-    }
-    if (!witness && !need_m && adj_inv_at_cap) {
-      const auto m_high = MIsAboveCapMinus4(s);
-      if (!m_high) {
-        return kExhausted;
-      }
-      witness = !*m_high;
-    }
-    if (!witness) {
-      return FailAnd(s, s.long_drops.front());
-    }
-    return Yes(f, moves.front(), s.union_bl);
-  }
-
-  WithinResult FailAnd(const AndScope& s, Move m) { return exhausted_ ? kExhausted : No(s.f, s.min_anc, m); }
-
-  /// 非合と合を cap 手で読み、cap 手で詰まない合を long_drops に集める。続きを読むときは nullopt。
-  std::optional<WithinResult> ReadAndChildren(AndScope& s) {
-    for (const Move e : s.moves) {
-      if (is_drop(e) && IsInterposition(s.n, e)) {
-        if (s.drops.empty()) {
-          s.drops.reserve(s.moves.size());
-        }
-        s.drops.push_back(e);
-        continue;
-      }
-      const auto scope = s.n.DoMoveScoped(e);
-      const auto child = Within(s.n, s.f.cap - 1, s.f.ret_depth);
-      if (exhausted_) {
-        return kExhausted;
-      }
-      s.min_anc = std::min(s.min_anc, child.min_anc);
-      if (!child.ok) {
-        return FailAnd(s, e);
-      }
-      s.union_bl |= child.bloom;
-    }
-    for (const Move d : s.drops) {
-      const auto scope = s.n.DoMoveScoped(d);
-      const auto child = Within(s.n, s.f.cap - 1, s.f.ret_depth);
-      if (exhausted_) {
-        return kExhausted;
-      }
-      s.min_anc = std::min(s.min_anc, child.min_anc);
-      if (child.ok) {
-        s.union_bl |= child.bloom;
-      } else {
-        if (s.long_drops.empty()) {
-          s.long_drops.reserve(s.drops.size());
-        }
-        s.long_drops.push_back(d);
-      }
-    }
-    if (s.long_drops.empty()) {
-      return Yes(s.f, s.moves.front(), s.union_bl);
-    }
-    return std::nullopt;
-  }
-
-  /// 長い合(L > cap)ごとに、無駄合になるための M(または max(M, A))の条件を決める。続きを読むときは nullopt。
-  std::optional<WithinResult> ReadLongDrops(AndScope& s, bool& need_m, bool& need_ma) {
-    for (const Move d : s.long_drops) {
-      int delta = 1;
-      const bool air = IsAirDrop(s.n, d, delta);
-      const int l_sq = AndSquareInvalidL(s, to_sq(d));
-      if (l_sq == -2) {
-        return kExhausted;
-      }
-      if (l_sq >= 0) {
-        const int l_rule = AndAlignedL(s, d, l_sq);
-        if (l_rule == -2) {
-          return kExhausted;
-        }
-        if (l_rule >= 0 && l_rule <= s.f.cap) {
-          continue;
-        }
-        if (l_rule < 0) {
-          return FailAnd(s, d);
-        }
-        (air ? need_ma : need_m) = true;
-        continue;
-      }
-      // 升に無効合が無いので、空中でない合は有効合で除かれない。空中の合は L <= max(M, A) + 2 なら無駄合。
-      if (!air) {
-        return FailAnd(s, d);
-      }
-      const auto scope = s.n.DoMoveScoped(d);
-      const auto r = Within(s.n, s.f.cap + 1, s.f.ret_depth);
-      if (exhausted_) {
-        return kExhausted;
-      }
-      s.min_anc = std::min(s.min_anc, r.min_anc);
-      if (!r.ok) {
-        return FailAnd(s, d);
-      }
-      s.union_bl |= r.bloom;
-      need_ma = true;
-    }
-    return std::nullopt;
-  }
-
-  /// 非合に L == cap があれば M >= cap。打切は nullopt。
-  std::optional<bool> NonDropReachesCapAirSq(AndScope& s) {
-    for (const Move e : s.moves) {
-      if (is_drop(e) && IsInterposition(s.n, e)) {
-        continue;
-      }
-      if (s.f.cap == 2) {
-        return true;
-      }
-      const auto scope = s.n.DoMoveScoped(e);
-      const auto r = Within(s.n, s.f.cap - 3, s.f.ret_depth);
-      if (exhausted_) {
-        return std::nullopt;
-      }
-      s.min_anc = std::min(s.min_anc, r.min_anc);
-      if (!r.ok) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /// L == cap の空中でない打合を見る。升に無効合が無い有効合なら M >= cap。打切は nullopt。
-  /// max(M, A) だけが要るときは、玉の隣の無効合で L == cap のものも、M <= cap - 4 なら無駄合でないので A >= cap。
-  std::optional<bool> GroundDropReachesCapAirSq(AndScope& s, bool& adj_inv_at_cap) {
-    const int cap = s.f.cap;
-    for (const Move d : s.drops) {
-      int delta = 1;
-      if (IsAirDrop(s.n, d, delta) || s.IsLong(d)) {
-        continue;
-      }
-      const int reaches = AndDropReaches(s, d, cap);
-      if (reaches < 0) {
-        return std::nullopt;
-      }
-      if (reaches == 0) {
-        continue;
-      }
-      int l_rule = cap;
-      const int c = AndDropCand(s, d, cap, l_rule);
-      if (c == -2) {
-        return std::nullopt;
-      }
-      if (c == 0) {
-        return true;
-      }
-      if (delta == 1 && l_rule == cap) {
-        adj_inv_at_cap = true;
-      }
-    }
-    return false;
-  }
-
-  /// L == cap の空中の有効合が残れば M を上げうる。まれなので、そのときは全応手を分類して決める。
-  /// 該当する合が無ければ nullopt。
-  std::optional<WithinResult> ReadAirValidDropAtCap(AndScope& s) {
-    const int cap = s.f.cap;
-    bool air_valid_at_cap = false;
-    for (const Move d : s.drops) {
-      int delta = 1;
-      if (!IsAirDrop(s.n, d, delta) || s.IsLong(d)) {
-        continue;
-      }
-      const int reaches = AndDropReaches(s, d, cap);
-      if (reaches < 0) {
-        return kExhausted;
-      }
-      if (reaches == 0) {
-        continue;
-      }
-      int l_rule = cap;
-      const int c = AndDropCand(s, d, cap, l_rule);
-      if (c == -2) {
-        return kExhausted;
-      }
-      if (c == 0) {
-        air_valid_at_cap = true;
-        break;
-      }
-    }
-    if (!air_valid_at_cap) {
-      return std::nullopt;
-    }
-    std::vector<RespInfo> infos;
-    if (!ClassifyAnd(s.n, cap, s.f.ret_depth, infos, s.min_anc, s.union_bl)) {
-      return FailAnd(s, s.long_drops.front());
-    }
-    for (const auto& r : infos) {
-      if (!r.futile && (r.L < 0 || r.L > cap)) {
-        return FailAnd(s, r.move);
-      }
-    }
-    return Yes(s.f, s.moves.front(), s.union_bl);
-  }
-
-  /// M > cap - 4 か。M に入るのは非合と、空中でない有効合。候補が無ければ M = 0 なので、cap < 4 では成り立つ。
-  /// 打切は nullopt。
-  std::optional<bool> MIsAboveCapMinus4(AndScope& s) {
-    const int cap = s.f.cap;
-    bool m_high =
-        cap < 4 ||
-        (cap == 4 &&
-         std::any_of(s.moves.begin(), s.moves.end(), [&](Move e) { return !(is_drop(e) && IsInterposition(s.n, e)); }));
-    for (const Move e : s.moves) {
-      if (m_high) {
-        break;
-      }
-      if (is_drop(e) && IsInterposition(s.n, e)) {
-        continue;
-      }
-      const auto scope = s.n.DoMoveScoped(e);
-      const auto r = Within(s.n, cap - 5, s.f.ret_depth);
-      if (exhausted_) {
-        return std::nullopt;
-      }
-      s.min_anc = std::min(s.min_anc, r.min_anc);
-      m_high = !r.ok;
-    }
-    for (const Move d : s.drops) {
-      if (m_high || cap - 2 < 2) {
-        break;
-      }
-      int delta = 1;
-      if (IsAirDrop(s.n, d, delta) || s.IsLong(d)) {
-        continue;
-      }
-      const int reaches = AndDropReaches(s, d, cap - 2);
-      if (reaches < 0) {
-        return std::nullopt;
-      }
-      if (reaches == 0) {
-        continue;
-      }
-      int l_rule = cap - 2;
-      const int c = AndDropCand(s, d, cap - 2, l_rule);
-      if (c == -2) {
-        return std::nullopt;
-      }
-      m_high = c == 0;
-    }
-    return m_high;
-  }
-
-  int AndDropL(AndScope& s, Move d) {
-    for (const auto& [m, L] : s.l_cache) {
-      if (m == d) {
-        return L;
-      }
-    }
-    const int L = ExactL(s.n, d, s.f.cap + 2, s.f.ret_depth, s.min_anc, s.union_bl);
-    if (L != -2) {
-      s.l_cache.emplace_back(d, L);
-    }
-    return L;
-  }
-
-  /// 打合 d が無効合か。-2 打切。
-  int AndDropInvalid(AndScope& s, Move d, int L) {
-    for (const auto& [m, inv] : s.inv_cache) {
-      if (m == d) {
-        return inv ? 1 : 0;
-      }
-    }
-    int dep = kNoAncDep;
-    const bool inv = IsDropInvalidGeneral(s.n, d, L < 0 ? s.f.cap + 2 : L, dep, s.f.ret_depth);
-    if (exhausted_) {
-      return -2;
-    }
-    s.min_anc = std::min(s.min_anc, dep);
-    s.inv_cache.emplace_back(d, inv);
-    return inv ? 1 : 0;
-  }
-
-  int AndSquareInvalidL(AndScope& s, Square sq) {
-    if (s.sq_inv_l[sq] != -1) {
-      return s.sq_inv_l[sq];
-    }
-    std::vector<std::pair<int, Move>> ls;
-    for (const Move d : s.drops) {
-      if (to_sq(d) != sq) {
-        continue;
-      }
-      const int L = AndDropL(s, d);
-      if (L == -2) {
-        return -2;
-      }
-      if (L >= 0) {
-        ls.emplace_back(L, d);
-      }
-    }
-    std::stable_sort(ls.begin(), ls.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
-    s.sq_inv_l[sq] = -3;
-    for (const auto& [L, d] : ls) {
-      const int inv = AndDropInvalid(s, d, L);
-      if (inv < 0) {
-        return -2;
-      }
-      if (inv == 1) {
-        s.sq_inv_l[sq] = L;
-        break;
-      }
-    }
-    return s.sq_inv_l[sq];
-  }
-
-  /// 升に無効合(L の最小 l_sq)がある打合 d は無効合とみなす。規則の L を返す。有効合なら l_sq、無効合なら自分の
-  /// L(駒の盤上の働きの差を数える)。-2 打切。l_sq 以下の L は無効合でも有効合でも l_sq にそろう。
-  int AndAlignedL(AndScope& s, Move d, int l_sq) {
-    const int own_l = AndDropL(s, d);
-    if (own_l == -2 || (own_l >= 0 && own_l <= l_sq)) {
-      return own_l == -2 ? -2 : l_sq;
-    }
-    const int own_inv = AndDropInvalid(s, d, own_l);
-    if (own_inv < 0) {
-      return -2;
-    }
-    return own_inv == 1 ? own_l : l_sq;
-  }
-
-  /// 打合 d が l 手より短く詰まないか。-2 打切、0 短く詰む、1 l 手かかる。
-  int AndDropReaches(AndScope& s, Move d, int l) {
-    if (l <= 2) {
-      return 1;
-    }
-    const auto scope = s.n.DoMoveScoped(d);
-    const auto r = Within(s.n, l - 3, s.f.ret_depth);
-    if (exhausted_) {
-      return -2;
-    }
-    s.min_anc = std::min(s.min_anc, r.min_anc);
-    return r.ok ? 0 : 1;
-  }
-
-  /// 打合 d の規則の上の扱い。-2 打切、0 有効合(M に入る)、1 無効合。l_rule に規則の L を返す。
-  int AndDropCand(AndScope& s, Move d, int raw_l, int& l_rule) {
-    l_rule = raw_l;
-    const int l_sq = AndSquareInvalidL(s, to_sq(d));
-    if (l_sq == -2) {
-      return -2;
-    }
-    if (l_sq < 0) {
-      return 0;
-    }
-    l_rule = AndAlignedL(s, d, l_sq);
-    return l_rule == -2 ? -2 : 1;
   }
 
   static constexpr std::size_t kNoCycle = std::numeric_limits<std::size_t>::max();
@@ -1636,60 +972,6 @@ class ExactSolver {
   }
 
  public:
-  // 返却則の判定に使う応手ごとの値。L は上限まで(超えれば上限 + 2)、r は cap まで(超えれば cap + 2)。
-  // cap 以下かを問うだけなら、この打ち切った値で定義どおりに計算した答えは正しい(超えた値どうしの比較が
-  // 答えを変えるのは、どちらにしても cap を超える応手が残るときだけである)。
-  struct RetResp {
-    Move move;
-    bool drop;
-    bool air;
-    bool adjacent;
-    int L;
-    int r;
-    bool inv{false};
-    bool futile{false};
-  };
-
-  /// 返却則の定義どおりに無効合と無駄合の印を付け、残る応手の L の最大を返す。
-  static int ReturnRuleValue(std::vector<RetResp>& rs) {
-    for (auto& x : rs) {
-      x.inv = false;
-      for (const auto& o : rs) {
-        x.inv = x.inv || (x.drop && o.drop && to_sq(o.move) == to_sq(x.move) && o.L > o.r);
-      }
-    }
-    int m = 0;
-    for (const auto& x : rs) {
-      if (!x.inv && !x.air) {
-        m = std::max(m, x.L);
-      }
-    }
-    int a = 0;
-    for (auto& x : rs) {
-      x.futile = x.inv && x.r <= m;
-      if (x.drop && x.adjacent && !x.futile) {
-        a = std::max(a, x.L);
-      }
-    }
-    int m2 = m;
-    for (auto& x : rs) {
-      if (x.air) {
-        x.futile = x.futile || x.L <= std::max(m, a) + 2 || (x.inv && x.r <= std::max(m, a));
-        if (!x.futile && !x.inv) {
-          m2 = std::max(m2, x.L);
-        }
-      }
-    }
-    int v = 0;
-    for (auto& x : rs) {
-      x.futile = x.futile || (x.inv && x.r <= m2);
-      if (!x.futile) {
-        v = std::max(v, x.L);
-      }
-    }
-    return v;
-  }
-
   // 玉方の局面 n の応手ごとに、打ち切った L(l_max まで、超えれば l_max + 2)と r を求める。空中の合でない応手は
   // ground_l_max までで打ち切る。false なら打ち切り(exhausted_)。
   bool CollectReturnValues(Node& n,
@@ -1711,7 +993,7 @@ class ExactSolver {
         x.air = IsAirDrop(n, e, delta);
         x.adjacent = delta == 1;
       }
-      x.L = (x.air ? l_max : ground_l_max) + 2;
+      x.L = (x.air || !product_prunes_ ? l_max : ground_l_max) + 2;
       {
         const auto scope = n.DoMoveScoped(e);
         for (int l = 2; l < x.L; l += 2) {
@@ -1800,7 +1082,7 @@ class ExactSolver {
     }
     // 合以外の応手がある cap 0 の局面は、子を読まずに詰まないと決める。根の返却則の読みの約 4 割がこの子の読みだった
     // (v6 unsound rank 2201)。表に残しても引くのに 1 読みかかるので残さない。残すと表の容量で読みが尽きやすくなる。
-    if (cap <= 0 && !non_drops.empty()) {
+    if (product_prunes_ && cap <= 0 && !non_drops.empty()) {
       return {false, kNoAncDep, non_drops.front(), {}};
     }
     // 合以外の応手は無駄合にならないので、どれかが cap を超えれば値も超える。
@@ -1964,7 +1246,7 @@ class ExactSolver {
     }
   };
 
-  ExactSolver* no_drop_bound_{nullptr};
+  bool product_prunes_{true};
   std::uint64_t budget_{0};
   Clock::time_point deadline_;
   std::uint64_t reads_{0};
@@ -1976,7 +1258,6 @@ class ExactSolver {
   std::uint64_t cutoffs_{0};
   int shortest_floor_{0};
   Rule rule_;
-  int capture_mate_horizon_{0};
   int depth_offset_{0};
   std::function<void()> progress_;
   std::function<bool(std::uint64_t)> stop_check_;

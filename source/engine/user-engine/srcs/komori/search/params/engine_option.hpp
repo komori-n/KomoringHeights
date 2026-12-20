@@ -70,6 +70,8 @@ struct EngineOption {  // NOLINT(cppcoreguidelines-pro-type-member-init)
   bool enable_pv_certified_repair{true};
   /// 証明の直後に根を返却則の厳密探索で読み、読み切れた最短手順を構築の前に採る（JSON `root_retsq_line`）
   bool enable_root_retsq_line{true};
+  /// 根の返却則の読みを切ったとき、根の PV の改善の前に短い証明を探す。構築と改善の経路を確かめる検査だけが切る
+  bool enable_improvement_proof_without_read{true};
   bool root_is_and_node_if_checked;
   DiagnosticSettings diag;
   // NOLINTEND(misc-non-private-member-variables-in-classes)

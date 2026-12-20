@@ -40,7 +40,8 @@ FAILED_PV_SETTINGS = {
 PV_QUALITY = re.compile(
     r"kh_pv_quality exit=(?P<exit>[a-z_]+) origin=(?P<origin>resolve_mate|repair_walk|fallback|root_retsq_line|none) repair_budget_hit=(?P<budget>nodes|calls|none) "
     r"unused=(?P<unused>\d+|unknown) terminal=(?P<terminal>[a-z_]+) "
-    r"rolled_back=(?P<rolled_back>\d+) session_exits=(?P<session_exits>[a-z_]+(?:,[a-z_]+)*)"
+    r"rolled_back=(?P<rolled_back>\d+) session_exits=(?P<session_exits>[a-z_]+(?:,[a-z_]+)*) "
+    r"stopped=(?P<stopped>none|search|pv_budget)"
 )
 
 

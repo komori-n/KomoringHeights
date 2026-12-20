@@ -132,6 +132,43 @@ TEST_F(PvWorkBudgetTest, TotalNodeBudgetStaysFixedAcrossNestedScopesAndWorkAdjus
   EXPECT_FALSE(PvWorkBudget::TotalActive());
 }
 
+// 総枠を広げるのは EnsureTotalRemaining だけで、診断設定で総枠を明示したときは広げない。
+TEST_F(PvWorkBudgetTest, EnsureTotalRemainingWidensOnlyUnsuppliedTotalLimit) {
+  {
+    PvWorkBudget::TotalScope total{1000, 100};
+    PvWorkBudget::Scope work{1000, "pv_nodes=50"};
+    PvWorkBudget::EnsureTotalRemaining(1090, 500);
+    EXPECT_EQ(PvWorkBudget::TotalRemaining(1090), 500U);
+    PvWorkBudget::EnsureTotalRemaining(1090, 20);
+    EXPECT_EQ(PvWorkBudget::TotalRemaining(1090), 500U);
+  }
+  {
+    PvWorkBudget::TotalScope total{1000, 100};
+    PvWorkBudget::Scope work{1000, "pv_total_nodes=100"};
+    PvWorkBudget::EnsureTotalRemaining(1090, 500);
+    EXPECT_EQ(PvWorkBudget::TotalRemaining(1090), 10U);
+  }
+}
+
+TEST_F(PvWorkBudgetTest, TotalReserveScopeHoldsBackTailUntilReleased) {
+  {
+    PvWorkBudget::TotalReserveScope no_total{30};
+  }
+  EXPECT_FALSE(PvWorkBudget::TotalActive());
+  PvWorkBudget::TotalScope total{1000, 100};
+  {
+    PvWorkBudget::TotalReserveScope reserve{30};
+    EXPECT_EQ(PvWorkBudget::TotalLimit(), 70U);
+    EXPECT_TRUE(PvWorkBudget::TotalExhausted(1070));
+  }
+  EXPECT_EQ(PvWorkBudget::TotalRemaining(1070), 30U);
+  {
+    PvWorkBudget::TotalReserveScope reserve{500};
+    EXPECT_EQ(PvWorkBudget::TotalLimit(), 0U);
+  }
+  EXPECT_EQ(PvWorkBudget::TotalLimit(), 100U);
+}
+
 TEST_F(PvWorkBudgetTest, AbsoluteNodeEndSaturatesInsteadOfWrapping) {
   constexpr auto max = std::numeric_limits<std::uint64_t>::max();
   EXPECT_EQ(PvWorkBudget::End(100, 20), 120U);

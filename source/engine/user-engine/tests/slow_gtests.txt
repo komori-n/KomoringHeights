@@ -61,3 +61,6 @@ MemoExactSolverTest.RetSqRootReadSkipsChildOfCapZeroNonDropReply
 MateLengthOracle.KhMatchesExactMemoProbeOnShortProblems
 
 MateLengthOracle.CaptureDependentDropsReturnToMemoPliesRank768
+
+# 製品の solver、probe、参照実装の突き合わせ(Makefile が probe と参照実装を build して環境変数で渡す)。
+SolverCrossCheckTest.*

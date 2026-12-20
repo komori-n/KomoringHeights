@@ -251,8 +251,7 @@ class PvCorePort : public PvTtStore {
                                             SearchThresholds thresholds,
                                             PvConstructionSession& session,
                                             std::uint64_t node_limit) = 0;
-  virtual memo_exact::ExactSolver MakeMemoExactSolver(std::uint64_t read_limit,
-                                                      memo_exact::Rule rule = memo_exact::Rule::kAirSqValid) = 0;
+  virtual memo_exact::ExactSolver MakeMemoExactSolver(std::uint64_t read_limit, memo_exact::Rule rule) = 0;
   /// 専有の TT `tt` で読む、設定を引き継いだ別の探索本体を作る。
   virtual std::unique_ptr<PvCorePort> MakePrivateCore(tt::TranspositionTable& tt, RootMoves& root_moves) const = 0;
 

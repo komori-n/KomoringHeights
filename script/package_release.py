@@ -24,7 +24,7 @@ LICENSE_PATH = ROOT / "Copying.txt"
 BRAND = ROOT / "assets/brand"
 # zip 内の名前 -> 元のファイル。ロゴ類は MIT・GPLv3 の対象外で、assets/brand/LICENSE に従う。
 BRAND_ENTRIES = {
-    "eval/banner.png": BRAND / "banner-640x360.png",
+    "banner.png": BRAND / "banner-640x360.png",
     "KomoringHeights.ico": BRAND / "icon.ico",
     "LICENSE-brand.txt": BRAND / "LICENSE",
 }

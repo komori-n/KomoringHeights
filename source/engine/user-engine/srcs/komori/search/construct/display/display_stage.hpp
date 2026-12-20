@@ -11,6 +11,7 @@
 
 #include "komori/search/construct/interposition/interposition_stage.hpp"
 #include "komori/search/construct/port/pv_core_port.hpp"
+#include "komori/search/construct/port/retsq_oracle.hpp"
 #include "komori/search/pv/memo_exact_solver.hpp"
 #include "komori/search/pv/types/fwd.hpp"
 #include "komori/search/pv/types/request_and_value.hpp"
@@ -116,7 +117,7 @@ class DisplayStage {
   InterpositionStage& interposition_;
   bool enable_pv_length_first_{true};
   /// 根の返却則の読みで短い詰みを見つけた探索器。続く根の強制表示が表を引き継ぎ、強制表示の後に捨てる。
-  std::optional<memo_exact::ExactSolver> retsq_root_solver_;
+  std::optional<RetSqOracle> retsq_root_solver_;
   /// メモ定義の打合の判定で手順を作り直している間か。保持した完成証拠は通常の打合の判定で作ったものなので使わない。
 };
 }  // namespace komori::search

@@ -50,7 +50,7 @@ class PackageReleaseTest(unittest.TestCase):
 
     def test_with_brand_adds_logos_to_every_zip(self):
         names, contents, mode, brand = self.package(with_brand=True)
-        logos = ["eval/banner.png", "KomoringHeights.ico", "LICENSE-brand.txt"]
+        logos = ["banner.png", "KomoringHeights.ico", "LICENSE-brand.txt"]
         self.assertEqual(
             contents,
             {
