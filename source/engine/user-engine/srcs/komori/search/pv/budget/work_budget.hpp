@@ -253,7 +253,7 @@ class PvWorkBudget {
     return Active() && nodes >= Current()->start_ ? nodes - Current()->start_ : 0;
   }
   /// 初回構築の後に pv_nodes の残りが count 未満なら、nodes の時点から count が残るよう pv_nodes を広げる。
-  /// fallback の手順を初期の完成 PV として改善するときだけ使う。最外 scope がないとき、
+  /// 修復か fallback の手順を初期の完成 PV として使うときだけ呼ぶ。最外 scope がないとき、
   /// および診断設定で pv_nodes を明示したときは何もしない。
   static void EnsureRemaining(std::uint64_t nodes, std::uint64_t count) {
     auto* scope = Current();

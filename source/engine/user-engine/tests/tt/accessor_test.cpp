@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <mutex>
 #include <numeric>
@@ -15,54 +16,6 @@
 namespace komori::tt {
 using detail::GetEntryToInsert;
 namespace {
-class CircularEntryPointerTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    auto begin = vals_.data();
-    auto back = vals_.data() + (vals_.size() - 1);
-    auto end = vals_.data() + vals_.size();
-    p_begin_ = CircularEntryPointer{begin, begin, end};
-    p_begin_plus_1_ = CircularEntryPointer{begin + 1, begin, end};
-    p_back_minus_1_ = CircularEntryPointer{back - 1, begin, end};
-    p_back_ = CircularEntryPointer{back, begin, end};
-  }
-
-  std::array<Entry, 10> vals_;
-  CircularEntryPointer p_begin_;
-  CircularEntryPointer p_begin_plus_1_;
-  CircularEntryPointer p_back_minus_1_;
-  CircularEntryPointer p_back_;
-};
-}  // namespace
-
-TEST_F(CircularEntryPointerTest, Increment) {
-  EXPECT_EQ(&*(++p_begin_), &*p_begin_plus_1_);
-  --p_begin_;
-  EXPECT_EQ(&*(++p_back_minus_1_), &*p_back_);
-  --p_back_minus_1_;
-  EXPECT_EQ(&*(++p_back_), &*p_begin_);
-}
-
-TEST_F(CircularEntryPointerTest, Decrement) {
-  EXPECT_EQ(&*(--p_begin_), &*p_back_);
-  ++p_begin_;
-  EXPECT_EQ(&*(--p_begin_plus_1_), &*p_begin_);
-  EXPECT_EQ(&*(--p_back_), &*p_back_minus_1_);
-}
-
-TEST_F(CircularEntryPointerTest, Access) {
-  EXPECT_EQ(&p_begin_.operator*(), p_begin_.operator->());
-
-  const auto& cp_begin = p_begin_;
-  EXPECT_EQ(&cp_begin.operator*(), cp_begin.operator->());
-}
-
-TEST_F(CircularEntryPointerTest, RangeSize) {
-  EXPECT_EQ(p_begin_.RangeSize(), vals_.size());
-  EXPECT_EQ(p_back_.RangeSize(), vals_.size());
-}
-
-namespace {
 class AccessStrategyTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -70,15 +23,25 @@ class AccessStrategyTest : public testing::Test {
     context_.path_key = 0x334334;
     context_.hand = MakeHand<PAWN, PAWN, LANCE>();
     context_.depth = 334;
-    context_.range_begin = {entries_.data(), entries_.data(), entries_.data() + entries_.size()};
+    // 小さいキーは 1 つ目のバケットが entries_ の前半、2 つ目が後半になる。
+    context_.candidates = {entries_.data(), entries_.size() / kBucketWays, &state_};
 
     for (Entry& entry : entries_) {
       entry.SetNull();
     }
   }
 
+  /// 全 slot を保護済みの別の盤面で埋める。
+  void FillWithProtected() {
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+      entries_[i].Init(0x1000 + i, HAND_ZERO, 334);
+      entries_[i].UpdateProven(MateLen{7}, 0, MOVE_NONE, true, context_.protection_generation);
+    }
+  }
+
   Context context_;
-  std::array<Entry, 10> entries_;
+  ReplacementState state_;
+  std::array<Entry, kBucketWays * kLevelBuckets> entries_;
 };
 }  // namespace
 
@@ -180,10 +143,8 @@ TEST_F(AccessStrategyTest, GetEntryToInsertFindsExistingEntry) {
   EXPECT_TRUE(entry->IsProtected(context_.protection_generation));
 }
 
-TEST_F(AccessStrategyTest, GetEntryToInsertReturnsNullWhenTableIsFull) {
-  for (std::size_t i = 0; i < entries_.size(); ++i) {
-    entries_[i].Init(0x1000 + i, HAND_ZERO, 334);
-  }
+TEST_F(AccessStrategyTest, GetEntryToInsertReturnsNullWhenAllCandidatesAreProtected) {
+  FillWithProtected();
 
   EXPECT_EQ(detail::GetEntryToInsert(context_, HAND_ZERO), nullptr);
 }
@@ -229,10 +190,8 @@ TEST_F(AccessStrategyTest, RetrieveLowersStoredMinDepth) {
   EXPECT_EQ(entries_[0].MinDepth(), context_.depth);
 }
 
-TEST_F(AccessStrategyTest, StoreSkipsWhenTableIsFull) {
-  for (std::size_t i = 0; i < entries_.size(); ++i) {
-    entries_[i].Init(0x1000 + i, HAND_ZERO, 334);
-  }
+TEST_F(AccessStrategyTest, StoreSkipsWhenAllCandidatesAreProtected) {
+  FillWithProtected();
 
   const auto repetition_store = [](Key, Depth) { FAIL() << "repetition table should not be updated"; };
   AccessStrategy::Store(context_, SearchResult::MakeUnknown(334, 433), repetition_store);
@@ -242,10 +201,8 @@ TEST_F(AccessStrategyTest, StoreSkipsWhenTableIsFull) {
   }
 }
 
-TEST_F(AccessStrategyTest, StoreKeepsRepetitionWhenTableIsFull) {
-  for (std::size_t i = 0; i < entries_.size(); ++i) {
-    entries_[i].Init(0x1000 + i, HAND_ZERO, 334);
-  }
+TEST_F(AccessStrategyTest, StoreKeepsRepetitionWhenAllCandidatesAreProtected) {
+  FillWithProtected();
 
   Key stored_key = 0;
   Depth stored_depth = 0;
@@ -504,59 +461,43 @@ TEST_F(AccessStrategyTest, StoreProvenAggregatesDuplicateUnprotectedEntries) {
   EXPECT_EQ(proof_entries, 1);
 }
 
-TEST_F(AccessStrategyTest, HighLoadGeneralizationReusesSlotWithoutChangingProbeLength) {
+TEST_F(AccessStrategyTest, GeneralizationFreesSlotForNextStoreWithoutEviction) {
   context_.hand = MakeHand<PAWN, LANCE, GOLD>();
-  const Hand specific_lance_hand = MakeHand<PAWN, LANCE>();
-  const Hand specific_gold_hand = MakeHand<PAWN, GOLD>();
   const Hand general_hand = MakeHand<PAWN>();
-  entries_[0].Init(context_.board_key, specific_lance_hand, context_.depth);
+  entries_[0].Init(context_.board_key, MakeHand<PAWN, LANCE>(), context_.depth);
   entries_[0].UpdateProven(MateLen{7}, 0);
-  entries_[1].Init(context_.board_key, specific_gold_hand, context_.depth);
+  entries_[1].Init(context_.board_key, MakeHand<PAWN, GOLD>(), context_.depth);
   entries_[1].UpdateProven(MateLen{9}, 0);
   for (std::size_t i = 2; i < entries_.size(); ++i) {
     entries_[i].Init(0x1000 + i, HAND_ZERO, context_.depth);
-    entries_[i].UpdateUnknown(context_.depth, static_cast<PnDn>(i + 2), static_cast<PnDn>(i + 3), MateLen::Zero());
   }
 
   const auto repetition_store = [](Key, Depth) { FAIL() << "repetition table should not be updated"; };
-  Context skipped_context = context_;
-  skipped_context.board_key = 0x2000;
-  skipped_context.hand = HAND_ZERO;
-  AccessStrategy::Store(skipped_context, SearchResult::MakeUnknown(23, 29), repetition_store);
-  EXPECT_FALSE(entries_[0].IsFor(skipped_context.board_key, skipped_context.hand));
-
-  const auto probe_length = [](const Context& context) {
-    auto itr = context.range_begin;
-    std::size_t scanned = 0;
-    for (; scanned < itr.RangeSize() && !itr->IsNull(); ++scanned, ++itr) {
-    }
-    return scanned;
-  };
-  const std::size_t scans_before = probe_length(context_);
-
   AccessStrategy::Store(context_, SearchResult::MakeProven(general_hand, MateLen{5}, 0), repetition_store);
+  Context other = context_;
+  other.board_key = 0x3000;
+  other.hand = HAND_ZERO;
+  AccessStrategy::Store(other, SearchResult::MakeUnknown(31, 37), repetition_store);
 
-  Context tail_context = context_;
-  tail_context.board_key = 0x1000 + entries_.size() - 1;
-  tail_context.hand = HAND_ZERO;
-  const auto repetition_judge = [](Key) { return std::optional<Depth>{}; };
-  const auto eval_func = [] { return std::pair<PnDn, PnDn>{100, 100}; };
-  const auto tail_result =
-      AccessStrategy::Retrieve<LookupMode::kRelaxed>(tail_context, repetition_judge, eval_func).result;
-  EXPECT_EQ(tail_result.Pn(), 11);
-  EXPECT_EQ(tail_result.Dn(), 12);
+  EXPECT_TRUE(entries_[0].IsFor(context_.board_key, general_hand));
+  EXPECT_TRUE(entries_[1].IsFor(other.board_key, other.hand));
+  for (std::size_t i = 2; i < entries_.size(); ++i) {
+    EXPECT_TRUE(entries_[i].IsFor(0x1000 + i)) << i;
+  }
+}
 
-  Context stored_context = context_;
-  stored_context.board_key = 0x3000;
-  stored_context.hand = HAND_ZERO;
-  AccessStrategy::Store(stored_context, SearchResult::MakeUnknown(31, 37), repetition_store);
+// 表が小さいとあふれ先のレベルのバケットがレベル 0 と重なり、走査が同じ entry へ何度も着く。
+TEST_F(AccessStrategyTest, StoreProvenKeepsEntryVisitedAgainThroughOverlappingLevels) {
+  for (std::uint32_t i = 0; i < 2 * entries_.size(); ++i) {
+    context_.hand = static_cast<Hand>(i + 1);
+    AccessStrategy::Store(context_, SearchResult::MakeUnknown(2, 3), [](Key, Depth) {});
+  }
+  const Hand hand = entries_[0].GetHand();
+  context_.hand = hand;
+  AccessStrategy::Store(context_, SearchResult::MakeProven(hand, MateLen{7}, 0), [](Key, Depth) {});
 
-  const auto stored_result =
-      AccessStrategy::Retrieve<LookupMode::kRelaxed>(stored_context, repetition_judge, eval_func).result;
-  EXPECT_EQ(stored_result.Pn(), 31);
-  EXPECT_EQ(stored_result.Dn(), 37);
-  EXPECT_EQ(scans_before, entries_.size());
-  EXPECT_EQ(probe_length(context_), scans_before);
+  EXPECT_TRUE(entries_[0].IsFor(context_.board_key, hand));
+  EXPECT_TRUE(entries_[0].IsProven());
 }
 
 TEST_F(AccessStrategyTest, StoreProvenPreservesProtectedSameHandAndStoresShorterProofSeparately) {
@@ -921,63 +862,43 @@ TEST_F(AccessStrategyTest, StoreResolveMateUpdatesSameHandAfterExistingTombstone
   EXPECT_EQ(entries_[6].ProvenLen(), MateLen{7});
 }
 
-TEST_F(AccessStrategyTest, StoreResolveMateReusesExistingTombstoneAcrossWrapAround) {
+TEST_F(AccessStrategyTest, StoreResolveMateReusesExistingTombstoneInSecondSet) {
   for (std::size_t i = 0; i < entries_.size(); ++i) {
     entries_[i].Init(0x1000 + i, HAND_ZERO, context_.depth);
   }
-  entries_[1].InvalidateBoardKey();
-  context_.range_begin = {entries_.data() + 8, entries_.data(), entries_.data() + entries_.size()};
+  entries_[6].InvalidateBoardKey();
 
   AccessStrategy::StoreProtected(context_, SearchResult::MakeProven(context_.hand, MateLen{7}, 0));
 
-  EXPECT_TRUE(entries_[1].IsFor(context_.board_key, context_.hand));
-  EXPECT_TRUE(entries_[1].IsProtected(context_.protection_generation));
-  EXPECT_EQ(entries_[1].ProvenLen(), MateLen{7});
+  EXPECT_TRUE(entries_[6].IsFor(context_.board_key, context_.hand));
+  EXPECT_TRUE(entries_[6].IsProtected(context_.protection_generation));
+  EXPECT_EQ(entries_[6].ProvenLen(), MateLen{7});
 }
 
-TEST_F(AccessStrategyTest, StoreProtectedResolveMateRestartsWhenReusedCandidateChanges) {
-  const Hand proof_hand = MakeHand<PAWN>();
-  entries_[0].Init(context_.board_key, context_.hand, context_.depth);
-  entries_[0].UpdateUnknown(context_.depth, 2, 3, MateLen::Zero());
-  for (std::size_t i = 1; i < entries_.size(); ++i) {
+// writer が lock を待つ間に別の thread が空き slot を使ったら、次の空きを選び直す。
+// writer が slot へ着く前に使われても検査は通るだけで、誤って失敗することはない。
+TEST_F(AccessStrategyTest, StoreRestartsWhenReusedCandidateChanges) {
+  constexpr Key kReusedKey = 0x2000;
+  for (std::size_t i = 0; i < 2; ++i) {
     entries_[i].Init(0x1000 + i, HAND_ZERO, context_.depth);
+    entries_[i].InvalidateBoardKey();
   }
-  entries_[1].InvalidateBoardKey();
-
   std::atomic<bool> started{false};
-  entries_[1].lock();
-  std::thread store_thread{[&] {
+  entries_[0].lock();
+  std::thread writer{[&] {
     started.store(true, std::memory_order_release);
-    AccessStrategy::StoreProvenForPv(context_, SearchResult::MakeProven(proof_hand, MateLen{7}, 0), true);
+    AccessStrategy::StoreProvenForPv(context_, SearchResult::MakeProven(context_.hand, MateLen{7}, 0), true);
   }};
   while (!started.load(std::memory_order_acquire)) {
-  }
-
-  bool candidate_invalidated = false;
-  for (std::size_t retry = 0; retry < 1000000 && !candidate_invalidated; ++retry) {
-    {
-      const std::lock_guard lock{entries_[0]};
-      candidate_invalidated = entries_[0].IsFor(kInvalidKey);
-    }
     std::this_thread::yield();
   }
-  if (!candidate_invalidated) {
-    entries_[1].unlock();
-    store_thread.join();
-    FAIL() << "ResolveMate store did not reach the blocked probe entry";
-    return;
-  }
-
-  constexpr Key kReusedKey = 0x2000;
-  {
-    const std::lock_guard lock{entries_[0]};
-    entries_[0].Init(kReusedKey, HAND_ZERO, context_.depth);
-  }
-  entries_[1].unlock();
-  store_thread.join();
+  std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  entries_[0].Init(kReusedKey, HAND_ZERO, context_.depth);
+  entries_[0].unlock();
+  writer.join();
 
   EXPECT_TRUE(entries_[0].IsFor(kReusedKey, HAND_ZERO));
-  EXPECT_TRUE(entries_[1].IsFor(context_.board_key, proof_hand));
+  EXPECT_TRUE(entries_[1].IsFor(context_.board_key, context_.hand));
 }
 
 TEST_F(AccessStrategyTest, StoreProvenForPvInvalidatesCurrentHandEntryWhenProofHandExists) {
@@ -1175,21 +1096,18 @@ TEST_F(AccessStrategyTest, UnprotectedDominanceScanDoesNotInvalidateReusedEntry)
   const Hand proof_hand = MakeHand<PAWN>();
   entries_[0].Init(context_.board_key, context_.hand, context_.depth);
   entries_[0].UpdateUnknown(context_.depth, 2, 3);
-  entries_[1].Init(0x1001, HAND_ZERO, context_.depth);
-  entries_[1].InvalidateBoardKey();
-  entries_[1].lock();
+  entries_[0].lock();
   std::atomic<bool> started{false};
   std::thread worker{[&] {
     started.store(true, std::memory_order_release);
     AccessStrategy::StoreProvenForPv(context_, SearchResult::MakeProven(proof_hand, MateLen{7}, 0), false);
   }};
   while (!started.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
   }
-  {
-    const std::lock_guard lock{entries_[0]};
-    entries_[0].Init(0x2000, HAND_ZERO, context_.depth);
-  }
-  entries_[1].unlock();
+  std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  entries_[0].Init(0x2000, HAND_ZERO, context_.depth);
+  entries_[0].unlock();
   worker.join();
   EXPECT_TRUE(entries_[0].IsFor(0x2000, HAND_ZERO));
   EXPECT_TRUE(entries_[1].IsFor(context_.board_key, proof_hand));

@@ -13,6 +13,21 @@
 #include "komori/shogi/typedefs.hpp"
 
 namespace komori::search {
+namespace detail {
+/// 実験用。φ 値がこの値以上の未決着の子を公開したとき、同じ class の次の手も公開する。0 は無効(既定)。
+/// 探索の開始前に `KomoringHeights::Init()` が JSON `lazy_phi_open_units` から設定する。
+inline PnDn g_lazy_phi_open_threshold = 0;
+inline PnDn LazyPhiOpenThreshold() {
+  return g_lazy_phi_open_threshold;
+}
+
+/// 詰みの本探索で、成の pn がこの値以上なら決着を待たずに不成を公開する。成の先に大きな不詰があると、
+/// 探索は pn が競る他の王手へ移り続けて成が決着せず、不成(打歩詰の回避)でしか詰まない手順を読めない。
+/// 公開した不成の pn には同じ値を足す。足さないと親の pn が不成の小さい初期値まで下がり、望みの薄い王手へ
+/// 探索が引き戻される。玉方の遅延候補(合駒など)は、公開すると node 数が悪化するので決着を待つ。
+inline constexpr PnDn kNonPromotionOpenPn = 8 * kPnDnUnit;
+}  // namespace detail
+
 /**
  * 指し手の遅延展開を判断するクラス。
  *

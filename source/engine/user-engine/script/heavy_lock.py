@@ -26,7 +26,8 @@ def main() -> int:
         parser.error("command が必要")
 
     fd = os.open(args.lockfile, os.O_RDWR | os.O_CREAT, 0o666)
-    deadline = time.monotonic() + args.timeout
+    start = time.monotonic()
+    deadline = start + args.timeout
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -36,6 +37,8 @@ def main() -> int:
                 return args.timeout_exit
             time.sleep(0.5)
 
+    # 検査の log から、ロック待ちと実行の時間を分けて読めるようにする。
+    print(f"heavy_lock.py: waited {time.monotonic() - start:.1f}s for {args.lockfile}", file=sys.stderr, flush=True)
     os.set_inheritable(fd, True)
     try:
         os.execvp(args.command[0], args.command)

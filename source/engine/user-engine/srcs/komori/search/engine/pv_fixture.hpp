@@ -4,11 +4,13 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "komori/diagnostic/fixture_history.hpp"
@@ -43,7 +45,28 @@ class PvFixture {
   }
   /// 保存形式に残した32bit語（下位25bit=旧探索量、上位7bit=PV保護世代）のPV保護世代の位置。
   static constexpr unsigned kLegacyGenerationShift = 25;
-  static constexpr std::uint64_t kLegacyGenerationMask = std::uint64_t{0x7f} << kLegacyGenerationShift;
+  static constexpr std::uint32_t kLegacyGenerationMask = std::uint32_t{0x7f} << kLegacyGenerationShift;
+  /// 通常TT の entry 1 件の保存形式。
+  struct [[gnu::packed]] RegularRecord {
+    std::uint32_t hand;
+    std::uint32_t legacy_word;  ///< 探索量は読み捨て、書き出すときは 0 にする
+    std::uint64_t board_key;
+    std::uint16_t searched_len_bits;
+    std::uint16_t proven_move_bits;
+    std::uint32_t pn;
+    std::uint32_t dn;
+    std::int16_t min_depth;
+    std::uint8_t flags;  ///< 下位から unused (6 bit)、possible_repetition、pv_chain_complete
+  };
+  static_assert(sizeof(RegularRecord) == 31);
+  /// 千日手表の要素 1 件の保存形式。
+  struct [[gnu::packed]] RepetitionRecord {
+    std::uint64_t key;
+    std::int32_t depth;
+    std::uint16_t generation;
+    std::uint16_t epoch;
+  };
+  static_assert(sizeof(RepetitionRecord) == 16);
   /// SearchResultの手数(len_plus_ofs)の上限。TTのMateLen16に根までの手数を足しても超えない値。
   static constexpr std::uint64_t kMaxResultLenBits = UINT16_MAX + static_cast<std::uint64_t>(kMaxDepthFromRoot);
   /// v1のpayload上限（header28byteは含めない）。
@@ -156,16 +179,17 @@ class PvFixture {
     saved.children.delta.delta_max = ScalePnDn(saved.children.delta.delta_max, factor);
     frame.Restore(saved);
   }
-  /// worker 停止済みの境界で同容量の TT の論理 payload を処理する。
-  /// 世代・lock bit は保存せず、読取り時は新しい atomic 状態として復元する。
-  static void Table(FixtureIo& io, tt::TranspositionTable& table) {
+  /// worker 停止済みの境界で、USI_Hash が同じ TT の論理 payload を処理する。世代・lock bit は保存しない。
+  /// 読取りでは各表を保存時の件数にし、書いた記録を読み戻して照合する。呼出し側は残りの欄も照合してから
+  /// `AdoptRestoredEntries()` で今の配分へ合わせる。`with_records` が false なら、記録以外の欄だけを処理する。
+  static void Table(FixtureIo& io, tt::TranspositionTable& table, bool with_records = true) {
     auto& regular = table.GetRegularTable();
     auto& repetition = table.GetRepetitionTable();
     const auto regular_capacity = regular.Capacity();
     const auto repetition_capacity = repetition.Capacity();
     const auto regular_size = io.Integer(regular_capacity);
     const auto rep_size = io.Integer(repetition_capacity);
-    io.RequireWith(regular_size == regular_capacity && rep_size == repetition_capacity,
+    io.RequireWith(!io.Reading() || !io.Good() || table.ResizeToRestore(regular_size, rep_size),
                    "table size must match USI_Hash", [&] {
                      return "regular=" + std::to_string(regular_size) + "/" + std::to_string(regular_capacity) +
                             " repetition=" + std::to_string(rep_size) + "/" + std::to_string(repetition_capacity);
@@ -179,48 +203,36 @@ class PvFixture {
     // 巨大な配列は一括で写さず、固定長の区間ごとにTTへ読み書きする。
     constexpr std::size_t kChunk = 4096;
     std::vector<tt::EntrySnapshot> entries(kChunk);
-    for (std::size_t first = 0; io.Good() && first < regular_size; first += kChunk) {
+    std::vector<RegularRecord> entry_records(kChunk);
+    for (std::size_t first = 0; with_records && io.Good() && first < regular_size; first += kChunk) {
       const auto count = std::min<std::size_t>(kChunk, regular_size - first);
-      regular.ReadEntries(first, count, entries.data());
-      std::size_t done = 0;
-      for (; io.Good() && done < count; ++done) {
-        const auto i = first + done;
-        auto fields = entries[done].ToFields();
-        fields.hand = static_cast<Hand>(io.Integer(fields.hand, 4));
-        // 保存済みfixtureとの互換性のため、探索量(下位25bit)とPV保護世代(上位7bit)の32bit語を保つ。
-        // 探索量は読み捨て、書き出し時は0にする。
-        const auto legacy_word =
-            io.Integer(static_cast<std::uint64_t>(fields.protection_generation) << kLegacyGenerationShift, 4,
-                       kLegacyGenerationMask);
-        fields.protection_generation = static_cast<std::uint32_t>(legacy_word >> kLegacyGenerationShift);
-        Field(io, fields.board_key);
-        const auto len = io.Integer(fields.searched_len_bits, 2);
-        fields.searched_len_bits = static_cast<std::uint16_t>(len);
-        const auto move = io.Integer(fields.proven_move_bits, 2);
-        fields.proven_move_bits = static_cast<std::uint16_t>(move);
-        Field(io, fields.pn, 4);
-        Field(io, fields.dn, 4);
-        Field(io, fields.min_depth, 2);
-        const auto bits =
-            io.Integer(static_cast<unsigned>(fields.unused) | (static_cast<unsigned>(fields.possible_repetition) << 6) |
-                           (static_cast<unsigned>(fields.pv_chain_complete) << 7),
-                       1);
-        fields.unused = static_cast<std::uint8_t>(bits & 63);
-        fields.possible_repetition = ((bits >> 6) & 1) != 0;
-        fields.pv_chain_complete = (bits >> 7) != 0;
-        // searched_lenは16bitのまま保存する。証明済み手数は子の手数+1で飽和せず伸びるため、MateLen::Infinite()を超えうる。
-        io.RequireWith(fields.min_depth >= 0 && fields.min_depth <= kMaxDepthFromRoot && ValidMove(move) &&
-                           (fields.hand == kInvalidHand || ValidHand(fields.hand)),
-                       "regular entry: min_depth in [0, kMaxDepthFromRoot], valid move and hand encoding",
-                       [&] { return RegularEntryDetail(i, fields, len, move); });
-        if (io.Reading() && io.Good()) {
-          entries[done] = tt::EntrySnapshot::FromFields(fields);
-        } else if (io.Reading()) {
-          break;
+      const auto chunk_begin = io.Size();
+      if (!io.Reading()) {
+        regular.ReadEntries(first, count, entries.data());
+        for (std::size_t i = 0; i < count; ++i) {
+          entry_records[i] = ToRecord(entries[i].ToFields());
         }
       }
-      if (io.Reading()) {
-        regular.WriteEntries(first, entries.data(), done);
+      io.Records(entry_records.data(), count);
+      for (std::size_t i = 0; io.Good() && i < count; ++i) {
+        const auto fields = ToFields(entry_records[i]);
+        // searched_lenは16bitのまま保存する。証明済み手数は子の手数+1で飽和せず伸びるため、MateLen::Infinite()を超えうる。
+        io.RequireAt(chunk_begin + (i + 1) * sizeof(RegularRecord),
+                     fields.min_depth >= 0 && fields.min_depth <= kMaxDepthFromRoot &&
+                         ValidMove(fields.proven_move_bits) && (fields.hand == kInvalidHand || ValidHand(fields.hand)),
+                     "regular entry: min_depth in [0, kMaxDepthFromRoot], valid move and hand encoding",
+                     [&] { return RegularEntryDetail(first + i, fields); });
+        if (io.Reading()) {
+          entries[i] = tt::EntrySnapshot::FromFields(fields);
+        }
+      }
+      if (io.Reading() && io.Good()) {
+        regular.WriteEntries(first, entries.data(), count);
+        regular.ReadEntries(first, count, entries.data());
+        for (std::size_t i = 0; i < count; ++i) {
+          entry_records[i].legacy_word &= kLegacyGenerationMask;
+          io.Require(SameRecord(ToRecord(entries[i].ToFields()), entry_records[i]), "restored regular entry differs");
+        }
       }
     }
     auto state = repetition.ToSnapshot();
@@ -228,46 +240,107 @@ class PvFixture {
     Field(io, state.generation, 2);
     Field(io, state.entry_count);
     Field(io, state.next_generation_update);
-    Field(io, state.next_gc, 2);
+    io.Integer(0, 2, 0);  // 保存形式の互換性のために残した、廃止した全表 GC の時期の欄。読み捨てる。
     const auto entries_per_generation = io.Integer(state.entries_per_generation);
     io.Require(entries_per_generation == state.entries_per_generation,
                "entries_per_generation == repetition.entries_per_generation_");
+    std::vector<tt::RepetitionTable::TableEntry> slots(kChunk);
+    std::vector<RepetitionRecord> slot_records(kChunk);
+    for (std::size_t first = 0; with_records && io.Good() && first < rep_size; first += kChunk) {
+      const auto count = std::min<std::size_t>(kChunk, rep_size - first);
+      const auto chunk_begin = io.Size();
+      if (!io.Reading()) {
+        repetition.ReadEntries(first, count, slots.data());
+        for (std::size_t i = 0; i < count; ++i) {
+          slot_records[i] = ToRecord(slots[i]);
+        }
+      }
+      io.Records(slot_records.data(), count);
+      for (std::size_t i = 0; io.Good() && i < count; ++i) {
+        const auto record = slot_records[i];
+        io.RequireAt(
+            chunk_begin + (i + 1) * sizeof(RepetitionRecord),
+            record.key == 0 || (record.depth >= kRepetitionStartDepthLimit && record.depth <= kMaxDepthFromRoot),
+            "repetition entry: empty or depth in [kRepetitionStartDepthLimit, kMaxDepthFromRoot]", [&] {
+              return "index=" + std::to_string(first + i) + " key=" + std::to_string(record.key) +
+                     " depth=" + std::to_string(record.depth) + " generation=" + std::to_string(record.generation) +
+                     " epoch=" + std::to_string(record.epoch);
+            });
+        if (io.Reading()) {
+          slots[i] = {record.key, record.depth, record.generation, record.epoch};
+        }
+      }
+      if (io.Reading() && io.Good()) {
+        repetition.WriteEntries(first, slots.data(), count);
+        repetition.ReadEntries(first, count, slots.data());
+        for (std::size_t i = 0; i < count; ++i) {
+          io.Require(SameRecord(ToRecord(slots[i]), slot_records[i]), "restored repetition entry differs");
+        }
+      }
+    }
     if (io.Reading() && io.Good()) {
       repetition.Restore(state);
     }
-    std::vector<tt::RepetitionTable::TableEntry> slots(kChunk);
-    for (std::size_t first = 0; io.Good() && first < rep_size; first += kChunk) {
-      const auto count = std::min<std::size_t>(kChunk, rep_size - first);
-      repetition.ReadEntries(first, count, slots.data());
-      std::size_t done = 0;
-      for (; io.Good() && done < count; ++done) {
-        const auto i = first + done;
-        auto& entry = slots[done];
-        Field(io, entry.key);
-        Field(io, entry.depth, 4);
-        Field(io, entry.generation, 2);
-        Field(io, entry.epoch, 2);
-        io.RequireWith(
-            entry.key == 0 || (entry.depth >= kRepetitionStartDepthLimit && entry.depth <= kMaxDepthFromRoot),
-            "repetition entry: empty or depth in [kRepetitionStartDepthLimit, kMaxDepthFromRoot]", [&] {
-              return "index=" + std::to_string(i) + " key=" + std::to_string(entry.key) +
-                     " depth=" + std::to_string(entry.depth) + " generation=" + std::to_string(entry.generation) +
-                     " epoch=" + std::to_string(entry.epoch);
-            });
-      }
-      if (io.Reading()) {
-        repetition.WriteEntries(first, slots.data(), done);
-      }
-    }
   }
-  static std::string RegularEntryDetail(std::size_t index,
-                                        const tt::EntrySnapshot::Fields& value,
-                                        std::uint64_t len_bits,
-                                        std::uint64_t move) {
+  /// 通常TT のあふれフラグと混み具合を、fixture を保存した時点の値に戻す。fixture 自体はどちらも持たない。
+  /// ファイルは、混み具合(4 byte)と、バケットごとのあふれフラグ(2 byte)を並べたもの。
+  static bool RestoreSpillState(const std::string& path, tt::RegularTable& table, std::string* error) {
+    std::ifstream input{path, std::ios::binary};
+    FixtureIo io{nullptr, &input};
+    const auto crowding = io.Integer(0, 4);
+    std::vector<std::uint16_t> flags(table.Capacity() / tt::kBucketWays);
+    for (std::size_t i = 0; io.Good() && i < flags.size(); ++i) {
+      Field(io, flags[i], 2);
+    }
+    if (!io.Good() || input.peek() != std::ifstream::traits_type::eof()) {
+      *error = "spill flags do not match the table: " + path;
+      return false;
+    }
+    table.RestoreSpillState(static_cast<std::uint32_t>(crowding), flags);
+    return true;
+  }
+  static RegularRecord ToRecord(const tt::EntrySnapshot::Fields& fields) {
+    return {fields.hand,
+            fields.protection_generation << kLegacyGenerationShift,
+            fields.board_key,
+            fields.searched_len_bits,
+            fields.proven_move_bits,
+            fields.pn,
+            fields.dn,
+            fields.min_depth,
+            static_cast<std::uint8_t>(static_cast<unsigned>(fields.unused) |
+                                      (static_cast<unsigned>(fields.possible_repetition) << 6) |
+                                      (static_cast<unsigned>(fields.pv_chain_complete) << 7))};
+  }
+  static RepetitionRecord ToRecord(const tt::RepetitionTable::TableEntry& entry) {
+    return {entry.key, entry.depth, entry.generation, entry.epoch};
+  }
+  template <typename Record>
+  static bool SameRecord(const Record& lhs, const Record& rhs) {
+    static_assert(std::has_unique_object_representations_v<Record>);
+    return std::memcmp(&lhs, &rhs, sizeof(Record)) == 0;
+  }
+  static tt::EntrySnapshot::Fields ToFields(const RegularRecord& record) {
+    tt::EntrySnapshot::Fields fields;
+    fields.hand = static_cast<Hand>(record.hand);
+    fields.protection_generation = record.legacy_word >> kLegacyGenerationShift;
+    fields.board_key = record.board_key;
+    fields.searched_len_bits = record.searched_len_bits;
+    fields.proven_move_bits = record.proven_move_bits;
+    fields.pn = record.pn;
+    fields.dn = record.dn;
+    fields.min_depth = record.min_depth;
+    fields.unused = static_cast<std::uint8_t>(record.flags & 63);
+    fields.possible_repetition = ((record.flags >> 6) & 1) != 0;
+    fields.pv_chain_complete = (record.flags >> 7) != 0;
+    return fields;
+  }
+  static std::string RegularEntryDetail(std::size_t index, const tt::EntrySnapshot::Fields& value) {
     return "index=" + std::to_string(index) + " board_key=" + std::to_string(value.board_key) +
-           " hand=" + std::to_string(value.hand) + " searched_len_bits=" + std::to_string(len_bits) +
-           " move=" + std::to_string(move) + " pn=" + std::to_string(value.pn) + " dn=" + std::to_string(value.dn) +
-           " min_depth=" + std::to_string(value.min_depth) + " num_not_used=" + std::to_string(value.unused) +
+           " hand=" + std::to_string(value.hand) + " searched_len_bits=" + std::to_string(value.searched_len_bits) +
+           " move=" + std::to_string(value.proven_move_bits) + " pn=" + std::to_string(value.pn) +
+           " dn=" + std::to_string(value.dn) + " min_depth=" + std::to_string(value.min_depth) +
+           " num_not_used=" + std::to_string(value.unused) +
            " repetition_state=" + std::to_string(static_cast<unsigned>(value.possible_repetition)) +
            " pv_chain_complete=" + std::to_string(static_cast<unsigned>(value.pv_chain_complete));
   }
@@ -463,11 +536,8 @@ class PvFixture {
     }
   }
   // 進捗出力OFFの境界ではNPS履歴が空。未対応の履歴を黙って捨てない。
-  /// 経過時間・停止枠・hashfull 確認・進捗時計を処理する（絶対時計を相対化して復元し、v1 は進捗履歴なしを要求する）。
-  static void Monitor(FixtureIo& io,
-                      SearchMonitor& monitor,
-                      std::uint32_t version = kVersion,
-                      std::uint64_t legacy_tt_capacity = 0) {
+  /// 経過時間・停止枠・進捗時計を処理する（絶対時計を相対化して復元し、v1 は進捗履歴なしを要求する）。
+  static void Monitor(FixtureIo& io, SearchMonitor& monitor, std::uint32_t version = kVersion) {
     const auto current = monitor.ToSnapshot();
     auto saved = current;
     if (version == kVersion) {
@@ -501,19 +571,11 @@ class PvFixture {
         alarm.until_notify_ms = relative;
       }
     }
-    const auto interval = io.Integer(current.hashfull.check_interval);
-    const auto ratio = io.Integer(current.hashfull.skip_ratio, 4);
-    // 旧captureの確認周期は容量の半分であった。実容量と一致する既知の旧値だけ復元する。
-    const bool legacy_interval = io.Reading() && legacy_tt_capacity >= 2 && interval == legacy_tt_capacity / 2;
-    io.Require((interval == current.hashfull.check_interval || legacy_interval) && ratio == current.hashfull.skip_ratio,
-               "(interval == hashfull.hashfull_check_interval_ || legacy_interval) && ratio == "
-               "hashfull.hashfull_check_skip_ratio_");
-    if (io.Reading() && io.Good()) {
-      saved.hashfull.check_interval = interval;
-    }
-    Field(io, saved.hashfull.skip, 4);
-    Field(io, saved.hashfull.next_check);
-    io.Require(saved.hashfull.skip <= ratio, "hashfull.hashfull_check_skip_ <= ratio");
+    // 保存形式の互換性のために残した、廃止した全表 GC の確認時期の欄。読み捨てる。
+    io.Integer(0, 8, 0);
+    io.Integer(0, 4, 0);
+    io.Integer(0, 4, 0);
+    io.Integer(0, 8, 0);
     if (version != kVersion) {
       // 物理slot順とringの添字を保持し、未使用slotは読まない。
       Field(io, saved.counter.hist_idx, 4);
@@ -657,6 +719,16 @@ class PvFixture {
     }
     return io.Good() ? io.Hash() : 0;
   }
+  /// 復元した状態のうち、`Table()` が読むときに照合する記録を除いた分の hash。読取り側の `CanonicalHash()` と比べる。
+  static std::uint64_t RestoredDigest(KomoringHeights& engine, const Node& root) {
+    FixtureIo io{nullptr};
+    Table(io, engine.Tt(), /*with_records=*/false);
+    Moves(io, engine.GetRootMoves());
+    Frame(io, engine.FrontCore(), root);
+    Core(io, engine.FrontCore());
+    Nodes(io, engine);
+    return io.Good() ? io.CanonicalHash() : 0;
+  }
   /// post_digest・nodes・stop_reason の JSON 断片を返す（単独の JSON 文書ではない）。
   /// digest_out が非 null なら同じ post_digest 値を返す。
   static std::string ResultState(KomoringHeights& engine,
@@ -695,8 +767,8 @@ class PvFixture {
       *error = "unsupported capture boundary/history/options";
       return false;
     }
-    const auto table_bytes =
-        31ULL * engine.Tt().GetRegularTable().Capacity() + 16ULL * engine.Tt().GetRepetitionTable().Capacity();
+    const auto table_bytes = sizeof(RegularRecord) * engine.Tt().GetRegularTable().Capacity() +
+                             sizeof(RepetitionRecord) * engine.Tt().GetRepetitionTable().Capacity();
     if (table_bytes > MaxBytes(version) - 1024 * 1024) {
       *error = "logical table exceeds bounded fixture capacity";
       return false;
@@ -897,7 +969,7 @@ class PvFixture {
     Moves(io, info.root_moves);
   }
   /// 探索終了時の TT を v6 fixture として新規ファイルへ保存する（既存ファイルは置換しない）。
-  /// worker と GC 停止済みの engine で呼び、ending は proven・timeout・nomate・notimplemented を渡す。
+  /// worker 停止済みの engine で呼び、ending は proven・timeout・nomate・notimplemented を渡す。
   /// message は非 null とし、source_sha が 64 文字でない場合は保存を拒否する。
   static bool SaveTerminal(const std::string& path,
                            KomoringHeights& engine,
@@ -912,8 +984,8 @@ class PvFixture {
       *message = "tt integrity failed or search state missing";
       return false;
     }
-    const auto table_bytes =
-        31ULL * engine.Tt().GetRegularTable().Capacity() + 16ULL * engine.Tt().GetRepetitionTable().Capacity();
+    const auto table_bytes = sizeof(RegularRecord) * engine.Tt().GetRegularTable().Capacity() +
+                             sizeof(RepetitionRecord) * engine.Tt().GetRepetitionTable().Capacity();
     if (table_bytes > kExtendedMaxBytes - 1024 * 1024) {
       *message = "logical table exceeds bounded fixture capacity";
       return false;
@@ -1014,12 +1086,14 @@ class PvFixture {
     Terminal(io, loaded, table, std::string(64, '0'));
     if (!io.Good() || io.Size() != payload_size) {
       table.Clear();
+      table.AdoptRestoredEntries();
       *error = "terminal fixture restore failed: " +
                (io.Good() ? "trailing bytes after payload at byte " + std::to_string(io.Size()) : io.Failure()) +
                "; USI_Hash must equal saved hash_mb=" + std::to_string(saved_hash_mb) +
                " and isready must precede tt_load";
       return false;
     }
+    table.AdoptRestoredEntries();
     loaded.file_bytes = payload_size + 28;
     *info = std::move(loaded);
     return true;

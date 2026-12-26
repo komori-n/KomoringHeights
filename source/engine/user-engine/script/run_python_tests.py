@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import normal_engine
+from job_limit import cap_jobs
 
 RESULT_PREFIX = "@@PYTEST_RESULT@@"
 USER_ENGINE_DIR = Path(__file__).resolve().parent.parent
@@ -44,7 +45,12 @@ SLOW_TESTS: dict[str, set[str]] = {
     },
 }
 # 通常engineを使う軽いファイル。テスト単位には分けないが、engineが無いときは preflight で理由を1回だけ出す。
-LIGHT_ENGINE_FILES = {"check_usi_options_ja_test.py", "short1000_exact_length_test.py"}
+LIGHT_ENGINE_FILES = {
+    "check_static_init_test.py",
+    "check_usi_options_ja_test.py",
+    "check_usi_smoke_test.py",
+    "short1000_exact_length_test.py",
+}
 # 軽いファイルをまとめるプロセス数。1にすると直列実行になり、重いファイルが律速して遅くなる。
 LIGHT_BUCKETS = 8
 
@@ -205,7 +211,7 @@ def main() -> int:
         default="fast",
         help="files 省略時に実行する区分（fast: make test、slow: make test-slow、all: 全件）",
     )
-    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("-j", "--jobs", type=int, default=cap_jobs(os.cpu_count() or 1))
     parser.add_argument("files", nargs="*", type=Path, help="省略時は --select に従う（--worker 時はテストID）")
     args = parser.parse_args()
     if args.worker:

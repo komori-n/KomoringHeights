@@ -34,30 +34,18 @@ class PvMemoryBudget {
   /// 固定値にするのは、構造体の大きさの変化で予約が境界を跨ぎ、探索のノード数が変わるのを防ぐため。
   static constexpr std::uint64_t kProbeCoreEstimate = 21ULL * 1024 * 1024;
   explicit PvMemoryBudget(std::uint64_t limit = kLimit) : limit_{limit} {}
-  // 同じownerへの予約/Begin/peak/hit参照はPV thread一つだけ。別threadはReleaseとReserveConcurrentのみ可能。
+  // 同じownerへの予約/Begin/peak/hit参照はPV thread一つだけ。別threadはReleaseのみ可能。
   bool Reserve(std::uint64_t bytes) {
-    // 別threadのReserveConcurrentと上限を超えて重ならないよう、確認と加算を不可分にする。
-    auto used = Used();
-    do {
-      if (Hit() || used > limit_ || bytes > limit_ - used) {
-        hit_ = true;
-        return false;
-      }
-    } while (!used_.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
-    peak_ = std::max(peak_, used + bytes);
+    if (!CanReserve(bytes)) {
+      hit_ = true;
+      return false;
+    }
+    // 他threadのReleaseは減少だけなので、先の上限確認後も加算は安全。
+    const auto previous = used_.fetch_add(bytes, std::memory_order_relaxed);
+    peak_ = std::max(peak_, previous + bytes);
     return true;
   }
-  /// PV thread と並行に動く別 thread の予約。hit と peak は PV thread のものなので変えない。
-  bool ReserveConcurrent(std::uint64_t bytes) {
-    auto used = Used();
-    do {
-      if (used > limit_ || bytes > limit_ - used) {
-        return false;
-      }
-    } while (!used_.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
-    return true;
-  }
-  bool CanReserve(std::uint64_t bytes) { return !Hit() && Used() <= limit_ && bytes <= limit_ - Used(); }
+  bool CanReserve(std::uint64_t bytes) const { return !Hit() && Used() <= limit_ && bytes <= limit_ - Used(); }
   void Release(std::uint64_t bytes) {
     [[maybe_unused]] const auto previous = used_.fetch_sub(bytes, std::memory_order_relaxed);
     assert(previous >= bytes);

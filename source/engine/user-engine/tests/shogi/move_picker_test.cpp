@@ -116,6 +116,18 @@ TEST(MovePickerSymmetryTest, BareKing_OrNode_KeepsOneSideOfMirrorPairs) {
   EXPECT_EQ(moves, expected);
 }
 
+TEST(MovePickerSymmetryTest, KeepRootMirrorMoves_KeepsBothSidesAtRootOnly) {
+  ::TestNode base{"4k4/9/9/9/9/9/9/9/9 b G2r2b3g4s4n4l18p 1", NodeType::kOrNode};
+  Position& pos = base.Pos();
+  Node root{pos, NodeType::kOrNode};
+  root.KeepRootMirrorMoves();
+  EXPECT_EQ(MovePicker{root}.size(), 5U);
+
+  Node deeper{pos, NodeType::kOrNode, 0, 1};
+  deeper.KeepRootMirrorMoves();
+  EXPECT_EQ(MovePicker{deeper}.size(), 3U);
+}
+
 TEST(MovePickerSymmetryTest, BareKing_BeyondDepthLimit_IsNotPruned) {
   ::TestNode base{"4k4/9/9/9/9/9/9/9/9 b G2r2b3g4s4n4l18p 1", NodeType::kOrNode};
   Position& pos = base.Pos();

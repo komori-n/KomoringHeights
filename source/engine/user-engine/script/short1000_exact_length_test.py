@@ -15,13 +15,14 @@ from pathlib import Path
 
 import normal_engine
 import run_usi_cases as runner
+from job_limit import cap_jobs
 
 FIXTURE = Path(__file__).resolve().parent.parent / "tests/integration/short1000_exact_length.yaml"
 MIN_CASES = 30
 # 全問の最大は約250万 node。時間でなく node 数で打ち切り、負荷で手数が変わらないようにする。
 NODES_LIMIT = 20_000_000
 # 他の Python テストも同時に走るので、全 CPU は使わない。
-JOBS = min(8, os.cpu_count() or 1)
+JOBS = cap_jobs(min(8, os.cpu_count() or 1))
 
 
 def run_fixture(case_file):

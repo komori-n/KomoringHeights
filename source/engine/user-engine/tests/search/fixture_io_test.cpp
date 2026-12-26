@@ -1,8 +1,10 @@
 #include "komori/diagnostic/fixture_io.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -10,6 +12,20 @@ namespace komori::diagnostic {
 namespace {
 constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
 constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+
+struct [[gnu::packed]] Record {
+  std::uint32_t word;
+  std::uint64_t key;
+  std::uint8_t flags;
+};
+
+void ProcessFields(FixtureIo& io, std::vector<Record>& records) {
+  for (auto& record : records) {
+    record.word = static_cast<std::uint32_t>(io.Integer(record.word, 4));
+    record.key = io.Integer(record.key);
+    record.flags = static_cast<std::uint8_t>(io.Integer(record.flags, 1));
+  }
+}
 }  // namespace
 
 TEST(FixtureIoTest, IntegerWritesLittleEndian) {
@@ -81,6 +97,49 @@ TEST(FixtureIoTest, DefaultMaskKeepsCanonicalHashEqualToHash) {
   io.Integer(0x1234, 2);
   io.Integer(0xDEADBEEFULL, 4);
   EXPECT_EQ(io.CanonicalHash(), io.Hash());
+}
+
+TEST(FixtureIoTest, RecordsMatchIntegerPerField) {
+  std::vector<Record> records{{0x0A00'0155U, 0x0102'0304'0506'0708ULL, 0x80}, {0xFE00'0000U, 0, 0x3F}, {1, 2, 3}};
+  const auto count = records.size();
+
+  std::ostringstream fields_output;
+  FixtureIo fields_writer{&fields_output};
+  ProcessFields(fields_writer, records);
+  std::ostringstream output;
+  FixtureIo writer{&output};
+  writer.Records(records.data(), count);
+  ASSERT_TRUE(writer.Good());
+  EXPECT_EQ(output.str(), fields_output.str());
+  EXPECT_EQ(writer.Hash(), fields_writer.Hash());
+  EXPECT_EQ(writer.Size(), fields_writer.Size());
+
+  FixtureIo hasher{nullptr};
+  hasher.Records(records.data(), count);
+  EXPECT_EQ(hasher.Hash(), writer.Hash());
+
+  std::istringstream input{output.str()};
+  FixtureIo reader{nullptr, &input};
+  std::vector<Record> restored(count);
+  reader.Records(restored.data(), count);
+  ASSERT_TRUE(reader.Good());
+  EXPECT_EQ(std::memcmp(restored.data(), records.data(), count * sizeof(Record)), 0);
+  EXPECT_EQ(reader.Hash(), writer.Hash());
+  EXPECT_EQ(reader.CanonicalHash(), kFnvOffset);
+  EXPECT_EQ(reader.Size(), writer.Size());
+}
+
+TEST(FixtureIoTest, FailedRecordsKeepPosition) {
+  std::vector<Record> records(2);
+  std::istringstream truncated_input{std::string(2 * sizeof(Record) - 1, '\0')};
+  FixtureIo truncated{nullptr, &truncated_input};
+  truncated.Records(records.data(), records.size());
+  EXPECT_EQ(truncated.Failure(), "unexpected end of input at byte 0");
+  EXPECT_EQ(truncated.Size(), 0U);
+
+  FixtureIo limited{nullptr, nullptr, 2 * sizeof(Record) - 1};
+  limited.Records(records.data(), records.size());
+  EXPECT_EQ(limited.Failure(), "payload limit (width=26 limit=25) at byte 0");
 }
 
 TEST(FixtureIoTest, BeginSectionResetsHashesButKeepsSize) {

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -12,7 +13,6 @@
 #include "komori/search/construct/port/pv_core_port.hpp"
 #include "komori/search/monitor/search_monitor.hpp"
 #include "komori/search/pv/memo_exact_solver.hpp"
-#include "komori/search/pv/memo_line.hpp"
 #include "komori/shogi/node.hpp"
 #include "komori/shogi/typedefs.hpp"
 
@@ -74,8 +74,6 @@ struct RetSqAnswer {
  */
 class RetSqOracle {
  public:
-  using Rule = memo_exact::Rule;
-
   struct Options {
     /// 破棄のときに読み数を足す先。
     std::uint64_t* reads_sink{nullptr};
@@ -83,10 +81,9 @@ class RetSqOracle {
     bool roll_back_nodes{false};
   };
 
-  RetSqOracle(PvCorePort& core, std::uint64_t read_limit, Rule rule = Rule::kRetSq)
-      : RetSqOracle{core, read_limit, rule, Options{}} {}
-  RetSqOracle(PvCorePort& core, std::uint64_t read_limit, Rule rule, Options options)
-      : core_{&core}, reads_sink_{options.reads_sink}, solver_{core.MakeMemoExactSolver(read_limit, rule)} {
+  RetSqOracle(PvCorePort& core, std::uint64_t read_limit) : RetSqOracle{core, read_limit, Options{}} {}
+  RetSqOracle(PvCorePort& core, std::uint64_t read_limit, Options options)
+      : core_{&core}, reads_sink_{options.reads_sink}, solver_{core.MakeMemoExactSolver(read_limit)} {
     if (options.roll_back_nodes) {
       rollback_.emplace(core);
     }
@@ -140,6 +137,14 @@ class RetSqOracle {
     const int len = solver_.Shortest(n, max_cap, ret_depth);
     return FromShortest(len);
   }
+  /// 上限や停止のほかに、`give_up(読み数)` が真になった読みも打ち切る `Shortest`。続く読みは元の条件だけで止まる。
+  RetSqAnswer ShortestUnless(Node& n, int max_cap, const std::function<bool(std::uint64_t)>& give_up) {
+    const auto stop_check = solver_.StopCheck();
+    solver_.SetStopCheck([&](std::uint64_t reads) { return (stop_check && stop_check(reads)) || give_up(reads); });
+    const auto answer = Shortest(n, max_cap);
+    solver_.SetStopCheck(stop_check);
+    return answer;
+  }
 
   /// 合駒 `pt` を取り返した局面(返却局面)の最短手数。返却局面の node 数は monitor から戻す。
   RetSqAnswer ShortestReturned(Node& n, PieceType pt, int max_cap) {
@@ -168,29 +173,13 @@ class RetSqOracle {
     return a;
   }
 
-  /// 合 `d` が無効合か(旧メモ定義の `IsDropInvalidGeneral`)。`kMate` が無効合。
-  RetSqAnswer DropInvalid(Node& n, Move d, int max_l_cap) {
-    int min_anc = memo_exact::kNoAncDep;
-    const bool invalid = solver_.IsDropInvalidGeneral(n, d, max_l_cap, min_anc);
-    RetSqAnswer a = Flags();
-    a.len = max_l_cap;
-    a.kind =
-        invalid ? RetSqAnswer::Kind::kMate : (a.Settled() ? RetSqAnswer::Kind::kNoMate : RetSqAnswer::Kind::kUnknown);
-    return a;
-  }
-
   /// これまでの読みが全て読み切りだったか(尽きも打切りもない)。
-  bool AllSettled() const { return !solver_.Exhausted() && solver_.Cutoffs() == 0; }
+  bool AllSettled() const { return solver_.Settled(); }
   std::uint64_t CutoffCount() const { return solver_.Cutoffs(); }
   /// これまでに打切りがあったか。
   bool AnyCutOff() const { return solver_.Cutoffs() != 0; }
   /// 読みの上限が尽きているか。
   bool BudgetOut() const { return solver_.Exhausted(); }
-
-  /// `len` 手の詰みを読み切った後に、根 `n` の最短手順を取り出す。
-  std::optional<MovesFromRoot> ExtractShortestLine(Node& n, int len, std::uint64_t step_budget) {
-    return memo_exact::ExtractRetSqShortestLine(solver_, n, len, step_budget);
-  }
 
  private:
   RetSqAnswer Flags() const {

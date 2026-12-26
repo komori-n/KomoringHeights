@@ -99,6 +99,13 @@ class LocalExpansion {
                        [&](Square to) { return initial_attacks.Get(n.Pos(), to)[static_cast<std::size_t>(us)] != 0; });
     }
 
+    if (detail::LazyPhiOpenThreshold() != 0) {
+      lazy_open_phi_ = detail::LazyPhiOpenThreshold();
+    } else if (type == NodeType::kOrNode && detail::tl_edge_cost_enabled) {
+      lazy_open_phi_ = detail::kNonPromotionOpenPn;
+      early_open_cost_ = detail::kNonPromotionOpenPn;
+    }
+    std::bitset<kMaxMovesPerNode> phi_opened_next;
     for (const auto [i_raw, move] : WithIndex<std::uint32_t>(mp_)) {
       assert(board_keys[i_raw] == n.BoardKeyAfter(move.move));
       // relaxed展開のbreakより後の手を評価しないよう、走査した時点で評価値を設定する。
@@ -113,12 +120,18 @@ class LocalExpansion {
             initial.check_pn != kNoCheckPn ? initial.check_pn : CheckPnOf(n.Pos(), move.move, initial_attacks);
         edges_[i_raw] = detail::SaturateEdgeCost(detail::CheckEdgeCost(check_pn, edge_weight_));
       }
-      auto action = HandleLazyExpansion<S>(i_raw, result, type, false);
+      const bool phi_opened = phi_opened_next[i_raw];
+      auto action = HandleLazyExpansion<S>(i_raw, result, type, phi_opened);
       if (action == LazyAction::kContinue) {
         const auto maybe_final = ApplyObviousFinalCheck<S>(tt, n, move.move, visit_state, result, board_keys[i_raw]);
         if (maybe_final) {
           result = *maybe_final;
           action = HandleLazyExpansion<S>(i_raw, result, type, true);
+        }
+      }
+      if (action != LazyAction::kSkip && !result.IsFinal() && result.Phi(type) >= lazy_open_phi_) {
+        if (const auto maybe_next = lazy_expansion_.Next(i_raw)) {
+          phi_opened_next.set(*maybe_next);
         }
       }
 
@@ -155,6 +168,14 @@ class LocalExpansion {
       }
     }
 
+    if (early_open_cost_ != 0 && phi_opened_next.any()) {
+      for (std::uint32_t i_raw = 0; i_raw < initialized_size_; ++i_raw) {
+        if (phi_opened_next[i_raw]) {
+          AddEarlyOpenCost(i_raw);
+        }
+      }
+    }
+
     child_results_.FinalizeInitialization();
   }
 
@@ -169,7 +190,7 @@ class LocalExpansion {
   bool DoesHaveOldChild() const { return has_old_child_; }
 
   /// 並び順 `i` 番目の子へ渡す pn のしきい値から引く量。
-  PnDn EdgeCostAt(std::uint32_t i) const { return edge_weight_ == 0 ? 0 : edges_[child_results_.RawIndex(i)]; }
+  PnDn EdgeCostAt(std::uint32_t i) const { return RawEdgeCost(child_results_.RawIndex(i)); }
 
   Span<const ExtMove> Moves() const { return mp_; }
 
@@ -199,6 +220,7 @@ class LocalExpansion {
     }
     child_results_.Restore(snapshot.children);
     lazy_expansion_.Restore(snapshot.lazy);
+    early_opened_.reset();
   }
 
   ExpansionView<ResultComparer> GetView() const { return {mp_, child_results_}; }
@@ -261,12 +283,23 @@ class LocalExpansion {
         tt->StoreAfter(n, mp_[i_raw].move, search_result);
       }
     }
-    if (edge_weight_ != 0 && !search_result.IsFinal()) {
+    if (const PnDn edge_cost = RawEdgeCost(i_raw); edge_cost != 0 && !search_result.IsFinal()) {
       auto with_edge = search_result;
-      with_edge.AddUnknownPn(edges_[i_raw]);
+      with_edge.AddUnknownPn(edge_cost);
       child_results_.Update(i, with_edge);
     } else {
       child_results_.Update(i, search_result);
+    }
+
+    if (!search_result.IsFinal() && child_results_[i_raw].Phi(n.GetNodeType()) >= lazy_open_phi_) {
+      if (std::optional<std::uint32_t> maybe_next = NextUnexcluded(i_raw)) {
+        if (!child_results_.IsActive(*maybe_next)) {
+          if (early_open_cost_ != 0) {
+            AddEarlyOpenCost(*maybe_next);
+          }
+          child_results_.Activate(*maybe_next);
+        }
+      }
     }
 
     if (!orig_was_final && search_result.IsFinal()) {
@@ -400,6 +433,21 @@ class LocalExpansion {
                : retrieved.result;
   }
 
+  PnDn RawEdgeCost(std::uint32_t i_raw) const {
+    return (edge_weight_ == 0 ? 0 : edges_[i_raw]) + (early_opened_[i_raw] ? early_open_cost_ : 0);
+  }
+
+  /// 並べる前の `i_raw` に、決着を待たずに公開した分の辺のコストを足す。
+  void AddEarlyOpenCost(std::uint32_t i_raw) {
+    if (child_results_[i_raw].IsFinal()) {
+      return;
+    }
+    early_opened_.set(i_raw);
+    auto with_cost = child_results_[i_raw];
+    with_cost.AddUnknownPn(early_open_cost_);
+    child_results_.ReplaceForInit(i_raw, with_cost);
+  }
+
   template <LookupMode S>
   LazyAction HandleLazyExpansion(std::uint32_t i_raw,
                                  const tt::SearchResult& result,
@@ -481,6 +529,10 @@ class LocalExpansion {
   std::array<detail::EdgeCostValue, kMaxMovesPerNode>
       edges_;  ///< `edge_weight_ != 0` のとき、未決着で走査済みの子だけ有効
   PnDn edge_weight_{};
+  PnDn lazy_open_phi_{kInfinitePnDn};  ///< 遅延候補の次の手を公開する φ 値の下限
+  PnDn early_open_cost_{};
+  /// `early_open_cost_` を足した子。前の手が後で決着しても、次に展開するまでは足したままにする。
+  std::bitset<kMaxMovesPerNode> early_opened_{};
   std::uint32_t initialized_size_{};  ///< 探索結果を設定済みの先頭要素数
   LazyExpansionTable lazy_expansion_;
   ChildResults<ResultComparer> child_results_;

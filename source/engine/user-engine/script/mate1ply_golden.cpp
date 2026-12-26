@@ -182,6 +182,9 @@ bool IsStaticallyValid(const Board& b) {
       if (!c.exists) {
         continue;
       }
+      if (c.type == 15) {  // 成金は存在しないが、SFEN の "+G" は読めてしまう
+        return false;
+      }
       if (c.type == 8) {
         ++kings[c.color];
         continue;
@@ -235,7 +238,7 @@ bool IsOnBoard(int file, int rank) {
 /// 駒種の重み (PAWN..GOLD の素の駒, 成駒, 玉は別扱い)
 int PickType(Rng& rng) {
   // 歩 香 桂 銀 角 飛 金 と 成香 成桂 成銀 馬 龍
-  static const int kWeights[] = {0, 24, 8, 8, 12, 8, 8, 14, 0, 0, 5, 1, 1, 3, 4, 4};
+  static const int kWeights[] = {0, 24, 8, 8, 12, 8, 8, 14, 0, 5, 1, 1, 3, 4, 4, 0};
   int total = 0;
   for (const int w : kWeights) {
     total += w;
@@ -432,6 +435,16 @@ std::ostream& OpenOut(const std::string& path, std::ofstream& file) {
   return file;
 }
 
+/// バッファを吐き出し、書き込みに失敗していれば非 0 を返す。
+int FinishOut(std::ostream& out) {
+  out.flush();
+  if (!out) {
+    std::cerr << "write failed\n";
+    return 3;
+  }
+  return 0;
+}
+
 std::vector<std::string> ReadLines(const std::string& path) {
   std::ifstream in(path);
   if (!in) {
@@ -493,7 +506,7 @@ int CmdFuzz(const std::map<std::string, std::string>& opt) {
     }
   }
   std::cerr << "fuzz: " << seen.size() << " positions from " << attempts << " attempts\n";
-  return 0;
+  return FinishOut(out);
 }
 
 int CmdMutate(const std::map<std::string, std::string>& opt) {
@@ -527,7 +540,7 @@ int CmdMutate(const std::map<std::string, std::string>& opt) {
     }
   }
   std::cerr << "mutate: " << produced << " positions from " << src_lines.size() << " sources\n";
-  return 0;
+  return FinishOut(out);
 }
 
 int CmdEval(const std::map<std::string, std::string>& opt) {
@@ -545,11 +558,15 @@ int CmdEval(const std::map<std::string, std::string>& opt) {
     const auto r = Evaluate(pos);
     out << line << '\t' << MoveText(r.mate_1ply) << '\t' << MoveText(r.for_pv) << '\n';
   }
-  return 0;
+  return FinishOut(out);
 }
 
 int CmdCheck(const std::map<std::string, std::string>& opt) {
   const auto lines = ReadLines(opt.at("in"));
+  if (lines.empty()) {
+    std::cerr << "no positions in " << opt.at("in") << "\n";
+    return 1;
+  }
   const int show = opt.count("show") ? std::stoi(opt.at("show")) : 10;
   Position pos;
   StateInfo si;
@@ -661,7 +678,7 @@ int CmdSelect(const std::map<std::string, std::string>& opt) {
     out << lines[i] << '\n';
   }
   std::cerr << "select: " << chosen.size() << " of " << lines.size() << " lines, " << buckets.size() << " buckets\n";
-  return 0;
+  return FinishOut(out);
 }
 
 int CmdBench(const std::map<std::string, std::string>& opt) {
@@ -748,5 +765,9 @@ int main(int argc, char** argv) {
     Usage();
   }
   Threads.set(0);
+  // check / stats / bench の出力と、--out を指定しない場合の出力をここで確かめる
+  if (rc == 0) {
+    rc = FinishOut(std::cout);
+  }
   return rc;
 }

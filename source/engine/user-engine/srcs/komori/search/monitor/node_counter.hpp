@@ -115,6 +115,15 @@ class NodeCounter {
     ++hist_idx_;
   }
 
+  /// thread 別 counter の node 数を戻した後に、戻す前の履歴を今の数までに抑える。今の数を超える履歴が残ると、`Nps()` の
+  /// 差が桁あふれし、`PvFixture` も保存を拒む。
+  void CapHistory() {
+    const auto count = NodeCount();
+    for (std::uint32_t i = 0; i < std::min(hist_idx_, kHistLen); ++i) {
+      mc_hist_[i] = std::min(mc_hist_[i], count);
+    }
+  }
+
   std::uint64_t Nps() const {
     const auto curr = now_();
     const auto time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(curr - start_time_).count();

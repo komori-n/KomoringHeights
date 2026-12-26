@@ -67,10 +67,10 @@ TEST(PvOneLevelBudgetTest, TimeNodesAndInsufficientReserveDenyWithoutFreshAllowa
 class PvOneLevelProofTest : public testing::Test {
  protected:
   PvOneLevelProofTest()
-      : monitor_{Span<std::atomic_uint64_t*>{counters_},    &stop_, 1, 1000, std::numeric_limits<TimePoint>::max(),
+      : monitor_{Span<std::atomic_uint64_t*>{counters_},    &stop_, 1000, std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(), 1} {
     tt_.Resize(16);
-    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
   }
   void SetUp() override {
     n_.Pos().set_nodes(&nodes_);

@@ -64,7 +64,8 @@ class PackageReleaseTest(unittest.TestCase):
             self.assertEqual(brand[name], path.read_bytes(), name)
 
     def test_rejects_missing_translation_and_unknown_file(self):
-        for names in (["KomoringHeights-linux-AVX2"], ["user-linux-AVX2"]):
+        unsigned = ["KomoringHeights-android-arm64-v8a", "KomoringHeights-2.0.0-shogidroid2-unsigned.apk"]
+        for names in (["KomoringHeights-linux-AVX2"], ["user-linux-AVX2"], unsigned):
             with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
                 artifacts = make_artifacts(Path(tmp), names)
                 with self.assertRaises(package_release.PackageError):
@@ -75,6 +76,18 @@ class PackageReleaseTest(unittest.TestCase):
         self.assertIn("KomoringHeights-2.0.0-rc.1-windows-AVX2.zip", body)
         self.assertIn("https://github.com/owner/repo/tree/kh-v2.0.0-rc.1", body)
         self.assertNotIn("{", body)
+
+    def test_body_starts_with_warning_only_for_rc(self):
+        body = package_release.build_body("kh-v2.0.0-rc.5", "owner/repo")
+        warning = package_release.RC_WARNING.format(base="2.0.0")
+        self.assertTrue(body.startswith("> [!WARNING]\n> これは 2.0.0 のリリース候補版（rc）です。"))
+        self.assertIn("> This is a release candidate for 2.0.0.", body)
+
+        final = package_release.build_body("kh-v2.0.0", "owner/repo")
+        self.assertNotIn("[!WARNING]", final)
+        self.assertNotIn("release candidate", final)
+        # 版名と断り書きのほかは、rc と正式版で同じ本文になる。
+        self.assertEqual(body.removeprefix(warning).replace("2.0.0-rc.5", "2.0.0"), final)
 
 
 if __name__ == "__main__":

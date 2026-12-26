@@ -33,6 +33,11 @@ inline MateResolution MakeNonWitnessResolution(const NodeValue& update) {
   return MateResolution{update, nullptr, false};
 }
 
+/// `value` の先の手順が `witness` で揃っているか。詰み上がりは続く手が無いので、空の証人で揃う。
+inline bool HasCompleteWitness(const NodeValue& value, const PvNodePtr<const PvWitnessNode>& witness) {
+  return witness != nullptr || (value.pn == 0 && value.len == MateLen::Zero());
+}
+
 inline PvWitnessContext WitnessContext(const Node& n) {
   return {n.BoardKey(), n.GetPathKey(), n.OrHand(), n.AndHand(), n.GetDepth(), n.GetNodeType()};
 }

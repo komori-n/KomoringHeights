@@ -18,6 +18,9 @@ JOBS=`grep -c ^processor /proc/cpuinfo 2>/dev/null`
 if [ "$JOBS" -gt 8 ]; then
   JOBS=8
 fi
+if [[ "${MAX_JOBS:-}" =~ ^[1-9][0-9]*$ ]] && ((MAX_JOBS < JOBS)); then
+  JOBS="$MAX_JOBS"
+fi
 
 ARCHCPUS='*'
 COMPILERS="clang++,g++"

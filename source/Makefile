@@ -460,6 +460,7 @@ ifeq ($(YANEURAOU_EDITION),USER_ENGINE)
                engine/user-engine/srcs/komori/search/engine/komoring_heights.cpp \
                engine/user-engine/srcs/komori/diagnostic/pv_build_provenance.cpp \
                engine/user-engine/srcs/komori/search/engine/komoring_heights_fixture.cpp \
+               engine/user-engine/srcs/komori/search/engine/komoring_heights_root_retsq.cpp \
                engine/user-engine/srcs/komori/search/core/search_core.cpp \
                engine/user-engine/srcs/komori/search/core/search_core_diagnostics.cpp \
                engine/user-engine/srcs/komori/search/construct/display/display_stage.cpp \
@@ -631,6 +632,12 @@ OBJECTS  = $(addprefix $(OBJDIR)/, $(SOURCES:.cpp=.o))
 DEPENDS  = $(OBJECTS:.o=.d)
 BUILD_CONFIG = $(OBJDIR)/.build-config
 
+# compile だけを ccache 経由にして、同じ内容の翻訳単位を worktree をまたいで再利用する（link は通さない）。
+# COMPILER がすでに ccache への symlink なら二重に包まない。CCACHE= で無効にできる。engine に -g は付かないので cwd は key に入らない。
+ifndef CCACHE
+CCACHE := $(shell p=$$(command -v $(COMPILER)); { [ -n "$$p" ] && [ "$$(basename "$$(readlink -f "$$p")")" = ccache ]; } || command -v ccache)
+endif
+
 all: normal
 .PHONY : all normal pgo clean FORCE_BUILD_CONFIG
 
@@ -652,7 +659,7 @@ $(TARGET): $(OBJECTS) $(LIBS) $(BUILD_CONFIG) Makefile
 
 $(OBJDIR)/%.o: %.cpp $(BUILD_CONFIG)
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
-	$(COMPILER) $(CPPFLAGS) $(INCLUDE) -o $@ -c $<
+	$(CCACHE) $(COMPILER) $(CPPFLAGS) $(INCLUDE) -o $@ -c $<
 
 # https://gcc.gnu.org/onlinedocs/gcc/x86-Options.html
 
@@ -660,6 +667,7 @@ $(OBJDIR)/%.o: %.cpp $(BUILD_CONFIG)
 # ビルドターゲット
 
 # 通常使用。
+# DEBUG=ON は別 OBJDIR・別 TARGET に作るので、通常版の成功記録は付けない。
 # 診断ビルドは通常版の stamp（obj/.build-success）とマニフェストを書き換えない。
 # 診断ビルドの条件は、次のいずれかを満たすこと。
 #   - PGO を指定した
@@ -669,6 +677,9 @@ $(OBJDIR)/%.o: %.cpp $(BUILD_CONFIG)
 # 診断ビルドでは stamp の削除とマニフェストの書込を行わない。引数なしの make normal は従来どおり書く。
 DIAG_BUILD =
 ifneq ($(PGO)$(strip $(EXTRA_CPPFLAGS)),)
+  DIAG_BUILD = 1
+endif
+ifeq ($(DEBUG),ON)
   DIAG_BUILD = 1
 endif
 ifeq ($(origin OBJDIR),command line)

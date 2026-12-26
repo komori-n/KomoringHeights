@@ -65,7 +65,6 @@ TEST(SearchMonitorTest, PvPhaseScopeEnablesProgressOutsidePvBudgetScope) {
   std::uint64_t now = 0;
   SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},
                         nullptr,
-                        1,
                         100,
                         std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(),
@@ -103,7 +102,6 @@ TEST(SearchMonitorTest, BlockingProgressPrintsOnFirstCallAfterIntervalWithoutTtW
   std::uint64_t now = 0;
   SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},
                         nullptr,
-                        1,
                         100,
                         std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(),
@@ -128,11 +126,10 @@ TEST(SearchMonitorTest, BlockingProgressPrintsOnFirstCallAfterIntervalWithoutTtW
 TEST(SearchMonitorTest, ReportsExplicitNodeLimit) {
   std::atomic_uint64_t nodes{0};
   NodeCounters counters{&nodes};
-  SearchMonitor finite{Span<std::atomic_uint64_t*>{counters}, nullptr, 1, 0,
+  SearchMonitor finite{Span<std::atomic_uint64_t*>{counters}, nullptr, 0,
                        std::numeric_limits<TimePoint>::max(), 100,     1};
-  SearchMonitor unlimited{
-      Span<std::atomic_uint64_t*>{counters},     nullptr, 1, 0, std::numeric_limits<TimePoint>::max(),
-      std::numeric_limits<std::uint64_t>::max(), 1};
+  SearchMonitor unlimited{Span<std::atomic_uint64_t*>{counters},     nullptr, 0, std::numeric_limits<TimePoint>::max(),
+                          std::numeric_limits<std::uint64_t>::max(), 1};
   EXPECT_TRUE(finite.HasNodeLimit());
   EXPECT_FALSE(unlimited.HasNodeLimit());
 }
@@ -155,7 +152,6 @@ TEST(SearchMonitorTest, PvStopPollingPrintsFromNestedWorkOnlyOnMainThread) {
     std::uint64_t now = 0;
     SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},
                           nullptr,
-                          1,
                           interval,
                           std::numeric_limits<TimePoint>::max(),
                           std::numeric_limits<std::uint64_t>::max(),
@@ -199,7 +195,6 @@ TEST(SearchMonitorTest, TickPvProgressPrintsWithoutStopPolling) {
   std::uint64_t now = 0;
   SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},
                         nullptr,
-                        1,
                         1000,
                         std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(),
@@ -230,7 +225,7 @@ TEST(SearchMonitorTest, RemainingTimeUsesStopClockAndDoesNotStopOrExtend) {
   NodeCounters counters{&nodes};
   std::uint64_t now = 1000;
   SearchMonitor monitor{
-      Span<std::atomic_uint64_t*>{counters}, nullptr, 1, 0, 5000, std::numeric_limits<std::uint64_t>::max(), 1, [&now] {
+      Span<std::atomic_uint64_t*>{counters}, nullptr, 0, 5000, std::numeric_limits<std::uint64_t>::max(), 1, [&now] {
         return now;
       }};
   EXPECT_EQ(monitor.RemainingMs(0), 5000);
@@ -333,7 +328,7 @@ TEST(SearchMonitorTest, NodeLimitStopsWithoutPeriodicAlarmTick) {
   std::atomic_uint64_t nodes{334};
   NodeCounters node_counters{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 1, 0,
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 0,
                         std::numeric_limits<TimePoint>::max(),      334,   1};
 
   EXPECT_TRUE(monitor.ShouldStop(0));
@@ -346,10 +341,41 @@ TEST(SearchMonitorTest, NodeLimitSumsPerThreadCounters) {
   std::atomic_uint64_t thread1_nodes{200};
   std::array<std::atomic_uint64_t*, 2> nodes{&thread0_nodes, &thread1_nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{nodes}, &stop, 1, 0, std::numeric_limits<TimePoint>::max(), 334, 2};
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{nodes}, &stop, 0, std::numeric_limits<TimePoint>::max(), 334, 2};
 
   EXPECT_TRUE(monitor.ShouldStop(0));
   EXPECT_NE(monitor.StopReason() & kNodeLimit, 0U);
+}
+
+// 返却則の読みは、終わると node 数を戻す。戻す前の履歴が残ると、差が桁あふれして巨大な値になる。
+TEST(SearchMonitorTest, NpsIgnoresNodesRolledBackAfterPrinting) {
+  std::uint64_t now = 0;
+  std::atomic_uint64_t nodes{0};
+  NodeCounters node_counters{&nodes};
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters},
+                        nullptr,
+                        100,
+                        std::numeric_limits<TimePoint>::max(),
+                        std::numeric_limits<std::uint64_t>::max(),
+                        1,
+                        [&now] { return now; }};
+  std::uint32_t prints = 0;
+  monitor.SetPvProgress([&prints] { ++prints; });
+  for (std::uint64_t i = 1; i <= NodeCounter::kHistLen; ++i) {
+    now = i * 100;
+    nodes = 1000 + i * 500;
+    monitor.TickBlockingProgress(0);
+  }
+  ASSERT_EQ(prints, NodeCounter::kHistLen);
+
+  nodes.fetch_sub(8000);
+  monitor.AddRolledBack(8000);
+  ASSERT_EQ(monitor.NodeCount(), 1000U);
+  EXPECT_EQ(monitor.Nps(), 0U);
+
+  now = 2100;
+  nodes = 5000;
+  EXPECT_EQ(monitor.Nps(), 2000U);  // 最も古い表示(100 ms)から 2 秒で、戻した後に 4000 node 進んだ
 }
 
 TEST(SearchMonitorTest, ExplicitTimeLimitStopsWhileUnlimitedTimeContinues) {
@@ -364,7 +390,6 @@ TEST(SearchMonitorTest, ExplicitTimeLimitStopsWhileUnlimitedTimeContinues) {
   std::atomic_bool unlimited_stop{false};
   SearchMonitor limited{Span<std::atomic_uint64_t*>{limited_node_counters},
                         &limited_stop,
-                        1,
                         0,
                         1,
                         std::numeric_limits<std::uint64_t>::max(),
@@ -372,7 +397,6 @@ TEST(SearchMonitorTest, ExplicitTimeLimitStopsWhileUnlimitedTimeContinues) {
                         clock};
   SearchMonitor unlimited{Span<std::atomic_uint64_t*>{unlimited_node_counters},
                           &unlimited_stop,
-                          1,
                           0,
                           std::numeric_limits<TimePoint>::max(),
                           std::numeric_limits<std::uint64_t>::max(),
@@ -395,7 +419,7 @@ TEST(SearchMonitorTest, PvConstructionGraceExtendsTimeLimitWithoutExternalStop) 
   std::atomic_uint64_t nodes{0};
   NodeCounters node_counters{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 1,    0, 1,
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 0,    1,
                         std::numeric_limits<std::uint64_t>::max(),  1,     clock};
 
   now = 110;
@@ -415,7 +439,7 @@ TEST(SearchMonitorTest, PvConstructionGracePreservesExternalStopBeforeExtension)
   std::atomic_uint64_t nodes{0};
   NodeCounters node_counters{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 1,    0, 1,
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 0,    1,
                         std::numeric_limits<std::uint64_t>::max(),  1,     clock};
 
   stop.store(true, std::memory_order_release);
@@ -437,7 +461,7 @@ TEST(SearchMonitorTest, PvConstructionGraceDetectsExternalStopAfterExtension) {
   std::atomic_uint64_t nodes{0};
   NodeCounters node_counters{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 1,    0, 1,
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 0,    1,
                         std::numeric_limits<std::uint64_t>::max(),  1,     clock};
 
   now = 110;
@@ -462,7 +486,7 @@ TEST(SearchMonitorTest, ClockIgnoredSkipsTimeLimitButHonorsExternalStopAndKeepsA
   std::atomic_uint64_t first{5}, second{7};
   NodeCounters node_counters{&first, &second};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 1,    0, 100,
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 0,    100,
                         std::numeric_limits<std::uint64_t>::max(),  2,     clock};
 
   EXPECT_FALSE(monitor.SetClockIgnored(true));
@@ -487,7 +511,7 @@ TEST(SearchMonitorTest, ClockIgnoredHonorsExternalStop) {
   std::atomic_uint64_t nodes{0};
   NodeCounters node_counters{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 1,    0, 100,
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{node_counters}, &stop, 0,    100,
                         std::numeric_limits<std::uint64_t>::max(),  1,     clock};
 
   monitor.SetClockIgnored(true);
@@ -502,7 +526,7 @@ TEST(SearchMonitorTest, RestartLocalQueryPreservesExternalStop) {
   std::atomic_uint64_t nodes{7};
   NodeCounters counters{&nodes};
   std::atomic_bool cancel{true};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},     &cancel, 1, 0, std::numeric_limits<TimePoint>::max(),
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},     &cancel, 0, std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(), 1};
   monitor.RestartCooperativeLocalQuery();
   EXPECT_TRUE(monitor.ShouldStop(0));
@@ -518,7 +542,6 @@ TEST(SearchMonitorTest, PvIntegrityStopIsDistinctFromExternalStop) {
   std::atomic_bool external_stop{false};
   SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},
                         &external_stop,
-                        1,
                         0,
                         std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(),
@@ -537,7 +560,7 @@ TEST(SearchMonitorTest, ThreadCountReflectsCounterOwners) {
   std::atomic_uint64_t first{0}, second{0};
   NodeCounters counters{&first, &second};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},     &stop, 1, 0, std::numeric_limits<TimePoint>::max(),
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},     &stop, 0, std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(), 2};
   EXPECT_EQ(monitor.ThreadCount(), 2U);
 }

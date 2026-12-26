@@ -1,8 +1,8 @@
 COMPILER ?= clang++
 
-BASE_CPPFLAGS += -std=c++17 -fno-exceptions -O2 -MMD -MP -fpermissive
+BASE_CPPFLAGS += -std=c++17 -fno-exceptions -O2 -MD -MP -fpermissive
 BASE_CPPFLAGS += -DUNICODE -DNO_EXCEPTIONS -DTARGET_CPU=\"AVX2\" -DUSER_ENGINE
-BASE_CPPFLAGS += -g -Wall -Wextra
+BASE_CPPFLAGS += -Wall -Wextra
 LDFLAGS += -lpthread
 
 TEST_OBJDIR := ../../../test_obj/source/engine/user-engine/tests
@@ -72,7 +72,7 @@ COMMON_SRCS := \
     ../../testcmd/normal_test_cmd.cpp \
     ../../testcmd/benchmark.cpp
 
-.PHONY: clean test test-slow test-product-flags test-product-flags-locked run-test-product-flags test-assert-engine run-test-assert-engine test-pv-regressions lint-full lint-changed check-hooks run-test run-test-slow run-test-pv-regressions test-pv-regressions-construction run-test-pv-regressions-construction run-lint-full test-python test-binary pgo check-no-unit-test-code coverage docs FORCE_TEST_BUILD_CONFIG
+.PHONY: clean test test-slow test-product-flags test-product-flags-locked run-test-product-flags test-assert-engine run-test-assert-engine test-pv-regressions lint-full lint-changed check-hooks run-test run-test-slow run-slow-gtests run-test-pv-regressions run-test-pv-regressions-heavy test-pv-regressions-heavy test-pv-regressions-construction run-test-pv-regressions-construction run-lint-full test-python test-binary pgo check-no-unit-test-code check-gtest-names coverage docs FORCE_TEST_BUILD_CONFIG
 
 # -------------------------
 # 単体テスト
@@ -83,10 +83,27 @@ TEST_CPPFLAGS += $(BASE_CPPFLAGS)
 # VisitHistory の要約値を全件照合と突き合わせる診断を有効にする。
 TEST_CPPFLAGS += -DKOMORI_VISIT_HISTORY_VERIFY_SNAPSHOT
 TEST_CXXFLAGS += -pthread
+
+# デバッグ情報（-g）は翻訳単位の compile を約3割遅くし、ccache の key に cwd を入れて worktree 間の命中も妨げる。
+# 既定では付けない。gdb や lldb で test を追うときは TEST_DEBUG=1 を渡す（coverage と sanitizer では常に付ける）。
+TEST_DEBUG ?= 0
+ifneq ($(TEST_DEBUG)$(COVERAGE_BUILD)$(SANITIZE),0)
+TEST_CPPFLAGS += -g
+endif
+
+# compile だけを ccache 経由にして、同じ内容の翻訳単位を worktree をまたいで再利用する。
+# COMPILER がすでに ccache への symlink なら二重に包まない。CCACHE= で無効にできる。
+ifndef CCACHE
+CCACHE := $(shell p=$$(command -v $(COMPILER)); { [ -n "$$p" ] && [ "$$(basename "$$(readlink -f "$$p")")" = ccache ]; } || command -v ccache)
+endif
+COMPILE := $(CCACHE) $(COMPILER)
 TEST_LDFLAGS += $(LDFLAGS)
 
-COVERAGE_CPPFLAGS := -fcoverage-mapping -fprofile-instr-generate=kh-test.profraw
-COVERAGE_LDFLAGS := -fprofile-instr-generate=kh-test.profraw -fcoverage-mapping
+# %4m は全 process の結果を 4 個のファイルへ実行時に併合する指定。固定名だと並列の process が上書きし合う。
+COVERAGE_PROFRAW_DIR := $(COVERAGE_OBJROOT)/profraw
+COVERAGE_PROFILE_FLAG := -fprofile-instr-generate=$(COVERAGE_PROFRAW_DIR)/kh-test-%4m.profraw
+COVERAGE_CPPFLAGS := -fcoverage-mapping $(COVERAGE_PROFILE_FLAG)
+COVERAGE_LDFLAGS := $(COVERAGE_PROFILE_FLAG) -fcoverage-mapping
 
 ifeq ($(COVERAGE_BUILD),1)
 TEST_CPPFLAGS += $(COVERAGE_CPPFLAGS)
@@ -171,6 +188,7 @@ TEST_SOURCES := \
     srcs/komori/search/engine/komoring_heights.cpp \
     srcs/komori/diagnostic/pv_build_provenance.cpp \
     srcs/komori/search/engine/komoring_heights_fixture.cpp \
+    srcs/komori/search/engine/komoring_heights_root_retsq.cpp \
     srcs/komori/search/params/evaluation_parameters.cpp \
     srcs/komori/search/params/evaluation_parameters_loader.cpp \
     srcs/komori/search/params/search_parameter_json.cpp \
@@ -245,13 +263,12 @@ check-no-unit-test-code:
 #
 # ロックを残す理由:
 #   lint-full           : clang-tidy が全論理CPUで約37 processを並べ、システム全体で約7 GiB を使う。
-#   test-pv-regressions : engine を4つ並列に動かし約16 GiB を使う。回帰どうしを重ねると使用量が本数分増える。
+#   test-pv-regressions : engine を5つ前後並列に動かし約20 GiB を使う（test-slow の重い回帰局面も同じロックを取る）。回帰どうしを重ねると使用量が本数分増える。
 #   test-assert-engine  : LTO の engine build（全CPU）のあとに test-pv-regressions と同じ回帰局面を流す。
 #   test-product-flags  : 製品フラグの別 build（全CPU）のあとに gtest 全件（上限1800秒）を流す。
 # 回帰用を分けるのは、回帰が長い lint-full などを待たないため。Threads=1 の回帰局面は node 数が時間に依存せず、
-# 時間の上限（120秒）にも余裕があるので、CPUを取り合っても判定は揺れにくい。
-# ロックを外した test は gtest を1 process で順に実行する。test-slow と test-product-flags は GTEST_JOBS（既定4）個の process に分けて流す。大部分が単一スレッドで動く。
-# 並列なのは test binary の build（-j）だけである。
+# 期限（既定120秒）は load average 40 の所要の約2倍あるので、CPUを取り合っても判定は揺れにくい。
+# ロックを外した test、test-slow、test-product-flags の gtest は GTEST_JOBS 個の process に分けて流す。大部分が単一スレッドで動く。
 # 成果物（test_obj 以下の binary と stamp）は worktree ごとにあり、worktree 間で共有する書込先はない。
 HEAVY_LOCK_TIMEOUT ?= 3600
 HEAVY_LOCK_DIR ?= $(shell d=$$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) && printf '%s/kh-locks' "$$d")
@@ -288,6 +305,9 @@ test-product-flags-locked:
 test-pv-regressions:
 	$(call RUN_HEAVY_LOCKED,test-pv-regressions,$(REGRESSION_LOCK))
 
+test-pv-regressions-heavy:
+	$(call RUN_HEAVY_LOCKED,test-pv-regressions-heavy,$(REGRESSION_LOCK))
+
 test-pv-regressions-construction:
 	$(call RUN_HEAVY_LOCKED,test-pv-regressions-construction,$(REGRESSION_LOCK))
 
@@ -300,12 +320,14 @@ SLOW_GTESTS_FILE := tests/slow_gtests.txt
 GTEST_SELECT ?= fast
 PYTHON_TEST_SELECT ?= fast
 
-# slow / all は gtest-parallel（third-party/gtest-parallel）で GTEST_JOBS 個の process に分けて流す（失敗 test の出力は gtest-parallel が出す）。
-# fast は約5秒で、並列にしても縮まない（実測 5.2秒 → 5.7秒）ため順次のまま。submodule が未取得なら順次で流す。
+# gtest は gtest-parallel（third-party/gtest-parallel）で GTEST_JOBS 個の process に分けて流す（失敗 test の出力は gtest-parallel が出す）。
+# coverage と TSan（memory を多く使う）は、fast では順次で流す。submodule が未取得でも順次。
+# GTEST_JOBS の既定は 8 と環境変数 MAX_JOBS の小さいほう。明示した GTEST_JOBS は MAX_JOBS で抑えない。
 # GTEST_JOBS=1 でも gtest-parallel を通る。完全に順次へ戻すには GTEST_RUNNER= を渡す。
-GTEST_JOBS ?= 4
+GTEST_JOBS ?= $(shell python3 script/job_limit.py 8)
 GTEST_PARALLEL := ../../../third-party/gtest-parallel/gtest-parallel
 GTEST_RUNNER ?= $(if $(wildcard $(GTEST_PARALLEL)),python3 $(GTEST_PARALLEL) -w $(GTEST_JOBS))
+FAST_GTEST_RUNNER = $(if $(SANITIZE)$(filter 1,$(COVERAGE_BUILD)),,$(GTEST_RUNNER))
 
 # $(1): fast なら一覧を除外、slow なら一覧だけ、all なら全件を実行する。
 define RUN_KH_TEST
@@ -315,7 +337,7 @@ case "$(1)" in \
 	slow) filter="--gtest_filter=$$slow" ;; \
 	*) filter="" ;; \
 esac; \
-$(TEST_TIMEOUT_CMD) $(TEST_TIMEOUT_SEC) $(if $(filter-out fast,$(1)),$(GTEST_RUNNER)) ./$(TEST_TARGET) $$filter $(GTEST_FLAGS) || { \
+$(TEST_TIMEOUT_CMD) $(TEST_TIMEOUT_SEC) $(if $(filter fast,$(1)),$(FAST_GTEST_RUNNER),$(GTEST_RUNNER)) ./$(TEST_TARGET) $$filter $(GTEST_FLAGS) || { \
 	status=$$?; \
 	if [ $$status -eq 124 ]; then \
 		echo "$(TEST_TARGET) timed out after $(TEST_TIMEOUT_SEC)s"; \
@@ -326,11 +348,14 @@ $(TEST_TIMEOUT_CMD) $(TEST_TIMEOUT_SEC) $(if $(filter-out fast,$(1)),$(GTEST_RUN
 }
 endef
 
+check-gtest-names:
+	@python3 script/check_gtest_name_length.py
+
 # hook未導入を失敗にする（CI環境変数があるときだけ省く）。
 check-hooks:
 	@python3 script/check_hooks_installed.py
 
-run-test: check-no-unit-test-code test-python
+run-test: check-no-unit-test-code check-gtest-names test-python
 	rm -f $(TEST_OBJDIR)/.build-success
 	$(MAKE) --no-print-directory $(TEST_TARGET)
 	rm -rf $(TEST_OBJECTS:.o=.gcda)
@@ -341,55 +366,86 @@ run-test: check-no-unit-test-code test-python
 
 # PV まわり（手順構築・検証・修復・PV 並列化など）を変えたときに make test に加えて通す。CI は push では動かないため、手元で実行する。
 # 成功すると検査stampを書く（`build_artifact_manifest.py --kind slow --validate` で確かめる）。開始時に古いstampは消す。
-run-test-slow: TEST_TIMEOUT_SEC := $(TEST_SLOW_TIMEOUT_SEC)
+# 通常 engine を作る引数（test-slow の Threads=1 の重い回帰局面と assert 版が使う）。
+NORMAL_ENGINE_MAKE_ARGS ?= TARGET_CPU=AVX2 COMPILER=$(COMPILER)
+
+run-slow-gtests: TEST_TIMEOUT_SEC := $(TEST_SLOW_TIMEOUT_SEC)
+run-slow-gtests:
+	$(call RUN_KH_TEST,slow)
+
+# gtest と重い回帰局面は同時に流す。回帰側がロックを待つ間も gtest は進む。回帰の出力は gtest の後にまとめて出す。
+SLOW_REGRESSION_LOG = $(TEST_OBJDIR)/pv-regressions-heavy.log
+
 run-test-slow:
 	@python3 script/build_artifact_manifest.py --kind slow --remove
 	@python3 script/run_python_tests.py --select slow
-	@bash script/build_pv_mate1_scan.sh >/dev/null
 	@$(MAKE) --no-print-directory test-binary
 	$(MAKE) --no-print-directory $(TEST_TARGET)
-	$(call RUN_KH_TEST,slow)
-	@if [ "$(COVERAGE_BUILD)" != "1" ] && [ -z "$(SANITIZE)" ]; then \
+	@if [ "$(COVERAGE_BUILD)" = "1" ] || [ -n "$(SANITIZE)" ]; then \
+		$(MAKE) --no-print-directory run-slow-gtests; \
+	else \
+		$(MAKE) --no-print-directory -C ../.. normal $(NORMAL_ENGINE_MAKE_ARGS) || exit 1; \
+		$(MAKE) --no-print-directory test-pv-regressions-heavy > $(SLOW_REGRESSION_LOG) 2>&1 & pid=$$!; \
+		$(MAKE) --no-print-directory run-slow-gtests; gtest_status=$$?; \
+		wait $$pid; regression_status=$$?; \
+		cat $(SLOW_REGRESSION_LOG); \
+		[ $$gtest_status -eq 0 ] && [ $$regression_status -eq 0 ] && \
 		python3 script/build_artifact_manifest.py --kind slow --write; \
 	fi
 
 # PV 変更時に test-slow と合わせて実行する回帰局面（下の PV_REGRESSION_YAMLS と PV_REGRESSION_YAMLS_T1 の各ファイル）。
 # 通常 engine（../../kh-usi-engine）が必要で、既定の engine はソースより古いと実行の前に失敗する。全局面が通り、既定の engine を使ったときだけ検査stampを書く。
 # PV_REGRESSION_YAMLS_T1 は Threads=1 でだけ手順が決まる局面で、--threads 1 で実行する。
+# 1件が特に長い Threads=1 の局面は PV_REGRESSION_YAMLS_T1_HEAVY に分け、make test-slow が実行する。
 # 局面どうしは独立なので PV_REGRESSION_T1_JOBS 個の engine で並列に流す（engine ごとに USI_Hash 分の memory を使う）。
+# Threads=1 の局面は、--threads 4 の局面（PV_REGRESSION_YAMLS）の実行と同時に流す。
 PV_REGRESSION_ENGINE ?= ../../kh-usi-engine
+# 局面の期待値はこの置換表の大きさで確かめたもの。engine の既定値に任せない。
+PV_REGRESSION_HASH_MB := 4096
 PV_REGRESSION_YAMLS := tests/integration/pv_budget_regressions.yaml tests/integration/pv_display_rule.yaml
 PV_REGRESSION_YAMLS_T1 := tests/integration/pv_single_thread_regressions.yaml
+PV_REGRESSION_YAMLS_T1_HEAVY := tests/integration/pv_single_thread_heavy.yaml
 PV_REGRESSION_T1_JOBS ?= 4
+# 局面の go mate は既定で120秒。負荷下では期限の後の手順の確定にも数秒以上かかるので、その分を足す。
+PV_REGRESSION_T1_TIMEOUT_SEC ?= 180
+
+# $(1): --threads 4 の yaml、$(2): --threads 1 の yaml。全件の出力を yaml の並びで出し、1件でも落ちたら失敗する。
+define RUN_PV_REGRESSIONS
+set -e; d=$$(mktemp -d); trap 'rm -rf $$d' EXIT; \
+run() { id=$$1; case_file=$$2; shift 2; python3 script/run_usi_cases.py $$case_file -e $(PV_REGRESSION_ENGINE) --hash $(PV_REGRESSION_HASH_MB) "$$@" > $$d/$$id.out || touch $$d/$$id.rc; }; \
+n=0; for f in $(2); do n=$$((n+1)); run t1_$$n $$f --threads 1 --jobs $(PV_REGRESSION_T1_JOBS) --timeout-sec $(PV_REGRESSION_T1_TIMEOUT_SEC) & done; \
+n=0; for f in $(1); do n=$$((n+1)); run t4_$$n $$f --threads 4 --timeout-sec 120; done; \
+wait; fails=$$d/fails; : > $$fails; \
+n=0; for f in $(1); do n=$$((n+1)); echo "== $$f"; grep -v "\"status\": \"pass\"" $$d/t4_$$n.out || true; \
+	python3 script/summarize_failed_cases.py $$f < $$d/t4_$$n.out >> $$fails; [ ! -e $$d/t4_$$n.rc ] || rc=1; done; \
+n=0; for f in $(2); do n=$$((n+1)); echo "== $$f (threads 1)"; grep -v "\"status\": \"pass\"" $$d/t1_$$n.out || true; \
+	python3 script/summarize_failed_cases.py $$f < $$d/t1_$$n.out >> $$fails; [ ! -e $$d/t1_$$n.rc ] || rc=1; done; \
+if [ -n "$${rc:-}" ]; then cat $$fails; echo "test-pv-regressions failed: $$(wc -l < $$fails) failed case(s) (0 means the runner itself failed; see output above)"; exit 1; fi
+endef
 
 run-test-pv-regressions:
 	@if [ "$(PV_REGRESSION_ENGINE)" = "../../kh-usi-engine" ]; then python3 script/build_artifact_manifest.py --kind pv-regressions --remove; fi
 	@if [ "$(PV_REGRESSION_ENGINE)" = "../../kh-usi-engine" ]; then python3 script/build_artifact_manifest.py --kind pv-regressions --check-fresh; fi
-	@set -e; out=$$(mktemp); fails=$$(mktemp); trap 'rm -f $$out $$fails' EXIT; for f in $(PV_REGRESSION_YAMLS); do \
-		echo "== $$f"; \
-		python3 script/run_usi_cases.py $$f -e $(PV_REGRESSION_ENGINE) --threads 4 --timeout-sec 120 > $$out || rc=1; \
-		grep -v "\"status\": \"pass\"" $$out || true; \
-		python3 script/summarize_failed_cases.py $$f < $$out >> $$fails; \
-	done; for f in $(PV_REGRESSION_YAMLS_T1); do \
-		echo "== $$f (threads 1)"; \
-		python3 script/run_usi_cases.py $$f -e $(PV_REGRESSION_ENGINE) --threads 1 --jobs $(PV_REGRESSION_T1_JOBS) --timeout-sec 120 > $$out || rc=1; \
-		grep -v "\"status\": \"pass\"" $$out || true; \
-		python3 script/summarize_failed_cases.py $$f < $$out >> $$fails; \
-	done; if [ -n "$${rc:-}" ]; then cat $$fails; echo "test-pv-regressions failed: $$(wc -l < $$fails) failed case(s) (0 means the runner itself failed; see output above)"; exit 1; fi; \
-	if [ "$(PV_REGRESSION_ENGINE)" = "../../kh-usi-engine" ]; then \
+	@$(call RUN_PV_REGRESSIONS,$(PV_REGRESSION_YAMLS),$(PV_REGRESSION_YAMLS_T1))
+	@if [ "$(PV_REGRESSION_ENGINE)" = "../../kh-usi-engine" ]; then \
 		python3 script/build_artifact_manifest.py --kind pv-regressions --write; \
 	fi
+
+# make test-slow が呼ぶ。stamp は書かない（make test-pv-regressions の stamp は PV_REGRESSION_YAMLS_T1_HEAVY を含まない）。
+run-test-pv-regressions-heavy:
+	@python3 script/build_artifact_manifest.py --kind pv-regressions --check-fresh
+	@$(call RUN_PV_REGRESSIONS,,$(PV_REGRESSION_YAMLS_T1_HEAVY))
 
 # 根の返却則の読み（root_retsq_line）を切り、Threads=1 の回帰局面を通常の手順構築だけで解く。
 # 既定では短い問題の多くがその読みで終わり、構築を通らない。期待手数 +PV_CONSTRUCTION_MARGIN 手以内、
 # 手順あり、origin=fallback なしを確かめる（run_usi_cases.py --construction-margin）。検査stampは書かない。
-PV_CONSTRUCTION_YAMLS := $(PV_REGRESSION_YAMLS_T1) tests/integration/short1000_exact_length.yaml
+PV_CONSTRUCTION_YAMLS := $(PV_REGRESSION_YAMLS_T1) $(PV_REGRESSION_YAMLS_T1_HEAVY) tests/integration/short1000_exact_length.yaml
 PV_CONSTRUCTION_MARGIN ?= 2
 
 run-test-pv-regressions-construction:
 	@set -e; out=$$(mktemp); fails=$$(mktemp); trap 'rm -f $$out $$fails' EXIT; for f in $(PV_CONSTRUCTION_YAMLS); do \
 		echo "== $$f (threads 1, root_retsq_line=false)"; \
-		python3 script/run_usi_cases.py $$f -e $(PV_REGRESSION_ENGINE) --threads 1 --jobs $(PV_REGRESSION_T1_JOBS) --timeout-sec 120 \
+		python3 script/run_usi_cases.py $$f -e $(PV_REGRESSION_ENGINE) --hash $(PV_REGRESSION_HASH_MB) --threads 1 --jobs $(PV_REGRESSION_T1_JOBS) --timeout-sec $(PV_REGRESSION_T1_TIMEOUT_SEC) \
 			--setting root_retsq_line=false --construction-margin $(PV_CONSTRUCTION_MARGIN) > $$out || rc=1; \
 		grep -v "\"status\": \"pass\"" $$out || true; \
 		python3 script/summarize_failed_cases.py $$f < $$out >> $$fails; \
@@ -407,7 +463,7 @@ run-test-product-flags:
 # `normal` target は通常版の build stamp を書くため使わず、成果物を直接指定する（LTO は normal と同じ -flto を明示する）。
 ASSERT_ENGINE ?= ../../../build_obj/assert/kh-usi-engine
 ASSERT_ENGINE_OBJDIR ?= ../build_obj/assert/obj
-ASSERT_ENGINE_MAKE_ARGS ?= TARGET_CPU=AVX2 COMPILER=$(COMPILER)
+ASSERT_ENGINE_MAKE_ARGS ?= $(NORMAL_ENGINE_MAKE_ARGS)
 
 run-test-assert-engine:
 	mkdir -p $(dir $(abspath $(ASSERT_ENGINE)))
@@ -417,9 +473,12 @@ run-test-assert-engine:
 test-python:
 	@python3 script/run_python_tests.py --select $(PYTHON_TEST_SELECT)
 
-# 実binary（pv_mate1_scan）が要るPythonテスト。`make test` には含めず、`make test-slow` が build してから実行する。binaryが無いと失敗する。
+# 実binaryが要るPythonテスト。build に時間がかかるので `make test` には含めず、`make test-slow` がこれを呼ぶ。
 test-binary:
-	@python3 script/run_python_tests.py tests/binary/test_real_final_checker.py
+	@bash script/build_pv_mate1_scan.sh >/dev/null
+	@OUT=$(abspath out/exact_memo_probe) PROBE_SRC=$(abspath script/exact_memo_probe.cpp) EXTRA_CPPFLAGS=-O3 \
+		bash script/build_pv_mate1_scan.sh >/dev/null
+	@python3 script/run_python_tests.py tests/binary/test_real_final_checker.py tests/binary/test_exact_memo_probe.py
 
 # clang-tidy 本体を全翻訳単位へ実行する (約4分)。commit 時の clangd-tidy が実行しない
 # bugprone-use-after-move と bugprone-unchecked-optional-access を補う。PV 変更時や統合前に手動で回す。
@@ -450,16 +509,16 @@ $(TEST_TARGET): $(TEST_OBJECTS) $(TEST_LIBS) $(TEST_BUILD_CONFIG)
 
 $(TEST_OBJDIR)/%.o: %.cpp $(TEST_BUILD_CONFIG)
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
-	$(COMPILER) $(TEST_CPPFLAGS) $(TEST_OBJECT_WARNING_FLAGS) $(TEST_INCLUDE) -o $@ -c $<
+	$(COMPILE) $(TEST_CPPFLAGS) $(TEST_OBJECT_WARNING_FLAGS) $(TEST_INCLUDE) -o $@ -c $<
 
 GTEST_SRCS_ = $(GTEST_DIR)/src/*.cc $(GTEST_DIR)/src/*.h $(GTEST_HEADERS)
 
 $(TEST_OBJDIR)/gtest-all.o : $(GTEST_SRCS_) $(TEST_BUILD_CONFIG)
-	$(COMPILER) $(TEST_CPPFLAGS) -I$(GTEST_DIR) $(TEST_CXXFLAGS) -c \
+	$(COMPILE) $(TEST_CPPFLAGS) -I$(GTEST_DIR) $(TEST_CXXFLAGS) -c \
 $(GTEST_DIR)/src/gtest-all.cc -o $@
 
 $(TEST_OBJDIR)/gtest_main.o : $(GTEST_SRCS_) $(TEST_BUILD_CONFIG)
-	$(COMPILER) $(TEST_CPPFLAGS) -I$(GTEST_DIR) $(TEST_CXXFLAGS) -c \
+	$(COMPILE) $(TEST_CPPFLAGS) -I$(GTEST_DIR) $(TEST_CXXFLAGS) -c \
 $(GTEST_DIR)/src/gtest_main.cc -o $@
 
 $(TEST_OBJDIR)/gtest.a : $(TEST_OBJDIR)/gtest-all.o
@@ -471,11 +530,11 @@ $(TEST_OBJDIR)/gtest_main.a : $(TEST_OBJDIR)/gtest-all.o $(TEST_OBJDIR)/gtest_ma
 GMOCK_SRCS_ = $(GMOCK_DIR)/src/*.cc $(GMOCK_HEADERS)
 
 $(TEST_OBJDIR)/gmock-all.o : $(GMOCK_SRCS_) $(TEST_BUILD_CONFIG)
-	$(COMPILER) $(TEST_CPPFLAGS) -I$(GMOCK_DIR) $(TEST_CXXFLAGS) -c \
+	$(COMPILE) $(TEST_CPPFLAGS) -I$(GMOCK_DIR) $(TEST_CXXFLAGS) -c \
 $(GMOCK_DIR)/src/gmock-all.cc -o $@
 
 $(TEST_OBJDIR)/gmock_main.o : $(GMOCK_SRCS_) $(TEST_BUILD_CONFIG)
-	$(COMPILER) $(TEST_CPPFLAGS) -I$(GMOCK_DIR) $(TEST_CXXFLAGS) -c \
+	$(COMPILE) $(TEST_CPPFLAGS) -I$(GMOCK_DIR) $(TEST_CXXFLAGS) -c \
 $(GMOCK_DIR)/src/gmock_main.cc -o $@
 
 $(TEST_OBJDIR)/gmock.a : $(TEST_OBJDIR)/gmock-all.o
@@ -484,10 +543,13 @@ $(TEST_OBJDIR)/gmock.a : $(TEST_OBJDIR)/gmock-all.o
 $(TEST_OBJDIR)/gmock_main.a : $(TEST_OBJDIR)/gmock-all.o $(TEST_OBJDIR)/gmock_main.o
 	$(AR) $(ARFLAGS) $@ $^
 
+# 重い gtest を含む全件を流すため、時間上限は test-slow と同じにする。
+# 残った profraw は実行時併合で次の結果に混ざるため、開始前に消す。
 coverage:
-	$(MAKE) test COVERAGE_BUILD=1 GTEST_SELECT=all
+	rm -rf $(COVERAGE_PROFRAW_DIR) kh-test.profdata
+	$(MAKE) test COVERAGE_BUILD=1 GTEST_SELECT=all TEST_TIMEOUT_SEC=$(TEST_SLOW_TIMEOUT_SEC)
 	mkdir -p $(OUTDIR)
-	llvm-profdata merge -o kh-test.profdata kh-test.profraw
+	llvm-profdata merge -o kh-test.profdata $(COVERAGE_PROFRAW_DIR)/*.profraw
 	llvm-cov show ./$(COVERAGE_TARGET) -instr-profile=kh-test.profdata -format=html -output-dir=$(OUTDIR)/coverage-html \
 	--ignore-filename-regex="third-party/.*" \
 	--ignore-filename-regex="source/[^e]" \

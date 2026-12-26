@@ -27,12 +27,11 @@ class FailSafePvTest : public testing::Test {
   FailSafePvTest()
       : monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                  &stop_,
-                 /*tt_capacity=*/1,
                  /*pv_interval_ms=*/1000,
                  /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(),
                  /*num_threads=*/1},
-        core_{monitor_, tt_, root_moves_, 0, false, false, 1, false} {
+        core_{monitor_, tt_, root_moves_, 0, false, 1, false} {
     tt_.Resize(16);
   }
 
@@ -47,7 +46,7 @@ class FailSafePvTest : public testing::Test {
     return proof.GetProvenData().len;
   }
 
-  // GCで玉方局面の証明が消え、攻方局面の証明だけが残った状態を作る。根の手の先のANDの証明を全て取り除き、
+  // 玉方局面の証明が追い出され、攻方局面の証明だけが残った状態を作る。根の手の先のANDの証明を全て取り除き、
   // 根の pv_move の先の受けの後のORを証明してTTに入れる。根の pv_move を返す。
   Move DropAndProofsAfterRoot(::TestNode& n) {
     const Move pv_move = core_.LookupOwnPvMove(*n);
@@ -116,19 +115,25 @@ class FailSafeSeedTest : public FailSafePvTest {
     proof_len_ = ProveAndStore(test_node_);
     root_depth_ = n_.GetDepth();
 
-    for (const char* usi : {"4b4a", "5b6c", "G*7c", "6c5c", "S*4b"}) {
-      const Move move = USI::to_move(n_.Pos(), usi);
-      ASSERT_TRUE(n_.Pos().pseudo_legal(move) && n_.Pos().legal(move)) << usi;
-      fallback_.Push(move);
-      n_.DoMove<kSkipRepetitionJudge>(move);
-    }
-    for (std::size_t i = 0; i < fallback_.size(); ++i) {
-      n_.UndoMove<kSkipRepetitionJudge>();
-    }
-    ASSERT_TRUE(ValidatePvSuffix(n_, fallback_, nullptr));
-    ASSERT_TRUE(IsStrictPvTerminal(n_, fallback_));
+    fallback_ = MakeLine({"4b4a", "5b6c", "G*7c", "6c5c", "S*4b"});
     // 証明の手数は手順より長い。dificulu 09 の fallback (523 手) と証明 (1113 手) の関係と同じ。
     ASSERT_GT(proof_len_, MateLen{static_cast<std::uint32_t>(fallback_.size())});
+  }
+
+  MovesFromRoot MakeLine(const std::vector<const char*>& moves) {
+    MovesFromRoot line;
+    for (const char* usi : moves) {
+      const Move move = USI::to_move(n_.Pos(), usi);
+      EXPECT_TRUE(n_.Pos().pseudo_legal(move) && n_.Pos().legal(move)) << usi;
+      line.Push(move);
+      n_.DoMove<kSkipRepetitionJudge>(move);
+    }
+    for (std::size_t i = 0; i < line.size(); ++i) {
+      n_.UndoMove<kSkipRepetitionJudge>();
+    }
+    EXPECT_TRUE(ValidatePvSuffix(n_, line, nullptr));
+    EXPECT_TRUE(IsStrictPvTerminal(n_, line));
+    return line;
   }
 
   void LimitResolveCalls(const char* limits) {
@@ -176,6 +181,49 @@ TEST_F(FailSafeSeedTest, ReturnsSeedWhenRefinementFails) {
   ASSERT_TRUE(pv.has_value());
   EXPECT_TRUE(std::equal(pv->begin(), pv->end(), fallback_.begin(), fallback_.end()));
   EXPECT_EQ(n_.GetDepth(), root_depth_);
+}
+
+// 修復の手順は、fallback の手順より先に使う。証明つきの手順を組めなければ、たどり直した手順に替えてから使う。
+TEST_F(FailSafeSeedTest, RewalksRepairWalkWithoutWitness) {
+  LimitResolveCalls("initial_resolve_calls=1,resolve_calls=1,recovery_resolve_calls=1,seed_witness_nodes=0");
+  const MovesFromRoot walked = fallback_;
+  const MovesFromRoot rewalked = MakeLine({"3a5a", "5b6c", "G*7c"});
+  PvConstructionRequest request{proof_len_};
+  request.fallback_pv = &fallback_;
+  request.repair_walk_pv = &walked;
+  request.rewalk_repair_pv = [&] { return rewalked; };
+  bool fallback_seeded = false;
+  bool repair_walk_seeded = false;
+  PvConstructionOutputs outputs{};
+  outputs.fallback_pv_seeded = &fallback_seeded;
+  outputs.repair_walk_pv_seeded = &repair_walk_seeded;
+
+  const auto pv = core_.ConstructPv(n_, request, outputs);
+
+  ASSERT_TRUE(pv.has_value());
+  EXPECT_TRUE(std::equal(pv->begin(), pv->end(), rewalked.begin(), rewalked.end()));
+  EXPECT_TRUE(repair_walk_seeded);
+  EXPECT_FALSE(fallback_seeded);
+}
+
+// たどり直しには時間がかかるので、修復の手順か初回の ResolveMate から証明つきの手順を組めれば、たどり直さない。
+TEST_F(FailSafeSeedTest, SkipsRewalkWithWitness) {
+  int rewalks = 0;
+  PvConstructionRequest request{proof_len_};
+  request.repair_walk_pv = &fallback_;
+  request.rewalk_repair_pv = [&] {
+    ++rewalks;
+    return fallback_;
+  };
+
+  LimitResolveCalls("initial_resolve_calls=1,recovery_resolve_calls=1");
+  EXPECT_FALSE(core_.ConstructPv(n_, PvConstructionRequest{proof_len_}).has_value());
+  EXPECT_TRUE(core_.ConstructPv(n_, request).has_value());
+  EXPECT_EQ(rewalks, 0);
+
+  LimitResolveCalls("");
+  EXPECT_TRUE(core_.ConstructPv(n_, request).has_value());
+  EXPECT_EQ(rewalks, 0);
 }
 
 // 初回の ResolveMate が失敗して、最長防御を省いた短い fallback 手順を種にした場合でも、
@@ -288,6 +336,27 @@ TEST_F(FailSafePvTest, RepairIsBoundedByNodeBudget) {
   EXPECT_FALSE(ConstructFailSafePv(MakeStrictExpander(core_), MakeLocalSearcher(core_), *n, len, /*repair_nodes=*/1)
                    .has_value());
   EXPECT_LT(nodes_.load() - before, 1000U);
+}
+
+TEST_F(FailSafePvTest, LastResortNeedsReleasedRootImprovementReserve) {
+  constexpr std::uint64_t kTotal = 76000000;
+  ::TestNode n{"7k1/9/8R/9/9/9/9/9/K8 b B 1", NodeType::kOrNode};
+  const auto len = ProveAndStore(n);
+  tt_.Clear();
+  const PvWorkBudget::TotalScope total{core_.TotalPvNodes(), kTotal};
+  std::optional<PvWorkBudget::TotalReserveScope> root_improvement_reserve;
+  root_improvement_reserve.emplace(kTotal / 8);
+  monitor_.AddRolledBack(kTotal / 8 * 7);  // 子の構築が使った分
+  const auto last_resort = [&] {
+    return ConstructFailSafePv(MakeStrictExpander(core_), MakeLocalSearcher(core_), *n, len,
+                               kFailSafeLastResortRepairNodes);
+  };
+
+  EXPECT_FALSE(last_resort().has_value());
+  root_improvement_reserve.reset();
+  const auto pv = last_resort();
+  ASSERT_TRUE(pv.has_value());
+  EXPECT_TRUE(IsStrictPvTerminal(*n, *pv));
 }
 
 TEST_F(FailSafePvTest, RepairHonorsExternalStop) {

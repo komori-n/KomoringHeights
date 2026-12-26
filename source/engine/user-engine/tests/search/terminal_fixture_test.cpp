@@ -15,6 +15,7 @@
 
 #include "komori/search/engine/komoring_heights.hpp"
 #include "komori/search/engine/pv_fixture.hpp"
+#include "komori/search/pv/budget/proof_limits.hpp"
 #include "komori/search/report/engine_output_interface.hpp"
 #include "test_lib.hpp"
 
@@ -86,16 +87,20 @@ struct Ending {
   NodeState state;
 };
 
-/// 探索を1回行い、終了したengineを返す。
-void RunSearch(KomoringHeights& engine, const EngineOption& option, const char* sfen, TerminalOutput& output) {
+/// 今のTTのまま、探索を1回行う。
+void SearchAgain(KomoringHeights& engine, const char* sfen, TerminalOutput& output) {
   Position pos;
   StateInfo state_info;
   auto& nodes = ResetSearchNodes();
   std::atomic_bool stop{false};
   pos.set(sfen, &state_info, Threads[0]);
-  engine.Init(option);
   engine.NewSearch(pos, output, NodeCounters{&nodes}, stop);
   engine.Search(pos, 0);
+}
+
+void RunSearch(KomoringHeights& engine, const EngineOption& option, const char* sfen, TerminalOutput& output) {
+  engine.Init(option);
+  SearchAgain(engine, sfen, output);
 }
 
 std::vector<std::string> Describe(KomoringHeights& engine, const char* sfen) {
@@ -217,16 +222,37 @@ TEST(TerminalFixture, ContinuesSearchFromRestoredTable) {
   KomoringHeights restored;
   restored.Init(option);
   ASSERT_TRUE(restored.LoadTerminalFixture(file.path, &message)) << message;
-  Position pos;
-  StateInfo state_info;
-  auto& nodes = ResetSearchNodes();
-  std::atomic_bool stop{false};
-  pos.set(sfen, &state_info, Threads[0]);
   TerminalOutput continued;
-  restored.NewSearch(pos, continued, NodeCounters{&nodes}, stop);
-  restored.Search(pos, 0);
+  SearchAgain(restored, sfen, continued);
   ASSERT_TRUE(continued.result_state.has_value());
   EXPECT_EQ(continued.result_state->node_state, NodeState::kProven);
+}
+
+// 根の返却則の読みは、証明が重いと短く切る。復元した証明の重さは保存したときの node 数で、前の go の node
+// 数は数えない。
+TEST(TerminalFixture, RootReadLimitFollowsWeightOfOwnProof) {
+  LimitsScope limits;
+  TempPath file{"weight"};
+  const char* sfen = "l5+R1l/4kS3/p4pnpp/2Pppb3/6p1P/P2s5/NP2+nPPR1/2+bS2GK1/L6NL b 3GSP4p 93";
+  auto option = MakeOption(std::numeric_limits<std::uint64_t>::max());
+  option.enable_pv_validation = true;
+  option.diag.debug_output = true;
+  KomoringHeights engine;
+  TerminalOutput output;
+  RunSearch(engine, option, sfen, output);
+  EXPECT_TRUE(output.Has(" solver=dfpn limit=3000000 "));
+  ResetSearchNodes(kHeavyProofNodes);
+  std::string message;
+  ASSERT_TRUE(PvFixture::SaveTerminal(file.path, engine, "proven", &message, kFakeSha)) << message;
+
+  KomoringHeights restored;
+  restored.Init(option);
+  ASSERT_TRUE(restored.LoadTerminalFixture(file.path, &message)) << message;
+  for (const char* limit : {" solver=dfpn limit=1000000 ", " solver=dfpn limit=3000000 "}) {
+    TerminalOutput next;
+    SearchAgain(restored, sfen, next);
+    EXPECT_TRUE(next.Has(limit)) << limit;
+  }
 }
 
 TEST(TerminalFixture, PvReplayRejectsTerminalFixture) {

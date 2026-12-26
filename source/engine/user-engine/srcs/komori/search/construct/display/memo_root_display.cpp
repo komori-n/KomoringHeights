@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <utility>
@@ -8,11 +9,17 @@
 #include "komori/search/construct/port/pv_construction_session.hpp"
 #include "komori/search/construct/port/retsq_oracle.hpp"
 #include "komori/search/pv/budget/memory_budget.hpp"
+#include "komori/search/pv/budget/proof_limits.hpp"
 #include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/shogi/node.hpp"
 #include "komori/shogi/typedefs.hpp"
 
 namespace komori::search {
+namespace {
+// 根の返却則の読みの表の上限。表は読み数にほぼ比例して育ち、強制表示が引き継いで読み足すので、読み数の上限と
+// 同じ倍率で広げる。表を広げないと、読みが読み数より先に表の上限で尽きる。
+constexpr std::uint64_t kRetSqRootTableBytes = 2 * PvMemoryBudget::kNestedAuxiliary;
+}  // namespace
 
 bool DisplayStage::RootHasNoShorterRetSqMate(Node& n, PvConstructionSession& session, int len) {
   if (session.memo_root.tied_root_checked_len == len) {
@@ -64,15 +71,22 @@ bool DisplayStage::CanStartMemoExactProbe(const ConstructPvFrame& f) {
   return CanCheckMemoRoot(f) && f.session.memo_exact_probe_undecided_drop;
 }
 
+// 長い手順では根の読みがほぼ尽きるだけなので、終盤の無駄合は構築の後の読み戻し(`LineReadback`)に任せる。打合を判定し
+// 直す反復が TT に残す証明は、読み戻しで使えない。
 bool DisplayStage::CanCheckMemoRoot(const ConstructPvFrame& f) {
-  return IsMemoConstructionRoot(f) && !f.session.memo_exact_probe_active && f.last_successful_pv && !core_.ShouldStop();
+  return IsMemoConstructionRoot(f) && !f.session.memo_exact_probe_active && f.last_successful_pv &&
+         f.last_successful_pv->size() < kLongProofMinPlies && !core_.ShouldStop();
 }
 
 // 根の手順より短い詰みを返却則で読む。見つけた手数と根の手は強制表示だけに渡す。
 DisplayStage::RetSqRootRead DisplayStage::FindRetSqShorterRoot(ConstructPvFrame& f, int max_len) {
   retsq_root_solver_.reset();
-  RetSqOracle oracle{core_, kPvStageLimit};
-  const auto shortest = oracle.Shortest(f.n, max_len);
+  RetSqOracle oracle{core_, RootRereadLimit(false)};
+  oracle.Solver().SetTableByteLimit(kRetSqRootTableBytes);
+  // 上限は下げずに途中で打ち切るので、下げた上限までに決まれば、後の処理は通常の上限の残りを引き継ぐ。
+  const auto shortest = oracle.ShortestUnless(f.n, max_len, [this](std::uint64_t reads) {
+    return reads >= RootRereadLimit(true) && core_.FirstRootReadUndecided();
+  });
   const int len = shortest.len;
   if (core_.Reporter()) {
     core_.Reporter()->DiagStream() << "pv memo root retsq: max_len=" << max_len << " len=" << len

@@ -165,24 +165,8 @@ inline bool IsStrictValidPv(Node& node, const MovesFromRoot& suffix) {
   return ValidatePvSuffix(node, suffix, nullptr) && IsStrictPvTerminal(node, suffix);
 }
 
-/// 終端の全応手が、IsValidMoveInterposition で無効と判定される盤上の駒による移動合だけなら認証する。
-/// 探索のresolveが移動合を除外する規則と同じ。呼出し前にValidatePvSuffix等で全手の合法性を確認する。
-inline bool HasInvalidMoveInterpositionTerminal(Node& node, const MovesFromRoot& suffix) {
-  const auto undo = RollForwardScoped(node, Span<const Move>{suffix.empty() ? nullptr : &suffix[0], suffix.size()});
-  if (node.GetNodeType() != NodeType::kAndNode || !node.Pos().in_check()) {
-    return false;
-  }
-  const MoveList<LEGAL_ALL> evasions{node.Pos()};
-  if (evasions.size() == 0) {
-    return false;
-  }
-  for (const Move move : evasions) {
-    if (is_drop(move) || !IsInterposition(node, move) || detail::IsValidMoveInterposition(node, move)) {
-      return false;
-    }
-  }
-  return true;
-}
+/// 盤上で玉と飛び駒の間の升は最多7つ。同じ飛び駒が取り返す合の続きは7段で尽きる。
+inline constexpr int kMaxCaptureTreePairs = 7;
 
 /// 全終端合駒を合法な王手捕獲で即詰みにできる場合だけ認証する。
 /// 線形PVの駒余りから途中の無駄合を推定せず、TTや証明長も更新しない。
@@ -347,17 +331,13 @@ inline bool HasDescendingLongEffectCaptureTerminal(Node& n,
     return false;
   }
   const int step = (static_cast<int>(checker) - static_cast<int>(king)) / distance;
+  // 照合のたびに StateInfo をたどって課金すると、長い棋譜で作業上限が尽きる。過去の局面は一度だけ写し、課金しない。
+  std::unordered_set<Key> past_keys;
+  for (auto* state = n.Pos().state()->previous; state; state = state->previous) {
+    past_keys.insert(state->board_key());
+  }
   const auto absent_from_history = [&](Key key, bool current_allowed) {
-    auto* state = n.Pos().state();
-    if (current_allowed) {
-      state = state->previous;
-    }
-    for (; state; state = state->previous) {
-      if (!consume() || state->board_key() == key) {
-        return false;
-      }
-    }
-    return consume();
+    return consume() && (current_allowed || key != n.Pos().state()->board_key()) && past_keys.count(key) == 0;
   };
   const bool promotable = type == ROOK || type == BISHOP || type == LANCE;
   const std::array<Piece, 2> pieces{piece, static_cast<Piece>(piece | PIECE_PROMOTE)};
@@ -480,9 +460,6 @@ inline bool HasCertifiedCaptureMateTerminal(Node& n,
   }
   return true;
 }
-
-/// 盤上で玉と飛び駒の間の升は最多7つ。同じ飛び駒が取り返す合の続きは7段で尽きる。
-inline constexpr int kMaxCaptureTreePairs = 7;
 
 /// 診断専用。実履歴を保持し、全応手に対して合駒の捕獲だけで詰む有限木を検査する。
 template <typename Consume>

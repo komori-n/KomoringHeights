@@ -68,6 +68,10 @@ class Node {
 
   Depth GetDepth() const { return depth_; }
 
+  /// 根の左右対称な手を除かない（MultiPV で対称な候補を両方出すため）。
+  void KeepRootMirrorMoves() { keep_root_mirror_moves_ = true; }
+  bool KeepsRootMirrorMoves() const { return keep_root_mirror_moves_ && depth_ == 0; }
+
   Key GetKey() const { return Pos().key(); }
   Key BoardKey() const { return Pos().state()->board_key(); }
   Key GetPathKey() const { return path_key_; }
@@ -255,6 +259,7 @@ class Node {
   std::reference_wrapper<Position> n_;
   Color or_color_;
   Depth depth_{};
+  bool keep_root_mirror_moves_ = false;
   VisitHistory visit_history_;
   MovesFromRoot moves_;
   InlineStack<StateInfo, kMaxDepthFromRoot> st_info_;

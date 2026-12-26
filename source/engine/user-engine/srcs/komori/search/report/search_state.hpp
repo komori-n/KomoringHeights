@@ -15,8 +15,8 @@ enum class FinalPvStatus { kComplete, kDisabled, kIncomplete };
 /// 最終PVの品質情報。`info string kh_pv_quality` の各項目に対応する。
 struct PvQualityInfo {
   std::string exit{"not_run"};
-  std::string stopped{"none"};             ///< 止まった原因。none/search/pv_budget。終了理由とは別
-  std::string origin{"none"};              ///< 手順の由来。resolve_mate/repair_walk/fallback/none。終了理由とは別
+  std::string stopped{"none"};  ///< 止まった原因。none/search/pv_budget。終了理由とは別
+  std::string origin{"none"};   ///< 手順の由来。resolve_mate/repair_walk/fallback/line_readback/none。終了理由とは別
   std::string repair_budget_hit{"none"};   ///< nodes/calls/none
   std::optional<std::uint32_t> unused;     ///< 検証できないとき空
   std::string terminal{"invalid"};         ///< strict/immediate_capture/...

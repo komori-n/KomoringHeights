@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -39,8 +40,12 @@ using komori::IsInterposition;
 using komori::Node;
 using komori::NodeType;
 using komori::TryGetCheckerSquare;
+using komori::search::memo_exact::CaptureQuestionLimit;
+using komori::search::memo_exact::NextMarkQuestion;
 using komori::search::memo_exact::RetResp;
+using komori::search::memo_exact::ReturnRuleBase;
 using komori::search::memo_exact::ReturnRuleValue;
+using komori::search::memo_exact::ReturnRuleWithin;
 
 constexpr int kNoAncDep = 100000;
 // 規則に依らない下界用: 玉方の打ちをすべて禁じる(--skip-drops)。raw mode だけで効く。
@@ -64,7 +69,8 @@ std::int64_t g_nomate_budget = 300;
 // kAirSqValid: kAirSq で、そろえるのを有効合だけにする。無効合は自分の L を保つ(駒の盤上の働きの差を数える)。
 // kAirSqUp: kAirSq で、L が升の無効合の L(最小)以下の有効合だけをその L に上げる。ほかの合は memo のまま。
 // kRetSq: 返却則。升の打合に L > r(升) があれば升ごと無効合、r <= M なら無駄合。
-//         空中の合は kAir と同じく L <= max(M, A) + 2 でも無駄合。
+//         空中の合は L の小さい升から順に判定し、同じ升で取って駒を持ったまま基準の手数以内に詰めば無駄合。基準は
+//         max(M, A) から始め、残した空中の合の L に上げる。
 enum class Rule { kMemo, kDist, kGeom, kKept, kRet, kSq, kAir, kAirSq, kAirSqValid, kAirSqUp, kRetSq };
 Rule g_rule = Rule::kMemo;
 
@@ -2302,20 +2308,26 @@ class ExactSolver {
     return delta >= 2 && !komori::search::detail::HasUnpinnedDefenderEffectTo(n, to_sq(d));
   }
 
-  // 玉方の局面 n の応手ごとに、打ち切った L(l_max まで、超えれば l_max + 2)と r を求める。
-  // false なら打ち切り(exhausted_)。
-  bool
-  CollectReturnValues(Node& n, int cap, int l_max, int ret_depth, int& min_anc, Deps& bl, std::vector<RetResp>& rs) {
+  // 玉方の局面 n の応手ごとに、打ち切った L と r(どちらも cap まで、超えれば cap + 2)を求める。
+  // false なら打ち切り(exhausted_)。only_within_cap なら、ReturnRuleWithin が決まった時点で捕獲の問いをやめ、
+  // 残りを cap_unknown にする。
+  bool CollectReturnValues(Node& n,
+                           int cap,
+                           int ret_depth,
+                           int& min_anc,
+                           Deps& bl,
+                           std::vector<RetResp>& rs,
+                           bool only_within_cap = false) {
     std::array<int, SQ_NB> r_sq;
     r_sq.fill(-1);
     for (const Move e : LegalMovesOrdered(n)) {
-      RetResp x{e, is_drop(e) && IsInterposition(n, e), false, false, l_max + 2, cap + 2};
+      RetResp x{e, is_drop(e) && IsInterposition(n, e), false, false, cap + 2, cap + 2};
       if (x.drop) {
         x.air = IsAirDrop(n, e, x.adjacent);
       }
       {
         const auto scope = n.DoMoveScoped(e);
-        for (int l = 2; l <= l_max; l += 2) {
+        for (int l = 2; l <= cap; l += 2) {
           const auto c = Within(n, l - 1, true, ret_depth);
           if (exhausted_) {
             return false;
@@ -2347,7 +2359,84 @@ class ExactSolver {
       }
       rs.push_back(x);
     }
-    return true;
+    // L > cap の値の区別が答えに効くのは、B > cap のときの L > r(s) > cap の空中の合だけである。B <= cap なら、
+    // L > cap + 2 の合は捕獲の問いで無駄合にならないと決まる。L == cap + 2 の証明は読みの大半を占めうる
+    // (v6 unsound rank 4834)ので、要るときだけ読む。
+    if (only_within_cap && ReturnRuleBase(rs) > cap) {
+      for (auto& x : rs) {
+        if (!x.air || x.L <= cap || x.r <= cap) {
+          continue;
+        }
+        const auto scope = n.DoMoveScoped(x.move);
+        const auto c = Within(n, cap + 1, true, ret_depth);
+        if (exhausted_) {
+          return false;
+        }
+        min_anc = std::min(min_anc, c.min_anc);
+        if (c.ok) {
+          bl |= c.deps;
+        } else {
+          x.L = cap + 4;
+        }
+      }
+    }
+    for (auto& x : rs) {
+      x.cap_unknown = x.air;
+    }
+    // L と r は打ち切った値なので B も打ち切られる。B > cap でも実装ごとの打ち切り方に依らないよう cap + 2 で抑える。
+    const int b = std::min(ReturnRuleBase(rs), cap + 2);
+    while (true) {
+      std::optional<std::size_t> ask;
+      if (!only_within_cap) {
+        ask = NextMarkQuestion(rs, b);
+      } else if (const auto answer = ReturnRuleWithin(rs, cap); !answer.within) {
+        ask = answer.ask;
+      }
+      if (!ask) {
+        return true;
+      }
+      auto& x = rs[*ask];
+      const int w = CaptureMateWithin(n, x.move, CaptureQuestionLimit(x, b, cap), ret_depth, min_anc, bl);
+      if (w == -2) {
+        return false;
+      }
+      x.cap_mate = w == 1;
+      x.cap_unknown = false;
+    }
+  }
+
+  // 打合 d を同じ升で取り、攻方が駒を持ったまま cap 手以内に詰むか。1 はい、0 いいえ、-2 打切。
+  // はいなら L(d) <= cap + 2 である。
+  int CaptureMateWithin(Node& n, Move d, int cap, int ret_depth, int& min_anc, Deps& bl) {
+    const Square sq = to_sq(d);
+    const auto d_scope = n.DoMoveScoped(d);
+    if (const auto rep = n.RepetitionStartOrInferior()) {
+      min_anc = std::min(min_anc, static_cast<int>(*rep));
+      return 0;
+    }
+    const Deps d_dep = Deps::Of(n.BoardKey());
+    for (const auto& ext : MoveList<CHECKS_ALL>(n.Pos())) {
+      const Move x = ext.move;
+      if (is_drop(x) || to_sq(x) != sq || !n.Pos().legal(x)) {
+        continue;
+      }
+      if (const auto rep = n.RepetitionStartOrInferiorAfter(x)) {
+        min_anc = std::min(min_anc, static_cast<int>(*rep));
+        continue;
+      }
+      const auto x_scope = n.DoMoveScoped(x);
+      const auto w = Within(n, cap, true, ret_depth);
+      if (exhausted_) {
+        return -2;
+      }
+      min_anc = std::min(min_anc, w.min_anc);
+      if (w.ok) {
+        bl |= w.deps;
+        bl |= d_dep;
+        return 1;
+      }
+    }
+    return 0;
   }
 
   // 玉方の局面は cap を超えた応手で読みを止めるので、後ろの応手は小さい cap で読まれないまま大きい cap で読まれる。
@@ -2495,17 +2584,32 @@ class ExactSolver {
           need_exact = true;
           break;
         }
-        // r(s) > cap なので、無駄合になりうるのは空中の合の L <= max(M, A) + 2 だけで、L == cap + 2 に限る。
-        // r(s) が不明なら cutoffs_ が増えているので、ここで返す no は保存されない。
+        // r(s) > cap なので、無駄合になりうるのは同じ升で取って基準(max(M, A) か、残した空中の合の L)の手数以内に
+        // 詰む空中の合だけである。L <= 基準 + 2 なので L == cap + 2 に限る。r(s) が不明なら cutoffs_
+        // が増えているので、ここで返す no は 保存されない。
         if (!air) {
           return fail(d);
         }
-        const int s2 = len_le(d, cap + 2);
-        if (s2 == -2) {
+        // 取って cap 手以内に詰めば L == cap + 2 なので、L を読む前に、答えに直接効く捕獲の問いを読む。L == cap + 2 の
+        // 証明は同じ升で取る手のほかの王手まで読み、捕獲の問いより重い(v6 unsound rank 4834)。
+        const int w = CaptureMateWithin(n, d, cap, ret_depth, min_anc, bl);
+        if (w == -2) {
           return cut;
         }
-        if (s2 == 0) {
+        // M == cap のとき、L > cap の玉の隣の合は、r(s) > cap なら値が cap を超え、r(s) <= cap なら r(s) <= M の
+        // 無効合で A に入らない。どちらでも max(M, A) == cap として決めてよく、取って cap 手以内に詰まなければ
+        // この合が残る(無効合でも、r(s) > cap なので、これを無駄合にする M2 は値も cap を超えさせる)。
+        if (w == 0 && m_cap) {
           return fail(d);
+        }
+        if (w == 0) {
+          const int s2 = len_le(d, cap + 2);
+          if (s2 == -2) {
+            return cut;
+          }
+          if (s2 == 0) {
+            return fail(d);
+          }
         }
         need_exact = need_exact || !m_cap;
       }
@@ -2514,23 +2618,23 @@ class ExactSolver {
       return yes();
     }
     std::vector<RetResp> rs;
-    if (!CollectReturnValues(n, cap, cap + 2, ret_depth, min_anc, bl, rs)) {
+    if (!CollectReturnValues(n, cap, ret_depth, min_anc, bl, rs, true)) {
       return cut;
     }
-    if (ReturnRuleValue(rs) <= cap) {
+    if (ReturnRuleWithin(rs, cap).within == true) {
       return yes();
     }
     return fail(drops.front());
   }
 
   // 手順の復元用。値が rem の玉方の局面で、無駄合の応手を futile に返す。false なら打ち切り(exhausted_)。
-  // 値が rem なので L > rem の打合はどれも無駄合(r(s) <= rem の無効合か、L == rem + 2 の空中の有効合)であり、
+  // 値が rem なので L > rem の打合はどれも無駄合(r(s) <= rem の無効合か、取って rem 手以内に詰む空中の合)であり、
   // L を rem で打ち切っても印は変わらない。
   bool ReturnFutileMoves(Node& n, int rem, std::vector<Move>& futile) {
     int anc = kNoAncDep;
     Deps bl;
     std::vector<RetResp> rs;
-    if (!CollectReturnValues(n, rem, rem, 0, anc, bl, rs)) {
+    if (!CollectReturnValues(n, rem, 0, anc, bl, rs)) {
       return false;
     }
     ReturnRuleValue(rs);
@@ -4264,6 +4368,117 @@ std::vector<std::string> ReconstructLine(Node& n,
   return b.line;
 }
 
+template <class T>
+bool ParseNumber(const char* text, T& value) {
+  const char* const end = text + std::strlen(text);
+  const auto result = std::from_chars(text, end, value);
+  return result.ec == std::errc{} && result.ptr == end;
+}
+
+// Position::set() は入力を検査せず、壊れた SFEN では盤の外へ書くことがあるので、先に確かめる。
+// 回帰局面に駒が1組を超えるものがあるので、駒数は持駒の桁あふれを防ぐ先後ごとの上限だけを調べる。
+bool IsValidSfen(const std::string& sfen) {
+  std::istringstream iss{sfen};
+  std::vector<std::string> parts;
+  for (std::string token; iss >> token;) {
+    parts.push_back(token);
+  }
+  if (parts.size() < 3 || parts.size() > 4 || (parts[1] != "b" && parts[1] != "w")) {
+    return false;
+  }
+  int ply = 0;
+  if (parts.size() == 4 && (!ParseNumber(parts[3].c_str(), ply) || ply < 0)) {
+    return false;
+  }
+
+  const std::string kPieces = "PLNSGBRK";
+  constexpr std::array<int, 7> kMaxInHand{18, 4, 4, 4, 4, 2, 2};
+  std::array<int, 16> in_hand{};
+  std::array<int, 2> kings{};
+  auto piece_index = [&](char c) {
+    return kPieces.find(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+  };
+
+  int rows = 1;
+  int columns = 0;
+  bool promoted = false;
+  for (const char c : parts[0]) {
+    if (c == '/') {
+      if (columns != 9 || promoted) {
+        return false;
+      }
+      ++rows;
+      columns = 0;
+      continue;
+    }
+    if (c == '+') {
+      if (promoted) {
+        return false;
+      }
+      promoted = true;
+      continue;
+    }
+    if (c >= '1' && c <= '9') {
+      if (promoted) {
+        return false;
+      }
+      columns += c - '0';
+    } else {
+      const auto i = piece_index(c);
+      // 金と玉は成れない。
+      if (i == std::string::npos || (promoted && (i == 4 || i == 7))) {
+        return false;
+      }
+      if (i == 7 && ++kings[std::islower(static_cast<unsigned char>(c)) ? 1 : 0] > 1) {
+        return false;
+      }
+      promoted = false;
+      ++columns;
+    }
+    if (columns > 9) {
+      return false;
+    }
+  }
+  if (rows != 9 || columns != 9 || promoted) {
+    return false;
+  }
+
+  if (parts[2] == "-") {
+    return true;
+  }
+  int amount = 0;
+  for (const char c : parts[2]) {
+    if (c >= '0' && c <= '9') {
+      amount = amount * 10 + (c - '0');
+      if (amount == 0 || amount > 18) {
+        return false;
+      }
+      continue;
+    }
+    const auto i = piece_index(c);
+    if (i == std::string::npos || i == 7) {
+      return false;
+    }
+    int& count = in_hand[i + (std::islower(static_cast<unsigned char>(c)) ? 8 : 0)];
+    count += amount == 0 ? 1 : amount;
+    if (count > kMaxInHand[i]) {
+      return false;
+    }
+    amount = 0;
+  }
+  return amount == 0;
+}
+
+// 詰ます相手の玉が無い局面と、手番側が玉を取れる局面は、答えに意味が無い。
+bool IsSearchablePosition(const Position& pos) {
+  const Color us = pos.side_to_move();
+  const Square their_king = pos.king_square(~us);
+  if (their_king == SQ_NB) {
+    return pos.in_check();
+  }
+  return !pos.effected_to(us, their_king);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -4282,14 +4497,21 @@ int main(int argc, char* argv[]) {
   int capture_mate_cap = -1;
   std::uint64_t budget = 2000000;
   int timeout_ms = 2500;
-  int within_cap = -1;
+  std::optional<int> within_cap;
   bool self_test = false;
   bool profile = false;
   std::size_t tt_limit = ~std::size_t{0};
   bool tt_replace = false;
 
+  auto reject = [](const std::string& message) {
+    std::cerr << message << "\n";
+    Threads.set(0);
+    return 2;
+  };
+
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
+    bool ok = true;
     if (a == "--self-test") {
       self_test = true;
     } else if (a == "--profile") {
@@ -4303,19 +4525,21 @@ int main(int argc, char* argv[]) {
     } else if (a == "--mode" && i + 1 < argc) {
       mode = argv[++i];
     } else if (a == "--cap" && i + 1 < argc) {
-      within_cap = std::atoi(argv[++i]);
+      int cap = 0;
+      ok = ParseNumber(argv[++i], cap);
+      within_cap = cap;
     } else if (a == "--max-cap" && i + 1 < argc) {
-      max_cap = std::atoi(argv[++i]);
+      ok = ParseNumber(argv[++i], max_cap);
     } else if (a == "--capture-mate-cap" && i + 1 < argc) {
-      capture_mate_cap = std::atoi(argv[++i]);
+      ok = ParseNumber(argv[++i], capture_mate_cap);
     } else if (a == "--budget" && i + 1 < argc) {
-      budget = std::strtoull(argv[++i], nullptr, 10);
+      ok = ParseNumber(argv[++i], budget);
     } else if (a == "--tt-limit" && i + 1 < argc) {
-      tt_limit = std::strtoull(argv[++i], nullptr, 10);
+      ok = ParseNumber(argv[++i], tt_limit);
     } else if (a == "--tt-replace") {
       tt_replace = true;
     } else if (a == "--inv-limit" && i + 1 < argc) {
-      g_inv_limit = std::strtoull(argv[++i], nullptr, 10);
+      ok = ParseNumber(argv[++i], g_inv_limit);
     } else if (a == "--rule" && i + 1 < argc) {
       const std::string r = argv[++i];
       if (r == "memo") {
@@ -4341,16 +4565,29 @@ int main(int argc, char* argv[]) {
       } else if (r == "retsq") {
         g_rule = Rule::kRetSq;
       } else {
-        std::cerr << "unknown --rule " << r << "\n";
-        return 2;
+        return reject("unknown --rule " + r);
       }
     } else if (a == "--nomate-budget" && i + 1 < argc) {
-      g_nomate_budget = std::strtoll(argv[++i], nullptr, 10);
+      ok = ParseNumber(argv[++i], g_nomate_budget);
     } else if (a == "--skip-drops") {
       g_skip_drops = true;
     } else if (a == "--timeout-ms" && i + 1 < argc) {
-      timeout_ms = std::atoi(argv[++i]);
+      ok = ParseNumber(argv[++i], timeout_ms);
+    } else {
+      return reject("unknown argument or missing value: " + a);
     }
+    if (!ok) {
+      return reject("invalid number for " + a + ": " + argv[i]);
+    }
+  }
+
+  constexpr std::array<const char*, 7> kModes{"analyze-and", "check-def",     "classify",    "node-info",
+                                              "shortest",    "shortest-line", "shortest-raw"};
+  if (mode != "within" && std::find(kModes.begin(), kModes.end(), mode) == kModes.end()) {
+    return reject("unknown --mode " + mode);
+  }
+  if (mode == "within" && !within_cap) {
+    return reject("--mode within needs --cap");
   }
 
   Profiler profiler;
@@ -4371,8 +4608,18 @@ int main(int argc, char* argv[]) {
   Position pos;
   StateInfo root_st;
   std::atomic_uint64_t nodes{0};
+  if (!IsValidSfen(sfen)) {
+    std::cerr << "invalid --sfen: " << sfen << "\n";
+    Threads.set(0);
+    return 2;
+  }
   pos.set(sfen, &root_st, Threads[0]);
   pos.set_nodes(&nodes);
+  if (!IsSearchablePosition(pos)) {
+    std::cerr << "invalid position: " << sfen << "\n";
+    Threads.set(0);
+    return 2;
+  }
 
   const NodeType root_type = pos.in_check() ? NodeType::kAndNode : NodeType::kOrNode;
   auto root_node_ptr = std::make_unique<Node>(pos, root_type);
@@ -4540,6 +4787,27 @@ int main(int argc, char* argv[]) {
         }
         rs.push_back(x);
       }
+      const int b = std::min(ReturnRuleBase(rs), v + 2);
+      for (auto& x : rs) {
+        const int limit = CaptureQuestionLimit(x, b, v);
+        if (!x.air || x.L > limit + 2) {
+          continue;
+        }
+        const auto ds = n.DoMoveScoped(x.move);
+        for (const auto& cext : MoveList<CHECKS_ALL>(n.Pos())) {
+          const Move c = cext.move;
+          if (is_drop(c) || to_sq(c) != to_sq(x.move) || !n.Pos().legal(c) || n.RepetitionStartOrInferiorAfter(c)) {
+            continue;
+          }
+          const auto cs = n.DoMoveScoped(c);
+          const int t = value_of(n, limit, limit + 2);
+          unknown = unknown || t == -3;
+          if (t >= 0 && t <= limit) {
+            x.cap_mate = true;
+            break;
+          }
+        }
+      }
       dv = ReturnRuleValue(rs);
       res = solver.Exhausted() ? "cutoff" : unknown ? "unknown" : dv == v ? "same" : "DIFF";
     } else if (v == -3) {
@@ -4551,7 +4819,7 @@ int main(int argc, char* argv[]) {
       std::cout << (i ? "," : "") << "{\"move\":\"" << USI::move(x.move) << "\",\"L\":" << x.L;
       if (x.drop) {
         std::cout << ",\"r\":" << x.r << ",\"inv\":" << (x.inv ? "true" : "false")
-                  << ",\"air\":" << (x.air ? "true" : "false");
+                  << ",\"air\":" << (x.air ? "true" : "false") << ",\"cap_mate\":" << (x.cap_mate ? "true" : "false");
       }
       std::cout << ",\"futile\":" << (x.futile ? "true" : "false") << "}";
     }
@@ -4565,7 +4833,7 @@ int main(int argc, char* argv[]) {
     // 打ち切りに依り証明できない)、cutoff(予算・時間・TT 件数の打ち切り)。yes と no は地平に依らない。
     // 根の手番と偶奇が合わない cap は 1 手小さくする(Shortest が踏む cap と同じ偶奇にそろえる)。
     const bool attack = n.GetNodeType() == NodeType::kOrNode;
-    int cap = within_cap;
+    int cap = *within_cap;
     if (cap >= 0 && (cap % 2 == 1) != attack) {
       --cap;
     }
@@ -4583,7 +4851,7 @@ int main(int argc, char* argv[]) {
     }
     std::cout << "{\"sfen\":";
     WriteJsonStr(std::cout, n.Pos().sfen());
-    std::cout << ",\"cap\":" << within_cap << ",\"eff_cap\":" << cap << ",\"verdict\":\"" << verdict << "\""
+    std::cout << ",\"cap\":" << *within_cap << ",\"eff_cap\":" << cap << ",\"verdict\":\"" << verdict << "\""
               << ",\"tt_full\":" << (solver.TtFull() ? "true" : "false") << ",\"reads\":" << solver.Reads()
               << ",\"tt_size\":" << solver.TtSize() << ",";
     solver.ReportUnknowns(std::cout);
@@ -4712,7 +4980,6 @@ int main(int argc, char* argv[]) {
     int dist{-1};
     bool def_eff{false};
     bool cross{false};
-    bool valid_move_interpose{false};
     int L_memo{-1};
     bool L_le_M{false};
     bool is_drop_block{false};
@@ -4750,7 +5017,6 @@ int main(int argc, char* argv[]) {
       const auto d = komori::search::detail::InterpositionDistanceFromKing(n, e);
       info.dist = d.value_or(-1);
       info.def_eff = komori::search::detail::HasUnpinnedDefenderEffectTo(n, to_sq(e), from_sq(e));
-      info.valid_move_interpose = komori::search::detail::IsValidMoveInterposition(n, e);
     } else {
       info.kind = "piece_move";
     }
@@ -4913,9 +5179,8 @@ int main(int argc, char* argv[]) {
     std::cout << ",\"kind\":";
     WriteJsonStr(std::cout, r.kind);
     std::cout << ",\"dist\":" << r.dist << ",\"def_eff\":" << (r.def_eff ? "true" : "false")
-              << ",\"cross\":" << (r.cross ? "true" : "false")
-              << ",\"valid_move_interpose\":" << (r.valid_move_interpose ? "true" : "false")
-              << ",\"L_memo\":" << r.L_memo << ",\"L_le_M\":" << (r.L_le_M ? "true" : "false")
+              << ",\"cross\":" << (r.cross ? "true" : "false") << ",\"L_memo\":" << r.L_memo
+              << ",\"L_le_M\":" << (r.L_le_M ? "true" : "false")
               << ",\"evaluated_invalid\":" << (r.evaluated_invalid ? "true" : "false")
               << ",\"invalid_memo\":" << (r.invalid_memo ? "true" : "false")
               << ",\"redundant_memo\":" << (redundant ? "true" : "false") << ",\"captures\":[";

@@ -38,7 +38,7 @@ FAILED_PV_SETTINGS = {
 }
 
 PV_QUALITY = re.compile(
-    r"kh_pv_quality exit=(?P<exit>[a-z_]+) origin=(?P<origin>resolve_mate|repair_walk|fallback|root_retsq_line|none) repair_budget_hit=(?P<budget>nodes|calls|none) "
+    r"kh_pv_quality exit=(?P<exit>[a-z_]+) origin=(?P<origin>resolve_mate|repair_walk|fallback|line_readback|root_retsq_line|none) repair_budget_hit=(?P<budget>nodes|calls|none) "
     r"unused=(?P<unused>\d+|unknown) terminal=(?P<terminal>[a-z_]+) "
     r"rolled_back=(?P<rolled_back>\d+) session_exits=(?P<session_exits>[a-z_]+(?:,[a-z_]+)*) "
     r"stopped=(?P<stopped>none|search|pv_budget)"
@@ -684,11 +684,11 @@ class FinalPvUsiTest(unittest.TestCase):
         # 手順構築なしでは完成 PV がないため timeout になる。
         self.assertEqual(self.run_go_mate_with_stop("Off", None), "checkmate timeout")
         # 手順構築ありでは stop のタイミングにより timeout か完成 PV になる。未検証 PV は返らない。
-        # stop の前に探索が終わると、stop なしと同じ 3a4a の3手を返す。玉方の応手は、根の返却則の読みで手順を採れば
-        # 5b6c、構築で作れば 5b6b になる。
+        # stop の前に探索が終わると、stop なしと同じ3手を返す。初手は、根の返却則の読みで手順を採れば 3a5a、構築で
+        # 作れば 3a4a になる。
         result = self.run_go_mate_with_stop("Quality", None)
         self.assertTrue(
-            result in ("checkmate timeout", "checkmate 3a4a 5b6b G*7c", "checkmate 3a4a 5b6c G*7c")
+            result in ("checkmate timeout", "checkmate 3a5a 5b6c G*7c", "checkmate 3a4a 5b6b G*7c")
             or result.startswith("checkmate G*5a "),
             result,
         )

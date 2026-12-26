@@ -33,6 +33,13 @@ TAG_PREFIX = "kh-v"
 WASM_ARCHIVE = "KomoringHeights-wasm.zip"
 ANDROID_BINARY = "KomoringHeights-android-arm64-v8a"
 DESKTOP_BINARY = re.compile(r"KomoringHeights-(?:(?:linux|mac)-[A-Z0-9]+|windows-[A-Z0-9]+\.exe)")
+# rc と正式版でリリースノートを共通にするため、rc の断り書きは版名から足す。
+RC_WARNING = """> [!WARNING]
+> これは {base} のリリース候補版（rc）です。正式版ではないため、不具合や不安定な動作が残っている可能性があります。
+>
+> This is a release candidate for {base}. It is not a final release and may still contain bugs.
+
+"""
 
 
 class PackageError(Exception):
@@ -100,11 +107,14 @@ def package(artifacts: Path, out: Path, version: str, with_brand: bool = False) 
 
 
 def build_body(tag: str, repository: str) -> str:
+    version = version_of(tag)
+    base, rc, _ = version.partition("-rc.")
+    warning = RC_WARNING.format(base=base) if rc else ""
     guide = GUIDE_PATH.read_text(encoding="utf-8")
-    values = {"{version}": version_of(tag), "{tag}": tag, "{repository}": repository}
+    values = {"{version}": version, "{tag}": tag, "{repository}": repository}
     for key, value in values.items():
         guide = guide.replace(key, value)
-    return f"{NOTE_PATH.read_text(encoding='utf-8').rstrip()}\n\n{guide}"
+    return f"{warning}{NOTE_PATH.read_text(encoding='utf-8').rstrip()}\n\n{guide}"
 
 
 def main() -> int:

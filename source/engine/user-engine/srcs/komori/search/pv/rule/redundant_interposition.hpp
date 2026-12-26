@@ -214,25 +214,6 @@ inline bool IsLegalVirtualCheckerVariant(const Position& pos, Square checker, Sq
   return pos.template pseudo_legal_s<true>(move) && pos.legal(move) && pos.gives_check(move);
 }
 
-inline bool HasVirtualKingEscape(const Node& n, Square from) {
-  const Bitboard occupied = n.Pos().pieces() ^ Bitboard(from) ^ Bitboard(n.AndKingSquare());
-  const Bitboard own_pieces = n.Pos().pieces(n.Us()) ^ Bitboard(from);
-  Bitboard king_moves = kingEffect(n.AndKingSquare()) & ~own_pieces;
-  while (king_moves) {
-    const Square to = king_moves.pop();
-    Bitboard occupied_after = occupied;
-    const Piece to_piece = n.Pos().piece_on(to);
-    if (to_piece != NO_PIECE && color_of(to_piece) != n.Us()) {
-      occupied_after ^= Bitboard(to);
-    }
-
-    if (n.Pos().attackers_to(n.OrColor(), to, occupied_after).pop_count() == 0) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /// `len` 手以内の詰みがあるかを、TTを使わず全応手で調べる。`budget` 局面を超えたら std::nullopt。
 /// TTを引く有限探索は既存の長い証明を返すので、「`len` 手以内に詰みが無い」はこの探索でしか確かめられない。
 /// `skip_blocks` なら玉方の合駒を全て省く。合駒の有無で手数が変わる局面の手数の下界を得る。
@@ -283,19 +264,6 @@ inline std::optional<bool> ReadReturnedMateAs(ReturnedMateKind<ReturnedMateRead:
     }
   }
   return true;
-}
-
-inline bool IsValidMoveInterposition(const Node& n, Move move) {
-  if (const auto distance = InterpositionDistanceFromKing(n, move); distance && *distance > 1) {
-    if (HasVirtualKingEscape(n, from_sq(move))) {
-      return true;
-    }
-  }
-
-  if (n.Pos().is_discovery_check_on_king(n.OrColor(), move)) {
-    return true;
-  }
-  return HasUnpinnedDefenderEffectTo(n, to_sq(move), from_sq(move));
 }
 
 }  // namespace komori::search::detail

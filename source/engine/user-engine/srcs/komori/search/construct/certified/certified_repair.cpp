@@ -1086,7 +1086,6 @@ CertifiedRepairOutcome CertifiedStage::TryCertifiedAndRepair(Node& n,
   if (normal_rule && !current_comparison && !h_completed && probe.context_restored &&
       ((probe.result.Pn() != 0 && probe.result.Dn() != 0) || incomplete_actual) &&
       (incomplete_actual || probe.stops.Has(PvStopReason::kLocalNodes) ||
-       std::string_view{probe.search_reason} == "private_tt_pressure" ||
        std::string_view{probe.certificate_capacity_reason} == "logical_minimum")) {
     session.certified_frontier.RecordUnknownPrivate(expected_witness, n.MovesFromStart());
   }

@@ -4,7 +4,8 @@
 workflow の YAML から step の `run:` を取り出し、GitHub の runner に似せた image(act 用の catthehacker/ubuntu)
 か job の `container:` の image で、同じ内容をそのまま実行する。`uses:` の action は動かさず、この script が
 同じ働き(checkout、artifact の受け渡し、NDK の導入など)を手元でまねる。push や GitHub への書き込みはしない。
-release の作成は、上げる資産の一覧と本文のファイルを確かめるだけにとどめる。
+release の作成は、上げる資産の一覧と本文のファイルを確かめるだけにとどめる。既存の release を調べる
+`gh release list` は実行せず、コマンドの内容を出力して、release が無いものとして進める。
 
   python3 script/ci_preflight.py                  # lint, build, release を HEAD の snapshot で確かめる
   python3 script/ci_preflight.py tests            # unit-test と pre-commit の job も流す(重い)
@@ -85,8 +86,32 @@ done <<< "$INPUT_FILES"
 """
 
 
+# `$GH_TOKEN` や `action-gh-release` は拾わず、`/usr/bin/gh` は拾う。
+GH_WORD = re.compile(r"(?<![\w.-])gh(?![\w.-])")
+# 呼び出し側が出力を `$(...)` で受けるので、内容は stderr に出す。
+GH_STUB = """gh() { { printf '実行しない: gh'; printf ' %q' "$@"; echo; } >&2; }
+"""
+
+
 class PreflightError(Exception):
     pass
+
+
+def stub_gh_release_list(script: str) -> str:
+    """run: の `gh release list` を、実行せずに引数を出力して空の一覧を返す関数に代える。
+
+    他の形で gh を呼ぶ script は、実行させないように PreflightError にする。
+    """
+    lines = [line.strip() for line in script.replace("\\\n", " ").splitlines()]
+    lines = [line for line in lines if not line.startswith("#") and GH_WORD.search(line)]
+    if not lines:
+        return script
+    for line in lines:
+        # 関数で代えられるのは名前だけの `gh` の呼び出しなので、path や別のコマンド経由の形は通さない。
+        allowed = len(re.findall(r"(?:^|\$\()gh release list\s", line))
+        if allowed != len(GH_WORD.findall(line)):
+            raise PreflightError(f"対応していない gh の呼び出し: {line}")
+    return GH_STUB + script
 
 
 def log(message: str) -> None:
@@ -460,7 +485,7 @@ class Preflight:
                     env["PATH"] = ":".join([*reversed(extra_path), base_path])
                 try:
                     if "run" in step:
-                        script = expr.substitute(step["run"])
+                        script = stub_gh_release_list(expr.substitute(step["run"]))
                         directory = step.get("working-directory")
                         if directory:
                             script = f"cd {expr.substitute(directory)}\n{script}"
@@ -590,8 +615,8 @@ class Preflight:
         script += f"test -f '{inputs['body_path']}'\n" if inputs.get("body_path") else ""
         for pattern in patterns:
             script += f'for f in {pattern}; do test -f "$f" && echo "asset: $f"; done\n'
-            # PGO の profile は配布物ではない。release が artifact を名前で絞らないと混ざる。
-            script += f'for f in {pattern}; do case "$f" in *.profdata) echo "配布物でない: $f"; exit 1;; esac; done\n'
+            # PGO の profile と未署名の APK は配布物ではない。release が artifact を名前で絞らないと混ざる。
+            script += f'for f in {pattern}; do case "$f" in *.profdata|*.apk) echo "配布物でない: $f"; exit 1;; esac; done\n'
             if inputs.get("fail_on_unmatched_files") in (True, "true"):
                 script += f'set -- {pattern}; test -e "$1"\n'
         script += f"echo 'tag_name: {inputs.get('tag_name')}'\n"
@@ -663,7 +688,7 @@ class Preflight:
                 continue
             key = f"build-{entry['os']}-{entry['arch']}"
             results[key] = self.run_job("build.yml", "build", github, matrix=entry, needs=needs)
-        for job_id in ("wasm", "android"):
+        for job_id in ("wasm", "android", "shogidroid2-apk"):
             results[job_id] = self.run_job("build.yml", job_id, github, needs={"pgo-profile": needs["pgo-profile"]})
         self.verify_artifacts(results, tag_mode)
         return results
@@ -765,7 +790,7 @@ class Preflight:
         return code.returncode == 0
 
     def release_workflow_for_act(self) -> dict:
-        """release.yml を act で流せる形に変える。資産を集めるまでは同じで、公開だけを一覧の出力に代える。
+        """release.yml を act で流せる形に変える。GitHub の release を扱う step だけを出力に代える。
 
         - checkout の ref(build した commit)は snapshot の HEAD と同じ。ref があると act は手元の写しを使わず
           GitHub から取りにいくため外す
@@ -777,6 +802,8 @@ class Preflight:
         workflow["on"] = workflow.pop(True)
         steps = workflow["jobs"]["release"]["steps"]
         for index, step in enumerate(steps):
+            if "run" in step:
+                step["run"] = stub_gh_release_list(step["run"])
             action = step.get("uses", "").split("@")[0]
             if action == "actions/checkout":
                 step["with"].pop("ref")
@@ -873,6 +900,13 @@ class Preflight:
             if tag_mode:
                 profile_used = log_mentions(results["android"], "-fprofile-instr-use")
                 checks.append(("android: PGO の profile を使った", profile_used, ""))
+        if results["shogidroid2-apk"].result == "success":
+            files = [p.name for p in (self.artifacts / "shogidroid2-unsigned-apk").iterdir()]
+            expected = [f"KomoringHeights-{self.tag.removeprefix('kh-v')}-shogidroid2-unsigned.apk"]
+            checks.append(("shogidroid2-apk: 未署名の APK だけ", files == expected, ", ".join(files)))
+            if tag_mode:
+                profile_used = log_mentions(results["shogidroid2-apk"], "-fprofile-instr-use")
+                checks.append(("shogidroid2-apk: PGO の profile を使った", profile_used, ""))
         for name, ok, detail in checks:
             log(f"   - {'ok   ' if ok else 'FAIL '} {name}" + (f" ({detail})" if detail else ""))
             self.summary.append(f"check {name}: {'success' if ok else 'failure'}")

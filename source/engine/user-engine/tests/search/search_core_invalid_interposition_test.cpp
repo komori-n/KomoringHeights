@@ -2,6 +2,8 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +36,11 @@ constexpr char kZukou72After5g6h[] = "9/9/2ls5/9/2p6/lk1+P5/3+R2+b1+r/+pp1+B1g+p
 constexpr char kV6Unsound4075After5f4f[] = "9/9/9/6R2/5B3/5R1k1/5Bg2/9/5G3 w GLg4s4n3l18p 1";
 const std::vector<std::pair<std::string, std::uint16_t>> kV6Unsound4075After5f4fLens{
     {"L*3f", 13}, {"N*3f", 13}, {"S*3f", 13}, {"G*3f", 13}, {"P*3f", 9}, {"3g3f", 9}, {"2f1g", 1}, {"2f1e", 1}};
+// v6 unsound 2112 の 4h3g 4f3g 6e6g の後。返却則の値は P*5g などの16手で、4g の銀・金・飛は8手の無駄合である。
+constexpr char kV6Unsound2112After6e6g[] = "9/9/9/9/6+N2/2+B1B4/3R2k2/9/9 w Gr3g4s3n4l18p 1";
+const std::vector<std::pair<std::string, std::uint16_t>> kV6Unsound2112After6e6gLens{
+    {"P*5g", 15}, {"L*5g", 15}, {"N*5g", 15}, {"S*5g", 15}, {"G*5g", 15}, {"R*5g", 9}, {"P*4g", 11}, {"L*4g", 11},
+    {"N*4g", 11}, {"S*4g", 13}, {"G*4g", 13}, {"R*4g", 13}, {"3g4h", 7},  {"3g2f", 7}, {"3g4f", 3},  {"3g2h", 1}};
 }  // namespace
 
 class SearchCoreInvalidInterpositionTest : public testing::Test {
@@ -41,12 +48,11 @@ class SearchCoreInvalidInterpositionTest : public testing::Test {
   SearchCoreInvalidInterpositionTest()
       : monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                  &stop_,
-                 /*tt_capacity=*/1,
                  /*pv_interval_ms=*/1000,
                  /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(),
                  /*num_threads=*/1},
-        core_{monitor_, tt_, root_moves_, 0, false, false, 1, /*enable_pv_redundant_interposition=*/true} {
+        core_{monitor_, tt_, root_moves_, 0, false, 1, /*enable_pv_redundant_interposition=*/true} {
     tt_.Resize(16);
   }
 
@@ -126,7 +132,26 @@ class SearchCoreInvalidInterpositionTest : public testing::Test {
     auto& candidate = *it;
     candidate.merge_interposition = true;
     candidate.invalid_interposition = true;
-    candidate.invalid_drop = true;
+  }
+
+  static InterpositionStage::RetSqDropJudgment JudgeDropByRetSq(SearchCore& core,
+                                                                TestNode& n,
+                                                                Move drop,
+                                                                int cap,
+                                                                PvConstructionSession& session) {
+    return core.interposition_.JudgeDropByRetSq(*n, drop, cap, session);
+  }
+
+  void LowerReturnedMateDepthLimit(int limit) { core_.interposition_.LowerReturnedMateDepthLimit(limit); }
+
+  std::optional<bool> ReturnedMateBeyond(TestNode& n, Move drop, int max_len, PvConstructionSession& session) {
+    return core_.interposition_.RetSqReturnedMateBeyond(*n, drop, max_len, session);
+  }
+
+  static std::uint64_t RetSqSolverReads(SearchCore& core) { return core.interposition_.RetSqJudgments().solver_reads; }
+
+  static std::unique_ptr<PvCorePort> MakeProbeCore(SearchCore& core, tt::TranspositionTable& tt, RootMoves& moves) {
+    return core.MakeProbeCore(tt, moves, 0, true);
   }
 
   PvConstructionSession MakeSession() { return PvConstructionSession{core_, PvWorkBudget::SessionSettings(), true}; }
@@ -151,7 +176,6 @@ TEST_F(SearchCoreInvalidInterpositionTest, ExampleBReturnedMateAsLongAsDropIsVal
 
   const auto& drop = Find(candidates, "G*2d");
   EXPECT_FALSE(drop.invalid_interposition);
-  EXPECT_FALSE(drop.invalid_drop);
 }
 
 // TT の合駒の証明が最短より長くても(8)、取った駒で詰みが縮むことを読み切れれば有効合である。
@@ -165,7 +189,6 @@ TEST_F(SearchCoreInvalidInterpositionTest, ExampleBWithLongDropProofIsValid) {
 
   const auto& drop = Find(candidates, "G*2d");
   EXPECT_FALSE(drop.invalid_interposition);
-  EXPECT_FALSE(drop.invalid_drop);
 }
 
 // 取り駒を返しても詰みが縮まない打合は、引き続き無効合とする。
@@ -179,7 +202,6 @@ TEST_F(SearchCoreInvalidInterpositionTest, ExampleCDropStaysInvalid) {
 
   const auto& drop = Find(candidates, "L*2d");
   EXPECT_TRUE(drop.invalid_interposition);
-  EXPECT_TRUE(drop.invalid_drop);
 }
 
 // 返却局面の TT に合駒の手数より長い証明(8)しか無くても、仮想捕獲は全応手で2手詰みを読んで無効合とする。
@@ -195,7 +217,6 @@ TEST_F(SearchCoreInvalidInterpositionTest, ExampleCVirtualCaptureReadsPastLongRe
   const auto& drop = Find(candidates, "L*2d");
   EXPECT_FALSE(drop.virtual_capture_valid);
   EXPECT_TRUE(drop.invalid_interposition);
-  EXPECT_TRUE(drop.invalid_drop);
 }
 
 // TT に P*4d の古い上界(7)が残って N*4d(7)と並んでも、返却則で手数どおりの N*4d を先にする。P*4d は返却則で
@@ -304,6 +325,36 @@ TEST_F(SearchCoreInvalidInterpositionTest, V6Unsound4075ReadsValidReplyConfirmed
   EXPECT_EQ(Find(candidates, "3g3f").lookup.len, MateLen{5});
 }
 
+// 4g の銀・金の TT の手数(14)と捕獲後の上界(14)は長すぎる。そのまま空中の合の基準 A に数えると、値を決める 5g の合
+// (捕獲後の上界16)を除き、AND の値が12手に縮む。
+TEST_F(SearchCoreInvalidInterpositionTest, V6Unsound2112KeepsAirDropDespiteLongFutileDrop) {
+  TestNode n{kV6Unsound2112After6e6g, NodeType::kAndNode};
+  for (const char* drop : {"P*5g", "L*5g", "N*5g", "S*5g"}) {
+    StoreCapturedProof(n, drop, "6g5g", 14);
+  }
+  StoreCapturedProof(n, "G*5g", "6g5g", 6);
+  StoreCapturedProof(n, "R*5g", "6g5g", 8);
+  for (const char* drop : {"P*4g", "L*4g", "N*4g"}) {
+    StoreCapturedProof(n, drop, "6g4g", 10);
+  }
+  for (const char* drop : {"S*4g", "G*4g"}) {
+    StoreCapturedProof(n, drop, "6g4g", 12);
+  }
+  StoreCapturedProof(n, "R*4g", "6g4g", 6);
+  StoreReturnedProof(n, "P*4g", "6g4g", 10);
+  auto session = MakeSession();
+  auto candidates = Candidates(n, session, kV6Unsound2112After6e6gLens);
+
+  Classify(n, candidates, session);
+
+  EXPECT_EQ(to_sq(candidates.front().move), SQ_57) << USI::move(candidates.front().move);
+  EXPECT_EQ(candidates.front().lookup.len, MateLen{15});
+  for (const auto& candidate : candidates) {
+    EXPECT_NE(USI::move(candidate.move), "S*4g");
+    EXPECT_NE(USI::move(candidate.move), "G*4g");
+  }
+}
+
 // 返却則の読み数が尽きて 3g3f の後を返却則で確かめられないときは、有限探索で読まない。読むと、返却則の無駄合まで
 // 残して部分木が膨らみ、構築が枠内に終わらない(dificulu-06 の P*2d の後)。
 TEST_F(SearchCoreInvalidInterpositionTest, V6Unsound4075SkipsValidReplyReadWithoutRetSq) {
@@ -320,6 +371,64 @@ TEST_F(SearchCoreInvalidInterpositionTest, V6Unsound4075SkipsValidReplyReadWitho
 
   EXPECT_FALSE(Tighten(n, candidates, session));
   EXPECT_EQ(Find(candidates, "3g3f").lookup.len, MateLen{9});
+}
+
+// 返却局面の入れ子を打ち切った段は詰まないと読み切れていない。不詰と記録せず、覚えた後の問いにも不明を返す。
+TEST_F(SearchCoreInvalidInterpositionTest, ReturnedMateBeyondIsUnknownAfterCutOff) {
+  TestNode n{kExampleB, NodeType::kAndNode};
+  n.Pos().set_nodes(&nodes_);
+  const Move drop = USI::to_move(n.Pos(), "G*2d");
+  auto session = MakeSession();
+  // 上限0では返却局面(入れ子1段)の読みがすべて打ち切られる。
+  LowerReturnedMateDepthLimit(0);
+
+  EXPECT_EQ(ReturnedMateBeyond(n, drop, 4, session), std::nullopt);
+  EXPECT_EQ(ReturnedMateBeyond(n, drop, 4, session), std::nullopt);
+}
+
+// 認証修復の probe の別 core は、親 core が読んだ返却則の打合の判定を読み直さず、読み数と node 数は読んだときと
+// 同じに数える(#1625)。
+TEST_F(SearchCoreInvalidInterpositionTest, ProbeCoreReusesParentRetSqDropJudgment) {
+  using Verdict = InterpositionStage::RetSqDropJudgment::Verdict;
+  TestNode n{kUnsound2715, NodeType::kAndNode};
+  n.Pos().set_nodes(&nodes_);
+  const Move drop = USI::to_move(n.Pos(), "P*3b");
+  const Move other_drop = USI::to_move(n.Pos(), "L*3c");
+  constexpr int kCap = 13;
+  auto session = MakeSession();
+  const std::uint64_t start_nodes = core_.TotalPvNodes();
+  const auto parent = JudgeDropByRetSq(core_, n, drop, kCap, session);
+  ASSERT_EQ(parent.verdict, Verdict::kKept);
+  EXPECT_EQ(parent.len, 10);
+  const std::uint64_t parent_reads = session.memo_exact_reads;
+  EXPECT_GT(parent_reads, 0U);
+  const auto parent_other = JudgeDropByRetSq(core_, n, other_drop, kCap, session);
+  const std::uint64_t parent_other_reads = session.memo_exact_reads - parent_reads;
+  const std::uint64_t solver_reads = RetSqSolverReads(core_);
+  EXPECT_EQ(solver_reads, session.memo_exact_reads);
+  const std::uint64_t parent_nodes = core_.TotalPvNodes() - start_nodes;
+  EXPECT_GT(parent_nodes, 0U);
+
+  RootMoves probe_moves;
+  tt::TranspositionTable probe_tt;
+  probe_tt.Resize(1);
+  auto probe = MakeProbeCore(core_, probe_tt, probe_moves);
+  auto& probe_core = dynamic_cast<SearchCore&>(*probe);
+  auto nested = MakeProbeCore(probe_core, probe_tt, probe_moves);
+  auto& nested_core = dynamic_cast<SearchCore&>(*nested);
+  for (SearchCore* core : {&probe_core, &nested_core}) {
+    PvConstructionSession probe_session{*core, PvWorkBudget::SessionSettings(), true};
+    const std::uint64_t probe_start_nodes = core->TotalPvNodes();
+    const auto judgment = JudgeDropByRetSq(*core, n, drop, kCap, probe_session);
+    EXPECT_EQ(judgment.verdict, parent.verdict);
+    EXPECT_EQ(judgment.len, parent.len);
+    EXPECT_EQ(probe_session.memo_exact_reads, parent_reads);
+    const auto other = JudgeDropByRetSq(*core, n, other_drop, kCap, probe_session);
+    EXPECT_EQ(other.verdict, parent_other.verdict);
+    EXPECT_EQ(probe_session.memo_exact_reads, parent_reads + parent_other_reads);
+    EXPECT_EQ(core->TotalPvNodes() - probe_start_nodes, parent_nodes);
+  }
+  EXPECT_EQ(RetSqSolverReads(core_), solver_reads);
 }
 
 }  // namespace komori::search

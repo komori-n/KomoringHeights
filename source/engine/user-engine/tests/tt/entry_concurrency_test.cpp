@@ -59,6 +59,22 @@ void ExpectSamePayload(const EntrySnapshot& actual, const EntrySnapshot& expecte
   EXPECT_EQ(actual.IsDisproven(), expected.IsDisproven());
 }
 
+/// 読み取りの途中で、同じ hand・最小深さのまま別局面 B を `count` 回の排他区間で書き込む。
+/// `count == 2048` では version が一周し、読み取り開始時の control word と一致する。
+void InterruptWithOtherKey(Entry& entry, unsigned count) {
+  for (unsigned i = 0; i < count; ++i) {
+    const std::lock_guard lock{entry};
+    entry.Init(kBoardKeyB, kHandA, 11);
+    entry.UpdateUnknown(11, 101 + i, 103, MateLen{7});
+  }
+}
+
+void InitEntryA(Entry& entry) {
+  const std::lock_guard lock{entry};
+  entry.Init(kBoardKeyA, kHandA, 11);
+  entry.UpdateUnknown(11, 7, 9, MateLen{3});
+}
+
 }  // namespace
 
 TEST(EntryConcurrencyTest, ReadersObserveOnlyCompletePublishedSnapshots) {
@@ -317,6 +333,58 @@ TEST(EntryConcurrencyTest, ProbeReadersObserveOnlyCompleteHitSnapshots) {
   EXPECT_GT(mismatch_observations.load(std::memory_order_relaxed), 0);
   EXPECT_GT(hit_observations.load(std::memory_order_relaxed), 0);
   EXPECT_EQ(invalid_snapshots.load(std::memory_order_relaxed), 0);
+}
+
+TEST(EntryConcurrencyTest, LoadSnapshotRejectsMixAcrossVersionWrap) {
+  for (const unsigned count : {2047U, 2048U, 2049U}) {
+    Entry entry;
+    InitEntryA(entry);
+    bool interrupted = false;
+    const auto snapshot = entry.LoadSnapshotWithHook([&] {
+      if (!interrupted) {
+        interrupted = true;
+        InterruptWithOtherKey(entry, count);
+      }
+    });
+    EXPECT_TRUE(interrupted);
+    EXPECT_EQ(snapshot.BoardKey(), kBoardKeyB) << count;
+    EXPECT_EQ(snapshot.Pn(), 101 + count - 1) << count;
+    EXPECT_EQ(snapshot.Dn(), 103) << count;
+  }
+}
+
+TEST(EntryConcurrencyTest, ProbeSnapshotRejectsFalseHitAcrossVersionWrap) {
+  for (const unsigned count : {2047U, 2048U, 2049U}) {
+    Entry entry;
+    InitEntryA(entry);
+    bool interrupted = false;
+    EntrySnapshot snapshot;
+    const auto result = entry.ProbeSnapshotWithHook(kBoardKeyA, snapshot, [&] {
+      if (!interrupted) {
+        interrupted = true;
+        InterruptWithOtherKey(entry, count);
+      }
+    });
+    EXPECT_TRUE(interrupted);
+    EXPECT_EQ(result, Entry::ProbeResult::kKeyMismatch) << count;
+  }
+}
+
+TEST(EntryConcurrencyTest, LoadHeaderStaysConsistentAcrossVersionWrap) {
+  for (const unsigned count : {2047U, 2048U, 2049U}) {
+    Entry entry;
+    InitEntryA(entry);
+    bool interrupted = false;
+    const auto header = entry.LoadHeaderWithHook([&] {
+      if (!interrupted) {
+        interrupted = true;
+        InterruptWithOtherKey(entry, count);
+      }
+    });
+    EXPECT_TRUE(interrupted);
+    EXPECT_EQ(header.hand, kHandA) << count;
+    EXPECT_EQ(header.board_key, kBoardKeyB) << count;
+  }
 }
 
 TEST(EntryConcurrencyTest, WriterContinuesAfterVersionWrap) {

@@ -29,6 +29,11 @@ using ProtectionGeneration = std::uint8_t;
 constexpr ProtectionGeneration kInitialProtectionGeneration = 1;
 constexpr ProtectionGeneration kMaxProtectionGeneration = 127;
 
+/// `protection_generation_` の下位 8 bit が PV保護世代、上位 16 bit があふれフラグ（`CandidateRange`）。
+/// あふれフラグは slot に付くもので、entry の中身が入れ替わっても残す。
+constexpr std::uint32_t kGenerationMask = 0xff;
+constexpr std::uint32_t kSpillFlagMask = 0xffff0000;
+
 /// 手順構築の診断中だけ設定する、`Entry::lock` の競合回数の計数先。nullptr なら何も数えない（詰み探索は nullptr）。
 inline thread_local std::uint64_t* tl_write_conflict_counter = nullptr;
 
@@ -359,8 +364,9 @@ inline thread_local EntryUndoLog* tl_entry_undo_log = nullptr;
  *
  * reader は `Entry::LoadSnapshot()` で一貫した値を取得する。reader は RMW を行わず、writer が更新中または
  * 読み取り中に更新された場合だけ再試行する。writer は `Entry::lock()` / `Entry::unlock()` で排他する。
- * version は12bitであり、snapshotの読み取り開始から、そのsnapshotを使う最小深さ更新の完了までに、
- * 同じEntryが2048回更新されないことを前提とする。
+ * version は12bitで、読み取り中に2048回更新されると control が一致しうる。このとき別局面の盤面キーと
+ * payload が混ざらないよう、reader は payload の後で盤面キーを読み直す。最小深さ更新（`TryUpdateMinDepth()`）は
+ * snapshotの読み取り開始から更新の完了までに、同じEntryが2048回更新されないことを前提とする。
  *
  * 以下の関数は snapshot を取得しなくても呼ぶことができる。
  *
@@ -426,7 +432,7 @@ class EntrySnapshot {  // NOLINT(cppcoreguidelines-special-member-functions)
   Fields ToFields() const noexcept {
     Fields fields;
     fields.hand = hand_;
-    fields.protection_generation = protection_generation_;
+    fields.protection_generation = protection_generation_ & kGenerationMask;
     fields.board_key = board_key_;
     fields.searched_len_bits = searched_len_.OffsetBits();
     fields.proven_move_bits = pv_move_.to_u16();
@@ -482,10 +488,10 @@ class EntrySnapshot {  // NOLINT(cppcoreguidelines-special-member-functions)
   /// 共有ロックなしで呼べる。
   bool IsNull() const noexcept { return hand_ == kInvalidHand; }
 
-  /// open addressing の走査を壊さず、現在の board key から外す。
+  /// 候補の走査を壊さず、現在の board key から外す。
   void InvalidateBoardKey() noexcept {
     board_key_ = kInvalidKey;
-    protection_generation_ = 0;
+    protection_generation_ &= kSpillFlagMask;
     searched_len_ = MateLen16::Zero();
     pv_move_ = Move16{MOVE_NONE};
     pn_ = 1;
@@ -535,13 +541,13 @@ class EntrySnapshot {  // NOLINT(cppcoreguidelines-special-member-functions)
 
   void ClearPvChainComplete() noexcept { data_.pv_chain_complete = false; }
 
-  void ResetProtectionGeneration() noexcept { protection_generation_ = 0; }
+  void ResetProtectionGeneration() noexcept { protection_generation_ &= ~kGenerationMask; }
 
   /// 同一世代内では単調に保護する。
   void SetProtectionGeneration(bool is_protected, ProtectionGeneration generation) noexcept {
     if (is_protected) {
       assert(generation >= kInitialProtectionGeneration && generation <= kMaxProtectionGeneration);
-      protection_generation_ = generation;
+      protection_generation_ = (protection_generation_ & ~kGenerationMask) | generation;
     }
   }
 
@@ -975,8 +981,9 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
 
       const auto desired = WithNextVersion(control);
       if (word0_.compare_exchange_weak(control, desired, std::memory_order_acquire, std::memory_order_relaxed)) {
-        // acquire CAS は直前 writer の release publish と同期し、後続の relaxed store が odd version より先に
-        // 公開されることを防ぐ。
+        // CAS の acquire は直前 writer の release publish と同期するだけで、CAS の store は順序付けない。
+        // この fence が無いと、後続の relaxed store が odd version より先に reader へ見え、別局面の値が混ざりうる。
+        std::atomic_thread_fence(std::memory_order_release);
         RecordUndo(control);
         return;
       }
@@ -993,6 +1000,12 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
   }
 
   EntrySnapshot LoadSnapshot() const noexcept {
+    return LoadSnapshotWithHook([] {});
+  }
+
+  /// `after_key` は盤面キーを読んだ直後に呼ばれる。テストが読み取り中の更新を再現するための継ぎ目。
+  template <typename AfterKey>
+  EntrySnapshot LoadSnapshotWithHook(AfterKey&& after_key) const noexcept {
     for (;;) {
       const auto control = word0_.load(std::memory_order_acquire);
       if (DecodeHand(control) == kInvalidHand) {
@@ -1005,11 +1018,12 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
 
       // 最初の control acquire が直前 writer の release publish と同期するため、payload は relaxed でよい。
       const auto word1 = word1_.load(std::memory_order_relaxed);
+      after_key();
       const auto word2 = word2_.load(std::memory_order_relaxed);
       const auto word3 = word3_.load(std::memory_order_relaxed);
       // 最終 control load が payload load より前へ移動しないようにする。
       std::atomic_thread_fence(std::memory_order_acquire);
-      if (word0_.load(std::memory_order_relaxed) != control) {
+      if (word0_.load(std::memory_order_relaxed) != control || !IsKeyStable(word1)) {
         continue;
       }
 
@@ -1025,12 +1039,19 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
 
   /// `word0 -> word1 -> word0` の順で writer の候補判定に必要な header を取得する。
   HeaderSnapshot LoadHeader() const noexcept {
+    return LoadHeaderWithHook([] {});
+  }
+
+  /// `after_control` は control を読んだ直後に呼ばれる。テストが読み取り中の更新を再現するための継ぎ目。
+  template <typename AfterControl>
+  HeaderSnapshot LoadHeaderWithHook(AfterControl&& after_control) const noexcept {
     for (;;) {
       const auto control = word0_.load(std::memory_order_acquire);
       if (IsWriteLocked(control)) {
         continue;
       }
 
+      after_control();
       const auto board_key = word1_.load(std::memory_order_relaxed);
       std::atomic_thread_fence(std::memory_order_acquire);
       if (word0_.load(std::memory_order_relaxed) != control) {
@@ -1043,6 +1064,12 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
 
   /// `board_key` が一致する場合だけ完全な snapshot を取得する（`kNull`/`kKeyMismatch` では `snapshot` を変更しない）。
   ProbeResult ProbeSnapshot(Key board_key, EntrySnapshot& snapshot) const noexcept {
+    return ProbeSnapshotWithHook(board_key, snapshot, [] {});
+  }
+
+  /// `after_key` は盤面キーを読んだ直後に呼ばれる。テストが読み取り中の更新を再現するための継ぎ目。
+  template <typename AfterKey>
+  ProbeResult ProbeSnapshotWithHook(Key board_key, EntrySnapshot& snapshot, AfterKey&& after_key) const noexcept {
     for (;;) {
       const auto control = word0_.load(std::memory_order_acquire);
       if (DecodeHand(control) == kInvalidHand) {
@@ -1055,6 +1082,7 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
 
       // 最初の control acquire が直前 writer の release publish と同期するため、payload は relaxed でよい。
       const auto stored_board_key = word1_.load(std::memory_order_relaxed);
+      after_key();
       if (stored_board_key != board_key) {
         // 最終 control load が payload load より前へ移動しないようにする。
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -1068,7 +1096,7 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
       const auto word3 = word3_.load(std::memory_order_relaxed);
       // 最終 control load が payload load より前へ移動しないようにする。
       std::atomic_thread_fence(std::memory_order_acquire);
-      if (word0_.load(std::memory_order_relaxed) != control) {
+      if (word0_.load(std::memory_order_relaxed) != control || !IsKeyStable(stored_board_key)) {
         continue;
       }
 
@@ -1113,13 +1141,16 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
   }
 
   /// 確定した詰み・不詰は残し、それ以外を書込み前へ戻す。書込み前が空なら、後ろに残した確定 entry への
-  /// open addressing の走査を切らないよう、空へ戻さず tombstone にする。
+  /// 候補の走査を切らないよう、空へ戻さず tombstone にする。
   void RestoreUndoUnlessFinal(const EntryUndoRecord& record) noexcept {
     if (!IsNull() && IsFinal()) {
       return;
     }
     if (DecodeHand(record.word0) != kInvalidHand || IsNull()) {
-      RestoreUndo(record);
+      // あふれ先のレベルに残した確定 entry を引けるよう、区間の中で立てたあふれフラグは戻さない。
+      EntryUndoRecord merged = record;
+      merged.word3 |= AuxBits() & kSpillFlagMask;
+      RestoreUndo(merged);
       return;
     }
     lock();
@@ -1130,6 +1161,7 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
   void Init(Key board_key, Hand hand, Depth depth) noexcept {
     EntrySnapshot snapshot;
     snapshot.Init(board_key, hand, depth);
+    snapshot.protection_generation_ = AuxBits() & kSpillFlagMask;
     StoreUnchecked(snapshot);
   }
 
@@ -1144,6 +1176,7 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
     const auto control = word0_.load(std::memory_order_relaxed);
     EntrySnapshot snapshot;
     DecodeControl(control, snapshot);
+    snapshot.protection_generation_ = AuxBits() & kSpillFlagMask;
     snapshot.InvalidateBoardKey();
     StoreUnchecked(snapshot, control);
   }
@@ -1177,6 +1210,19 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
   bool IsProtected(ProtectionGeneration generation) const noexcept {
     assert(generation >= kInitialProtectionGeneration && generation <= kMaxProtectionGeneration);
     return StoredProtectionGeneration() == generation;
+  }
+
+  std::uint32_t AuxBits() const noexcept { return static_cast<std::uint32_t>(word3_.load(std::memory_order_relaxed)); }
+  /// 呼び出し側が lock 済みであること。
+  void SetSpillFlags(std::uint32_t flags, bool on) noexcept {
+    const auto word3 = word3_.load(std::memory_order_relaxed);
+    word3_.store(on ? word3 | flags : word3 & ~std::uint64_t{flags}, std::memory_order_relaxed);
+  }
+  /// 探索が止まっている状態で、空きに戻してあふれフラグも消す。
+  void ClearAll() noexcept {
+    SetNull();
+    word1_.store(0, std::memory_order_relaxed);
+    word3_.store(0, std::memory_order_relaxed);
   }
 
   bool IsPvChainComplete() const noexcept {
@@ -1326,6 +1372,12 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
   EntrySnapshot ExportUnchecked() const noexcept { return LoadUnchecked(); }
   /// 同期を取らずに内容を置き換え、版と lock bit を 0 に戻す。writer と reader が止まった境界の復元用。
   void ImportUnchecked(const EntrySnapshot& snapshot) noexcept { StoreUnchecked(snapshot, 0); }
+  /// `ImportUnchecked()` と同じだが、この slot のあふれフラグは残す。
+  void ImportKeepingSpillFlags(const EntrySnapshot& snapshot) noexcept {
+    EntrySnapshot merged = snapshot;
+    merged.protection_generation_ = (snapshot.protection_generation_ & kGenerationMask) | (AuxBits() & kSpillFlagMask);
+    StoreUnchecked(merged, 0);
+  }
 
   friend std::ostream& operator<<(std::ostream& os, const Entry& entry) { return os << entry.LoadUnchecked(); }
 
@@ -1346,6 +1398,10 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
   static constexpr std::uint64_t kVersionStep = std::uint64_t{1} << kVersionShift;
   static constexpr std::uint64_t kWriteLockMask = kVersionStep;
 
+  /// version が一周した更新でも、先に読んだ盤面キーと payload の組が別局面で混ざらないようにする。
+  /// 同じキーなら control 一致により hand も同じで、残るのは同一局面の新旧の pn/dn だけ。
+  bool IsKeyStable(std::uint64_t word1) const noexcept { return word1_.load(std::memory_order_relaxed) == word1; }
+
   static bool IsWriteLocked(std::uint64_t control) noexcept { return (control & kWriteLockMask) != 0; }
 
   /// `tl_entry_undo_log` の範囲内なら、書込み前の内容を積む。`control` は書込み前の control word。
@@ -1360,7 +1416,7 @@ class alignas(32) Entry {  // NOLINT(cppcoreguidelines-special-member-functions)
       return;
     }
     if (DecodeHand(control) == kInvalidHand) {
-      // 空きの slot は hand 以外を読まないので、GC が残した古い word は戻さない。記録は見出しだけになる。
+      // 空きの slot は hand 以外を読まないので、古い word は戻さない。記録は見出しだけになる。
       log->records.Push(EntryUndoRecords::BlankRecord(index, prev_stamp));
       return;
     }

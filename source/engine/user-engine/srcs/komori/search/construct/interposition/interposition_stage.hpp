@@ -45,15 +45,30 @@ class InterpositionStage {
  public:
   explicit InterpositionStage(PvCorePort& core) : core_{core} {}
 
-  struct CaptureShortening {
-    bool shortens{false};
-    int len{-1};
-  };
   /// 返却則での打合の判定。`len` は玉方の局面の返却則の値 V で、打合の手数の上界にも使える。
   struct RetSqDropJudgment {
     enum class Verdict : std::uint8_t { kUnknown, kKept, kFutile };
     Verdict verdict{Verdict::kUnknown};
     int len{-1};
+  };
+  /// probe の別 core と共有する、返却則の打合の判定の読みの結果。結果は局面と cap と読みの上限で決まり TT を
+  /// 読まない。`reads` と `nodes` は読んだときの数。打合の判定は、同じ solver で値を読んだ直後か(warm)で分ける。
+  struct RetSqJudgmentCache {
+    struct Drop {
+      RetSqDropJudgment judgment;
+      std::uint64_t reads{0};
+      std::uint64_t nodes{0};
+    };
+    struct AndLen {
+      int len{-1};
+      std::uint64_t reads{0};
+      std::uint64_t nodes{0};
+    };
+    std::unordered_map<std::uint64_t, AndLen> and_len;
+    std::unordered_map<std::uint64_t, Drop> warm_drop;
+    std::unordered_map<std::uint64_t, Drop> fresh_drop;
+    /// 表を共有する core が実際に読んだ読み数の和。
+    std::uint64_t solver_reads{0};
   };
   /// 合駒の分類の段が、手順構築の回やsessionをまたいで持つ読みの結果。
   struct InterpositionMemo {
@@ -66,10 +81,8 @@ class InterpositionStage {
     /// 打合の手数が玉方の局面の値に届くかの読み。読み切れなければ持たない。
     std::unordered_map<std::uint64_t, bool> retsq_drop_reaches_value_cache;
     std::unordered_map<std::uint64_t, bool> retsq_refutes_captured_mate_cache;
-    std::unordered_map<std::uint64_t, CaptureShortening> captured_piece_shortens_mate_cache;
+    std::unordered_map<std::uint64_t, bool> captured_piece_shortens_mate_cache;
     std::uint64_t captured_piece_shortens_mate_reads{0};
-    /// 分類probeの外の形だけの印の確認の読み数。玉の隣の確認の枠(captured_piece_shortens_mate_reads)を使わない。
-    std::uint64_t static_drop_shortens_mate_reads{0};
     std::uint64_t retsq_refutes_captured_mate_reads{0};
     std::unordered_map<std::uint64_t, bool> retsq_confirms_returned_proof_cache;
     std::uint64_t retsq_confirms_returned_proof_reads{0};
@@ -77,6 +90,14 @@ class InterpositionStage {
     std::unordered_map<std::uint64_t, std::pair<memo_exact::ShortestMemo, Move>> retsq_virtual_blocker_cache;
   };
   InterpositionMemo& Memo() { return memo_; }
+  /// 返却局面の読みの入れ子の上限を下げる。test が打切りを起こすためだけに使う。
+  void LowerReturnedMateDepthLimit(int limit) { returned_mate_depth_limit_ = limit; }
+  RetSqJudgmentCache& RetSqJudgments() { return shared_retsq_judgment_ ? *shared_retsq_judgment_ : retsq_judgment_; }
+  /// 返却則の打合の判定の表を `parent` と共有する。`parent` は this より長く生き、同じ thread で動くこと。
+  void ShareRetSqJudgments(InterpositionStage& parent) {
+    shared_retsq_judgment_ = &parent.RetSqJudgments();
+    node_thread_id_ = parent.NodeThreadId();
+  }
 
   /// `defense` を `capture` で取り、取った駒を攻方持駒から除いた局面を `max_len` 手以内で有限探索する。
   /// 詰みがあれば TT へ残し true（既存の長い証明や打切り時は短縮で探索）。
@@ -98,9 +119,6 @@ class InterpositionStage {
   /// 打合 `drop` を最短に詰む捕獲(`max_len` 手以内)のどれでも、取り駒を返すと同じ手数で詰まないと読み切れれば true。
   /// メモ定義では T(P) < T(P返却) なので有効合である。
   bool CapturedPieceShortensMate(Node& n, Move drop, MateLen max_len);
-  /// CapturedPieceShortensMate の結果と、全幅探索で読んだ最短の捕獲の後の手数(詰みが無ければ -1)。
-  /// 読み数を `reads` に足し、kPvStageLimit に達していれば読まずに縮まないとする。
-  CaptureShortening ReadCaptureShortening(Node& n, Move drop, MateLen max_len, std::uint64_t& reads);
   /// `drop` を `capture` で取った局面が、返却則で `len` 手以内に詰むと読めれば true。
   bool ReadReturnedMateAs(detail::ReturnedMateKind<ReturnedMateRead::kRetSqConfirmsProof>,
                           Node& n,
@@ -127,11 +145,10 @@ class InterpositionStage {
                           PvConstructionSession& session);
 
   /// 無効合の印が付いた打合のうち、取った駒が詰みを短くするもの(返却局面が捕獲後の手数以内に詰まない)を記録し、
-  /// 記録があれば true。分類probeの外(`!on_pv`)では、除くと AND の手数が縮む形だけの印の打合を全幅探索でだけ調べる。
+  /// 記録があれば true。空中の合は返却則の規則4で決まるので記録しない。
   /// `include_merged` なら合流の印の付いた打合も調べる。
   bool ProbeCaptureDependentDrops(Node& n,
                                   const std::vector<ResolveCandidate>& all_candidates,
-                                  bool on_pv,
                                   PvConstructionSession& session,
                                   bool include_merged = false);
   struct CaptureDependence {
@@ -166,7 +183,8 @@ class InterpositionStage {
   /// 打合 `drop` の升の r(s) が `max_len` を超えると読み切れれば true、`max_len` 以下なら false、読み切れなければ
   /// nullopt。
   std::optional<bool> RetSqReturnedMateBeyond(Node& n, Move drop, int max_len, PvConstructionSession& session);
-  /// ProbeVirtualCaptureDrops と ProbeCaptureDependentDrops を両方行い、どちらかが true なら true。
+  /// 分類probeの局面(`on_pv`)で ProbeVirtualCaptureDrops と ProbeCaptureDependentDrops を両方行い、
+  /// どちらかが true なら true。
   bool ProbeInterpositionDrops(Node& n,
                                const std::vector<ResolveCandidate>& candidates,
                                const std::vector<ResolveCandidate>& all_candidates,
@@ -234,6 +252,9 @@ class InterpositionStage {
                                    MateLen max_len,
                                    PvConstructionSession& session,
                                    std::uint64_t read_limit = kPvProbeLimit);
+  /// 空中の合 `drop` を同じ升で取り、攻方が駒を持ったまま `max_len` 手以内に詰む捕獲が無いか(規則4の捕獲の問い)。
+  /// 読み切れなければ nullopt。
+  std::optional<bool> RetSqCaptureMateBeyond(Node& n, Move drop, int max_len, PvConstructionSession& session);
   /// 応手 `reply` の後が `max_len` 手以内に詰めば、その証明の値を返す。
   std::optional<LookupEntry> ReadValidReplyWithin(Node& n,
                                                   const ResolveCandidate& reply,
@@ -271,7 +292,14 @@ class InterpositionStage {
 
  private:
   PvCorePort& core_;
+  std::optional<int> returned_mate_depth_limit_;
   InterpositionMemo memo_;
+  /// 読みの node を数える thread。probe の別 core は thread 番号 0 で作るので、表を持つ core の番号を使う。
+  std::uint32_t NodeThreadId() const;
+
+  RetSqJudgmentCache retsq_judgment_;
+  RetSqJudgmentCache* shared_retsq_judgment_{nullptr};
+  std::optional<std::uint32_t> node_thread_id_;
 };
 }  // namespace komori::search
 

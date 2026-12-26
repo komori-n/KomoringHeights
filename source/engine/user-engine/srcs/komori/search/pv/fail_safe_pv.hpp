@@ -46,7 +46,7 @@ inline Move FindMateInOneNearFirst(Node& n) {
 }
 
 /// ConstructPv が失敗した後に作り直すときの `kPvStageLimit` の代わり。最後の手段なので、
-/// GCで消えた深い証明を作り直せるよう大きく取る。毎回作る構築前の手順には使わない。
+/// 追い出された深い証明を作り直せるよう大きく取る。毎回作る構築前の手順には使わない。
 inline constexpr std::uint64_t kFailSafeLastResortRepairNodes = 64000000;
 /// この node 数以下で終わった有限探索は、修復回数(kPvProofReadDepthLimit)に数えない。
 inline constexpr std::uint64_t kFailSafeCheapRepairNodes = 5;

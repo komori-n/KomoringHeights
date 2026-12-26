@@ -61,7 +61,7 @@ unit search/pv/rule : common shogi diagnostic
 unit search/pv/resolve : common shogi tt search/pv/budget search/pv/types search/pv/rule
 unit search/pv/certificate : common shogi tt search/pv/budget search/pv/types search/pv/rule search/pv/resolve
 unit search/pv/repair : common search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate
-unit search/pv : common shogi diagnostic search/params search/pv/budget search/pv/rule
+unit search/pv : common shogi tt diagnostic search/params search/pv/budget search/pv/rule
 unit search/monitor : common shogi search/pv/budget
 unit search/report : common shogi tt search/expansion search/params search/pv/budget search/monitor
 unit search/construct/port : common shogi tt search/expansion search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv search/monitor search/report
@@ -72,5 +72,7 @@ unit search/construct/certified : shogi tt search/pv/budget search/pv/types sear
 unit search/construct/display : common shogi tt search/expansion search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/construct/port search/construct/interposition search/construct/certified
 unit search/construct/refine : common shogi search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/construct/port search/construct/resolve search/construct/shorten search/construct/certified search/construct/display
 unit search/core : common shogi tt search/expansion search/params search/pv/budget search/pv/types search/pv/rule search/pv/resolve search/pv/certificate search/pv/repair search/pv search/monitor search/report search/construct/port search/construct/interposition search/construct/resolve search/construct/shorten search/construct/certified search/construct/display search/construct/refine
-unit search/engine : common shogi tt diagnostic search/expansion search/params search/pv/rule search/pv/certificate search/pv search/monitor search/report search/construct/port search/core
+unit search/engine : common shogi tt diagnostic search/expansion search/params search/pv/budget search/pv/rule search/pv/certificate search/pv search/monitor search/report search/construct/port search/core
 unit ui/usi : common shogi tt search/params search/pv/budget search/report search/engine
+
+except search/pv/certificate/interposition_certificate.cpp -> komori/search/pv/memo_exact_solver.hpp : 除外で縮めた規則上界を、TT も証明書も使わない返却則の探索器で確かめる。探索器は certificate を使わないので循環しない

@@ -157,6 +157,13 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def target_path(repo: Path, kind: str) -> Path:
+    """Windows の make は実行ファイルに .exe を付ける。素の名前が無く .exe があるときだけ .exe を使う。"""
+    target = repo / spec_for(kind)["target"]
+    exe = target.with_name(target.name + ".exe")
+    return exe if not target.is_file() and exe.is_file() else target
+
+
 def spec_for(kind: str) -> dict[str, Path]:
     try:
         return BUILD_SPECS[kind]
@@ -196,7 +203,7 @@ def expected_fields(repo: Path, kind: str) -> dict[str, Any]:
         "head": run_git(repo, "rev-parse", "HEAD"),
         "source_tree": working_tree_hash(repo),
         "config_sha256": sha256(repo / spec["config"]),
-        "target_sha256": sha256(repo / spec["target"]),
+        "target_sha256": sha256(target_path(repo, kind)),
         "pgo": kind == "pgo",
     }
 
@@ -205,7 +212,7 @@ def validate_manifest(repo: Path, kind: str) -> dict[str, Any]:
     spec = spec_for(kind)
     stamp = repo / spec["stamp"]
     config = repo / spec["config"]
-    target = repo / spec["target"]
+    target = target_path(repo, kind)
     if not stamp.is_file():
         raise ManifestError(f"build成功stampがない: {stamp}")
     if not config.is_file():
@@ -233,7 +240,7 @@ def validate_manifest(repo: Path, kind: str) -> dict[str, Any]:
 
 
 def check_engine_fresh(repo: Path, kind: str) -> None:
-    target = repo / spec_for(kind)["target"]
+    target = target_path(repo, kind)
     if not target.is_file():
         raise ManifestError(f"build対象がない: {target}")
     newest = normal_engine.newest_engine_input(repo)
@@ -246,7 +253,7 @@ def check_engine_fresh(repo: Path, kind: str) -> None:
 def write_manifest(repo: Path, kind: str) -> Path:
     spec = spec_for(kind)
     config = repo / spec["config"]
-    target = repo / spec["target"]
+    target = target_path(repo, kind)
     artifact_root = repo / spec["artifact_root"]
     if not artifact_root.is_dir():
         raise ManifestError(f"build成果物ディレクトリがない: {artifact_root}")
@@ -297,9 +304,24 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def inside_git_work_tree(path: Path) -> bool:
+    result = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    return result.returncode == 0 and result.stdout.strip() == "true"
+
+
 def main() -> int:
     args = parse_args()
     try:
+        if args.write and not inside_git_work_tree(Path.cwd()):
+            # git archive 展開先など Git 管理外のソースは tree hash を作れないので、成功記録を書かない。
+            print("note: Git管理外のため、build成功stampを書かない", file=sys.stderr)
+            return 0
         repo = Path(run_git(Path.cwd(), "rev-parse", "--show-toplevel")).resolve()
         if args.print_schema:
             print(json.dumps({"format": MANIFEST_FORMAT, "kinds": sorted(BUILD_SPECS)}, ensure_ascii=False))

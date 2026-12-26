@@ -9,59 +9,14 @@
 #include "komori/shogi/hands.hpp"
 #include "komori/shogi/mate_len.hpp"
 #include "komori/shogi/typedefs.hpp"
+#include "komori/tt/candidate_range.hpp"
 #include "komori/tt/entry.hpp"
+#include "komori/tt/length_bound_table.hpp"
 #include "komori/tt/search_result.hpp"
 
 // final 候補の順位値は比較規則そのものであり、分岐の近傍に保持する。
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers)
 namespace komori::tt {
-/// `[begin_ptr, end_ptr)` の範囲で循環する `Entry*`。
-// [begin_ptr, end_ptr) の循環範囲を保つ専用ポインタであり、境界内のポインタ演算を維持する。
-// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-class CircularEntryPointer {
- public:
-  /// `curr_ptr` は `[begin_ptr, end_ptr)` の範囲内でなければならない。
-  constexpr CircularEntryPointer(Entry* curr_ptr, Entry* begin_ptr, Entry* end_ptr) noexcept
-      : curr_ptr_{curr_ptr}, begin_ptr_{begin_ptr}, end_ptr_{end_ptr} {}
-  CircularEntryPointer() = default;
-  constexpr CircularEntryPointer(const CircularEntryPointer&) noexcept = default;
-  constexpr CircularEntryPointer(CircularEntryPointer&&) noexcept = default;
-  constexpr CircularEntryPointer& operator=(const CircularEntryPointer&) noexcept = default;
-  constexpr CircularEntryPointer& operator=(CircularEntryPointer&&) noexcept = default;
-  ~CircularEntryPointer() = default;
-
-  constexpr CircularEntryPointer& operator++() noexcept {
-    ++curr_ptr_;
-    if (curr_ptr_ == end_ptr_) {
-      curr_ptr_ = begin_ptr_;
-    }
-
-    return *this;
-  }
-
-  constexpr CircularEntryPointer& operator--() noexcept {
-    if (curr_ptr_ == begin_ptr_) {
-      curr_ptr_ = end_ptr_ - 1;
-    } else {
-      --curr_ptr_;
-    }
-
-    return *this;
-  }
-
-  constexpr Entry& operator*() noexcept { return *curr_ptr_; }
-  constexpr const Entry& operator*() const noexcept { return *curr_ptr_; }
-  constexpr Entry* operator->() noexcept { return curr_ptr_; }
-  constexpr const Entry* operator->() const noexcept { return curr_ptr_; }
-  constexpr std::size_t RangeSize() const noexcept { return static_cast<std::size_t>(end_ptr_ - begin_ptr_); }
-
- private:
-  Entry* curr_ptr_;
-  Entry* begin_ptr_;
-  Entry* end_ptr_;
-};
-// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-
 struct Context {
   Key board_key;
   Key path_key;
@@ -70,7 +25,9 @@ struct Context {
   const Position* position{};  ///< Move16 を Move へ復元できない場合は nullptr
   ProtectionGeneration protection_generation{kInitialProtectionGeneration};
 
-  CircularEntryPointer range_begin;  ///< 現局面に対応する循環配列の先頭
+  CandidateRange candidates;                 ///< 表。候補は `board_key` で決まる
+  Color or_color{BLACK};                     ///< 攻方の手番。追い出す順に使う
+  LengthBoundTable* length_bounds{nullptr};  ///< 手数つきの不詰を覚える表。nullptr なら残さない
 };
 
 struct RetrieveResult {
@@ -82,75 +39,18 @@ namespace detail {
 /// 返した TTエントリは呼び出し側で unlock する（占有 lock 済み）。
 /// 詰み時は `context.hand` ではなく証明駒を渡すため、`hand` を別引数で受け取る。
 template <bool PreserveProtected = false>
-// p99 しきい値導入時点で超過している既存関数 (nest=6)。分割は行わない。
-// NOLINTNEXTLINE(readability-function-size)
 inline Entry* GetEntryToInsert(const Context& context, Hand hand) {
-  for (;;) {
-    Entry* reusable_entry = nullptr;
-    bool restart = false;
-    auto itr = context.range_begin;
-    for (std::size_t scanned = 0; scanned < context.range_begin.RangeSize(); ++scanned, ++itr) {
-      const auto header = itr->LoadHeader();
-      if (!header.IsNull() && !header.IsFor(context.board_key, hand) && !header.IsFor(kInvalidKey)) {
-        continue;
-      }
-
-      itr->lock();
-      if (header.IsNull()) {
-        if (!itr->IsNull()) {
-          itr->unlock();
-          restart = true;
-          break;
-        }
-        if (reusable_entry != nullptr) {
-          itr->unlock();
-          break;
-        }
-        itr->Init(context.board_key, hand, context.depth);
-        return &*itr;
-      }
-
-      if (header.IsFor(context.board_key, hand)) {
-        if (!itr->IsFor(context.board_key, hand)) {
-          itr->unlock();
-          restart = true;
-          break;
-        }
-        if constexpr (PreserveProtected) {
-          if (itr->IsProtected(context.protection_generation)) {
-            itr->unlock();
-            continue;
-          }
-        }
-        return &*itr;
-      }
-
-      if (!itr->IsFor(kInvalidKey)) {
-        itr->unlock();
-        restart = true;
-        break;
-      }
-      if (reusable_entry == nullptr) {
-        reusable_entry = &*itr;
-      }
-      itr->unlock();
+  const auto is_same = [&](const Entry& entry) {
+    if (entry.GetHand() != hand) {
+      return false;
     }
-
-    if (restart) {
-      continue;
+    if constexpr (PreserveProtected) {
+      return !entry.IsProtected(context.protection_generation);
     }
-    if (reusable_entry == nullptr) {
-      return nullptr;
-    }
-
-    reusable_entry->lock();
-    if (!reusable_entry->IsFor(kInvalidKey)) {
-      reusable_entry->unlock();
-      continue;
-    }
-    reusable_entry->Init(context.board_key, hand, context.depth);
-    return reusable_entry;
-  }
+    return true;
+  };
+  return context.candidates.FindOrInsert(context.board_key, hand, context.depth, context.protection_generation,
+                                         context.or_color, is_same);
 }
 
 inline bool IsMoreGeneralProofHand(Hand lhs, Hand rhs) {
@@ -188,19 +88,13 @@ inline bool ProofDominatesForStore(Hand lhs_hand,
 
 // 同持駒の証明手・余り更新は既存UpdateProvenへ任せる。
 inline bool HasDominatingProof(const Context& context, Hand hand, MateLen len, PieceCount not_used) {
-  auto itr = context.range_begin;
-  for (std::size_t scanned = 0; scanned < context.range_begin.RangeSize(); ++scanned, ++itr) {
-    EntrySnapshot entry;
-    const auto probe_result = itr->ProbeSnapshot(context.board_key, entry);
-    if (probe_result == Entry::ProbeResult::kNull) {
-      break;
-    }
-    if (probe_result == Entry::ProbeResult::kHit && entry.IsProven() && entry.GetHand() != hand &&
-        ProofDominatesForStore(entry.GetHand(), entry.ProvenLen(), entry.Unused(), hand, len, not_used)) {
-      return true;
-    }
-  }
-  return false;
+  bool found = false;
+  context.candidates.WalkSnapshots(context.board_key, [&](const EntrySnapshot& entry, Entry&) {
+    found = entry.IsProven() && entry.GetHand() != hand &&
+            ProofDominatesForStore(entry.GetHand(), entry.ProvenLen(), entry.Unused(), hand, len, not_used);
+    return !found;
+  });
+  return found;
 }
 
 inline bool IsBetterProtectedProof(const Context& context,
@@ -236,91 +130,47 @@ inline void StoreProven(const Context& context, const SearchResult& result, bool
   if (HasDominatingProof(context, hand, len, unused)) {
     return;
   }
-  bool updated = false;
+  const Entry* written = nullptr;
   // 置き換える未確定 entry の min_depth を引き継ぎ、確定後も浅い経路の tier に残す。
   Depth inherited_min_depth = context.depth;
 
   auto write_proven = [&](Entry& entry, bool inherited_protection) {
     entry.UpdateProven(len, unused, pv_move, is_protected || inherited_protection, context.protection_generation);
     entry.LowerMinDepth(inherited_min_depth);
-    updated = true;
+    written = &entry;
   };
 
-  for (;;) {
-    bool has_reusable_entry = false;
-    bool restart = false;
-    auto itr = context.range_begin;
-    for (std::size_t scanned = 0; scanned < context.range_begin.RangeSize(); ++scanned, ++itr) {
-      const auto header = itr->LoadHeader();
-      if (!header.IsNull() && !header.IsFor(kInvalidKey) && !header.IsFor(context.board_key)) {
-        continue;
-      }
-
-      const std::unique_lock lock{*itr};
-      if (header.IsNull()) {
-        if (!itr->IsNull()) {
-          restart = true;
-          break;
-        }
-        if (!updated && !has_reusable_entry) {
-          itr->Init(context.board_key, hand, context.depth);
-          write_proven(*itr, /*inherited_protection=*/false);
-        }
-        break;
-      }
-
-      if (header.IsFor(kInvalidKey)) {
-        if (!itr->IsFor(kInvalidKey)) {
-          restart = true;
-          break;
-        }
-        has_reusable_entry = true;
-        continue;
-      }
-
-      if (!itr->IsFor(context.board_key)) {
-        restart = true;
-        break;
-      }
-
-      const Hand entry_hand = itr->GetHand();
-      const bool inherited_protection = itr->IsProtected(context.protection_generation);
-      // PV保護された entry は構築済み PV の参照先なので、詰み探索では変更しない。
-      if (inherited_protection) {
-        continue;
-      }
-      if (entry_hand == hand) {
-        if (!updated) {
-          write_proven(*itr, inherited_protection);
-        } else {
-          itr->InvalidateBoardKey();
-          has_reusable_entry = true;
-        }
-        continue;
-      }
-
-      if ((entry_hand == context.hand || IsMoreGeneralProofHand(hand, entry_hand)) &&
-          (!itr->IsProven() ||
-           ProofDominatesForStore(hand, len, unused, entry_hand, itr->ProvenLen(), itr->Unused()))) {
-        // 汎用的でも長いproofは、既存の短い上界を支配しない。
-        inherited_min_depth = std::min(inherited_min_depth, itr->MinDepth());
-        itr->InvalidateBoardKey();
-        has_reusable_entry = true;
-      }
+  context.candidates.WalkLocked(context.board_key, [&](Entry& entry) {
+    // レベルどうしのバケットが重なると、書いたばかりの entry へもう一度着く。
+    if (&entry == written) {
+      return;
     }
-
-    if (restart) {
-      // 先の走査で更新済みでも、再走査ではその entry を再び正本として選び直す。
-      updated = false;
-      continue;
+    // PV保護された entry は構築済み PV の参照先なので、詰み探索では変更しない。
+    if (entry.IsProtected(context.protection_generation)) {
+      return;
     }
-    if (!updated && has_reusable_entry) {
-      if (Entry* const entry = GetEntryToInsert<true>(context, hand)) {
-        const std::lock_guard lock{*entry, std::adopt_lock};
-        write_proven(*entry, /*inherited_protection=*/false);
+    const Hand entry_hand = entry.GetHand();
+    if (entry_hand == hand) {
+      if (written == nullptr) {
+        write_proven(entry, /*inherited_protection=*/false);
+      } else {
+        entry.InvalidateBoardKey();
       }
+      return;
     }
-    return;
+    if ((entry_hand == context.hand || IsMoreGeneralProofHand(hand, entry_hand)) &&
+        (!entry.IsProven() ||
+         ProofDominatesForStore(hand, len, unused, entry_hand, entry.ProvenLen(), entry.Unused()))) {
+      // 汎用的でも長いproofは、既存の短い上界を支配しない。
+      inherited_min_depth = std::min(inherited_min_depth, entry.MinDepth());
+      entry.InvalidateBoardKey();
+    }
+  });
+  if (written == nullptr) {
+    if (Entry* const entry = GetEntryToInsert<true>(context, hand)) {
+      const std::lock_guard lock{*entry, std::adopt_lock};
+      write_proven(*entry, /*inherited_protection=*/false);
+    }
   }
 }
 
@@ -338,8 +188,8 @@ inline void StoreProvenForPvEntry(const Context& context,
   if (!is_protected && HasDominatingProof(context, hand, len, unused)) {
     return;
   }
-  Entry* reusable_entry = nullptr;
-  bool reusable_entry_protection = false;
+  bool invalidated = false;
+  bool invalidated_protection = false;
   bool updated = false;
 
   auto write_proven = [&](Entry& entry, bool inherited_protection) {
@@ -360,114 +210,47 @@ inline void StoreProvenForPvEntry(const Context& context,
       }
     }
     entry.InvalidateBoardKey();
-    if (reusable_entry == nullptr) {
-      reusable_entry = &entry;
-      reusable_entry_protection = inherited_protection;
+    if (!invalidated) {
+      invalidated = true;
+      invalidated_protection = inherited_protection;
     }
   };
 
-  for (;;) {
-    reusable_entry = nullptr;
-    reusable_entry_protection = false;
-    bool restart = false;
-    auto itr = context.range_begin;
-    for (std::size_t scanned = 0; scanned < context.range_begin.RangeSize(); ++scanned, ++itr) {
-      const auto header = itr->LoadHeader();
-      if (!header.IsNull() && !header.IsFor(kInvalidKey) && !header.IsFor(context.board_key)) {
-        continue;
-      }
-
-      const std::unique_lock lock{*itr};
-      if (header.IsNull()) {
-        if (!itr->IsNull()) {
-          restart = true;
-          break;
-        }
-        if (!updated && reusable_entry == nullptr) {
-          itr->Init(context.board_key, hand, context.depth);
-          write_proven(*itr, /*inherited_protection=*/false);
-          return;
-        }
-        break;
-      }
-
-      if (header.IsFor(kInvalidKey)) {
-        if (!itr->IsFor(kInvalidKey)) {
-          restart = true;
-          break;
-        }
-        if (reusable_entry == nullptr) {
-          reusable_entry = &*itr;
-        }
-        continue;
-      }
-
-      if (!itr->IsFor(context.board_key)) {
-        restart = true;
-        break;
-      }
-
-      const Hand entry_hand = itr->GetHand();
-      const bool inherited_protection = itr->IsProtected(context.protection_generation);
-      if (entry_hand == context.hand && entry_hand != hand) {
-        invalidate_entry(*itr);
-        continue;
-      }
-
-      if (entry_hand == hand) {
-        write_proven(*itr, inherited_protection);
-        continue;
-      }
-
-      if (IsMoreGeneralProofHand(hand, entry_hand)) {
-        invalidate_entry(*itr);
-      }
+  context.candidates.WalkLocked(context.board_key, [&](Entry& entry) {
+    const Hand entry_hand = entry.GetHand();
+    if (entry_hand == hand) {
+      write_proven(entry, entry.IsProtected(context.protection_generation));
+    } else if (entry_hand == context.hand || IsMoreGeneralProofHand(hand, entry_hand)) {
+      invalidate_entry(entry);
     }
-
-    if (restart) {
-      // 先の走査で更新した entry が並行 writer に再利用された可能性があるため、選び直す。
-      updated = false;
-      continue;
+  });
+  if (!updated) {
+    if (Entry* const entry = GetEntryToInsert(context, hand)) {
+      const std::lock_guard lock{*entry, std::adopt_lock};
+      write_proven(*entry, invalidated_protection);
     }
-    if (!updated && reusable_entry != nullptr) {
-      const std::lock_guard lock{*reusable_entry};
-      if (!reusable_entry->IsFor(kInvalidKey)) {
-        continue;
-      }
-      reusable_entry->Init(context.board_key, hand, context.depth);
-      write_proven(*reusable_entry, reusable_entry_protection);
-    }
-    return;
   }
 }
 
 // 不詰持駒に支配される未確定 entry を tombstone にする。後続の GetEntryToInsert が使い直す。
 inline void InvalidateDominatedUnknown(const Context& context, Hand disproof_hand) {
-  auto itr = context.range_begin;
-  for (std::size_t scanned = 0; scanned < context.range_begin.RangeSize(); ++scanned, ++itr) {
-    const auto header = itr->LoadHeader();
-    if (header.IsNull()) {
-      break;
+  context.candidates.WalkLocked(context.board_key, [&](Entry& entry) {
+    if (entry.IsFinal() || entry.IsProtected(context.protection_generation)) {
+      return;
     }
-    if (!header.IsFor(context.board_key)) {
-      continue;
-    }
-
-    const std::lock_guard lock{*itr};
-    if (!itr->IsFor(context.board_key) || itr->IsNull() || itr->IsFinal() ||
-        itr->IsProtected(context.protection_generation)) {
-      continue;
-    }
-    const Hand entry_hand = itr->GetHand();
+    const Hand entry_hand = entry.GetHand();
     if (entry_hand != disproof_hand && hand_is_equal_or_superior(disproof_hand, entry_hand)) {
-      itr->InvalidateBoardKey();
+      entry.InvalidateBoardKey();
     }
-  }
+  });
 }
 
 template <typename RepetitionStore>
 inline void StoreDisproven(const Context& context, const SearchResult& result, RepetitionStore&& repetition_store) {
   if (result.GetDisprovenData().len != MateLen::MaxLen()) {
+    if (context.length_bounds != nullptr) {
+      context.length_bounds->Store(context.board_key, context.hand, context.path_key, result.GetDisprovenData());
+    }
     return;
   }
 
@@ -650,18 +433,7 @@ RetrieveResult RetrieveImpl(const Context& context,
   std::optional<SelectedFinal> selected_final;
   StrictProvenFinalSelection strict_proven_selection;
 
-  auto itr = context.range_begin;
-  std::size_t scanned = 0;
-  for (; scanned < context.range_begin.RangeSize(); ++scanned, ++itr) {
-    EntrySnapshot entry;
-    const auto probe_result = itr->ProbeSnapshot(context.board_key, entry);
-    if (probe_result == Entry::ProbeResult::kNull) {
-      break;
-    }
-    if (probe_result == Entry::ProbeResult::kKeyMismatch) {
-      continue;
-    }
-
+  context.candidates.WalkSnapshots(context.board_key, [&](const EntrySnapshot& entry, Entry& slot) {
     if (entry.IsProven() && (!len || entry.ProvenLen() <= *len)) {
       if constexpr (S == LookupMode::kExactLen) {
         SelectStrictProvenFinal(context, entry, strict_proven_selection);
@@ -680,11 +452,11 @@ RetrieveResult RetrieveImpl(const Context& context,
         len ? entry.LookUpWithLen(context.hand, context.depth, *len, entry_pn, entry_dn, entry_has_old_child)
             : entry.LookUp(context.hand, context.depth, entry_pn, entry_dn, entry_has_old_child);
     if (!hit) {
-      continue;
+      return true;
     }
 
     if (entry_pn == 0 || entry_dn == 0) {
-      continue;
+      return true;
     }
 
     pn = entry_pn;
@@ -692,7 +464,7 @@ RetrieveResult RetrieveImpl(const Context& context,
     has_old_child = has_old_child || entry_has_old_child;
     if (entry.GetHand() == context.hand) {
       // min_depth を変更するのは一致持駒の未確定 LookUp だけ。
-      itr->TryUpdateMinDepth(entry);
+      slot.TryUpdateMinDepth(entry);
       if (entry.IsPossibleRepetition()) {
         if (const auto maybe_depth = repetition_judge(context.path_key)) {
           repetition_result = SearchResult::MakeRepetition(context.hand, *maybe_depth);
@@ -706,7 +478,8 @@ RetrieveResult RetrieveImpl(const Context& context,
         searched_len = entry.SearchedLen();
       }
     }
-  }
+    return true;
+  });
 
   if constexpr (S == LookupMode::kExactLen) {
     if (strict_proven_selection.selected && (strict_proven_selection.has_superior_proven || !selected_final ||
@@ -730,6 +503,12 @@ RetrieveResult RetrieveImpl(const Context& context,
     }
 
     return {SearchResult::MakeDisproven(selected_final->hand, selected_final->len), false};
+  }
+
+  if (len && context.length_bounds != nullptr) {
+    if (const auto bound = context.length_bounds->Find(context.board_key, context.hand, context.path_key, *len)) {
+      return {*bound, false};
+    }
   }
 
   if (repetition_result) {
@@ -776,21 +555,12 @@ struct AccessStrategy {
     sub_hand(hand, pr);
 
     std::optional<MateLen> res;
-    auto itr = context.range_begin;
-    std::size_t scanned = 0;
-    for (; scanned < context.range_begin.RangeSize(); ++scanned, ++itr) {
-      EntrySnapshot entry;
-      const auto probe_result = itr->ProbeSnapshot(context.board_key, entry);
-      if (probe_result == Entry::ProbeResult::kNull) {
-        break;
-      }
-      if (probe_result == Entry::ProbeResult::kKeyMismatch) {
-        continue;
-      }
+    context.candidates.WalkSnapshots(context.board_key, [&](const EntrySnapshot& entry, Entry&) {
       if (hand_is_equal_or_superior(hand, entry.GetHand()) && entry.ProvenLen() < MateLen::MaxLen()) {
         res = std::min(res.value_or(MateLen::MaxLen()), entry.ProvenLen());
       }
-    }
+      return true;
+    });
     return res;
   }
 

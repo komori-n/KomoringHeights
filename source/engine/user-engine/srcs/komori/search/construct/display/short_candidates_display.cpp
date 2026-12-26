@@ -179,11 +179,14 @@ bool DisplayStage::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
   auto& last_successful_pv = f.last_successful_pv;
   auto& selected_root_update = f.selected_root_update;
   auto& selected_line_validated = f.selected_line_validated;
+  // 強制表示は無駄合を除いた手順を作るので、無駄合を残す設定の短い手順は置き換えない。
+  const bool replaces_short_line = forced_root != MOVE_NONE && core_.RedundantInterpositionEnabled();
   if (last_successful_pv && selected_root_update && selected_line_validated && validator &&
       n.GetNodeType() == NodeType::kOrNode &&
       (n.GetDepth() == 0 || (forced_root != MOVE_NONE && IsMemoConstructionRoot(f))) &&
-      last_successful_pv->size() >= 7 && n.HasReceiptSupportedHistory() && !n.RepetitionStartOrInferior() &&
-      !core_.ShouldStop() && !PvMemoryBudget::LimitHit() && core_.RemainingPvWork() > 0) {
+      (replaces_short_line || last_successful_pv->size() >= 7) && n.HasReceiptSupportedHistory() &&
+      !n.RepetitionStartOrInferior() && !core_.ShouldStop() && !PvMemoryBudget::LimitHit() &&
+      core_.RemainingPvWork() > 0) {
     const bool display_trace = trace_enabled;
     const PvDisplayProofContext display_context{n};
     std::uint64_t steps = 0;

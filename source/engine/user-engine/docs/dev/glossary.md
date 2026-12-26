@@ -8,7 +8,9 @@
 
 | 正式な日本語表記 | 英語表記 | 識別子に使う語 | 定義 | 使わない揺れ |
 | --- | --- | --- | --- | --- |
-| DF-WPN | DF-WPN | `df_wpn` | KomoringHeights が採用する Depth-First Weak Proof-Number 探索手法 | 旧方式や文献言及以外で `df-pn` と混同する表記 |
+| DF-WPN | DF-WPN | `df_wpn` | KomoringHeights が採用する Depth-First Weak Proof-Number 探索手法 | 旧方式、文献、根の df-pn 以外で `df-pn` と混同する表記 |
+| 根の df-pn | root df-pn | `RetSqDfpn`、`dfpn` | 証明の後に、根の返却則の最短手数を読む探索器。詰み探索の DF-WPN とは、問いも表も別である | `df-pn` 単独（文脈で分かるときを除く） |
+| 前提 | premise | `premise` | 根の df-pn で、経路上の局面が詰まないことを仮定して得た不詰の、その局面。同じ局面が経路にあるときだけ、この不詰を使える | — |
 | `pn` | proof number | `pn` | OR 局面を詰みと証明するために必要な最小評価コスト。日本語文中も `pn` を正式とし、初出だけ「証明数（`pn`）」を許す | `証明数`（初出説明を除く通常文中） |
 | `dn` | disproof number | `dn` | AND 局面を不詰と反証するために必要な最小評価コスト。日本語文中も `dn` を正式とし、初出だけ「反証数（`dn`）」を許す | `反証数`（初出説明を除く通常文中） |
 | `thpn` / `thdn` | threshold pn / threshold dn | `thpn` / `thdn` | DF-WPN で親から子へ渡す `pn` と `dn` のしきい値 | `PNしきい値`、`閾値` との混用 |
@@ -50,10 +52,17 @@
 | --- | --- | --- | --- | --- |
 | TT（初出は置換表） | transposition table | `tt` | 局面の探索結果を保持するハッシュ表。文中では `TT` と書く | `テーブル`（単独） |
 | 通常TT | regular transposition table | `regular_table` | 詰み探索と手順構築の主経路で共有する置換表 | 対比文脈以外での `共有TT`、`shared TT` |
+| 千日手表 | repetition table | `repetition_table` | 千日手と判定した経路のハッシュ値から、同じ局面が最初に現れた深さを引く置換表。`USI_Hash` を通常TT と分け合う | `千日手テーブル` |
 | 専有TT | private transposition table | `private_tt` | 仮想捕獲や認証修復など、通常 TT を汚さないために隔離して使う一時的な置換表 | `専用TT`、日本語文中の `private TT` |
 | TTエントリ | TT entry | `entry` | 置換表に記録する 1 局面分の証明、反証、未解決データ | `TTエントリー`、`エントリー`、`TT項目` |
 | TTスロット | TT slot | `slot` | 置換表の内部配列における物理的な格納枠 | 論理データの意味での `slot`、物理枠の意味での `entry` |
-| PV保護 | PV protection | `protection` | 手順構築中に TT エントリを GC 削除や未保護の短い上書きから守る印 | `保護`、`protect`（容量管理の「保護対象」と混同するため）、識別子 `pv_protect` |
+| バケット | bucket | `bucket` | 連続した 4 件の TTスロット。通常TT では 128 バイト、千日手表では 64 バイトで、キャッシュ効率の単位になる | `組`、`クラスタ` |
+| レベル | level | `CandidateRange::Level` / `level` | 盤面キーだけで決まる離れた 2 バケット（8 件）の TTスロット。最初がレベル 0 で、通常TT の entry はレベルの中だけに置く | `段`、`候補の段`、`バケット`（レベルの意） |
+| あふれ先のレベル | spill level | `spill` | レベルがあふれた盤面が続けて使う、レベル 1 以降のレベル | `逃がし先`、`オーバーフロー領域` |
+| あふれフラグ | spill flag | `spill_flag` | 盤面キーの 16 分類ごとに「次のレベルにも候補があるかもしれない」を表す 1 ビットのフラグ。レベルの先頭 3 件の TTスロットが 16 個を 1 組ずつ持ち、どれかの組で立っていれば次のレベルを読む | `印`、`逃がし先の印`、`リンク`、`link` |
+| フラグの片付け | spill flag sweep | `sweep` | 混んだ通常TT のバケットを順に回り、使用中の TTエントリに要らなくなったあふれフラグを消す処理。1 周で 1 組だけを消す | `掃除`、`GC` |
+| 追い出し | eviction | `evict` | 盤面キーや経路ハッシュ値で決まる候補の TTスロットが満杯のとき、既存の TTエントリを新しい TTエントリで置き換えること | `GC` |
+| PV保護 | PV protection | `protection` | 手順構築中に TT エントリを追い出しや未保護の短い上書きから守る印 | `保護`、`protect`（容量管理の「保護対象」と混同するため）、識別子 `pv_protect` |
 | PV保護世代 | PV protection generation | `protection_generation` | 現在の手順構築反復で有効な PV 保護の世代番号（0 は未保護） | `保護世代`、`protect_generation`、`pv_protect_generation` |
 
 ### 手順構築、手数尺度、証明データ
@@ -64,6 +73,8 @@
 | fallback | fallback | `fallback` | 通常の手順構築が失敗したとき、TT の証明だけからたどって作る最後の手順 | `fail-safe`、`フェイルセーフ`、`フォールバック`（`exit=fail_safe` などの既存出力文字列は識別子として残す） |
 | 手数 | mate length | `len` | 初期局面から詰み終端までの半手数（`MateLen`） | 識別子の `height`、`length`（外部出力や JSON の `plies` は別） |
 | 実長 | actual length | `actual_len` | 全合法 AND 応手を含む完成木における実際の手数上界 | `実手数` |
+| 手数の下界 | length bound | `length_bound` | 実長で「この手数以内には詰まない」と分かった手数。手数の上限つきの探索が作り、`LengthBoundTable` に残す | `返却則の下界` との混同、識別子の `floor` |
+| 返却則の下界 | return-rule floor | `floor`、`retsq_floor` | 返却則の読みが、これより短い詰みは無いと示した手数。返却則の最短は実長以下なので、実長の下界としても正しい | `手数の下界` との混同（逆向きには使えない） |
 | 規則上界 | rule upper bound | `rule_upper` | 無駄合除外後の子証拠を合成して得る手数上界 | `規則手数`、`規則長` |
 | 完成実長木 | proof certificate | `proof_certificate` | 記号 `H`。全合法 AND 応手と実履歴を検証した完成証明木（`PvProofCertificate`） | 一般の `証明木` や `規則証拠` との混同 |
 | 完成木 / 実長木 | actual proof tree | `actual_tree` | `完成実長木`（記号 `H`、`PvProofCertificate`）を指す略称。TT 上の証明だけを指す一般の `証明木`（`search_core.hpp` の迂回探索）や、`H` に無駄合除外を合成した `規則証拠`（コードコメントの `規則証明`、`PvRuleProofNode`）とは区別する | `証明木`、`規則証明` との混同 |
@@ -77,9 +88,10 @@
 | 台帳 | ledger | `ledger` | 仮想捕獲の証明要求や消費量を一元管理する記録表（`PvVirtualProofLedger`）、または保存 PV 回帰の局面と期待値を管理する JSON 一覧 | — |
 | 表示PV | display PV | `display_pv` | 記号 `S`。利用者や GUI へ返す最終の線形詰み手順 | 完成実長木 H や規則上界 R の意味での「表示PV」混用 |
 | 短縮 | shorten | `shorten` | `ShortenMate` によって PV の手数を縮める探索 | `改善`（外側の反復全体を指すとき） |
-| 祖先上限 | ancestor limit | `ancestor_limit_end_ply`、`stopped_by_ancestor_limit` | 祖先の AND から短縮へ渡す、詰み終端の根からの半手数の上限。この手数以下で終わる手順は、これ以上縮めても祖先の AND の値を変えない。上限で縮めるのを止めた値は最短とは限らない | `sufficient_end`、`floor_cut`（旧名） |
+| 祖先上限 | ancestor limit | `ancestor_limit_end_ply`、`stopped_by_ancestor_limit` | 祖先の AND から短縮と `ResolveMate` へ渡す、詰み終端の根からの半手数の上限。この手数以下で終わる手順は、これ以上縮めても祖先の AND の値を変えない。上限で止めた値は最短とは限らない | `sufficient_end`、`floor_cut`（旧名） |
 | 修復 | repair | `repair` | 不健全な証明、循環、未認証の上界を補修する処理 | 短縮や改善反復全般を指す「修復」 |
 | 改善反復 | refinement | `refinement` | 外側の PV 品質改善の繰り返し | 局所補修を指す「修復」との混用 |
+| 読み戻し | line readback | `LineReadback`、`line_readback` | 構築を終えた手順を、終わりから根へ返却則で読み、局面ごとの手数の上界を求めて縮めること | `ShortenMate` の `短縮` との混用 |
 | 再証明 | reproof | `reproof` | 構築に失敗した局面の証明を消し、探索し直して解決すること | 変数名や名詞用途での動詞形 `reprove` |
 | 再生 | replay | `replay` | 保存済み fixture を読み込み、手順構築を再実行すること | 詰み探索のやり直しを指す「再生」 |
 | strict終端 | strict terminal | `strict` | 最終局面で実際に王手が掛かり玉方に合法手がない詰み終端 | `物理詰み`、`実詰み`（合駒省略終端との比較説明時を除く） |
@@ -101,7 +113,7 @@
 | `airsqv` | AirSqValid | `airsqv` / `kAirSqValid` | メモ定義に「同じ升のそろえ」と「空中の合」を加えた独自規則 `AirSqValid` の略称（`memo_exact::ExactSolver::Rule::kAirSqValid`、`exact_memo_probe --rule airsqv`） | `メモ定義` との混同 |
 | 同じ升のそろえ | same-square alignment | `square_align` | `airsqv` で同じ升への打合に無効合が1つでもあれば、その升の有効合をすべてその升の無効合の最小 `L` へそろえてみなす規則。無効合自身の `L` は保つ（`srcs/komori/search/construct/interposition/interposition_stage.cpp`） | — |
 | 空中の合 | air interposition | `air_drop` / `IsAirDrop` | 玉から2升以上離れ（チェビシェフ距離 `δ >= 2`）、ピンされていない玉方の駒の利きが無い升への打合。`airsqv` では基準条件により有効と無効を問わず無駄合となりうる（`memo_exact_solver.hpp` の `IsAirDrop`） | — |
-| 返却則 | return rule | `retsq` / `kRetSq` | 升の打合に `L > r(s)`（`r(s)` は取った駒を玉方へ返した局面の最短手数）のものがあれば升ごと無効合とし、`r(s) <= M` なら無駄合とする規則。空中の合は `airsqv` と同じく扱う（`exact_memo_probe --rule retsq`） | `airsqv` との混同 |
+| 返却則 | return rule | `retsq` / `kRetSq` | 升の打合に `L > r(s)`（`r(s)` は取った駒を玉方へ返した局面の最短手数）のものがあれば升ごと無効合とし、`r(s) <= M` なら無駄合とする規則。空中の合は `L` の小さい升から順に、`r(s)` か、同じ升で取って駒を持ったまま詰む手数が基準 `B` 以下なら無駄合とする。`B` は `max(M, A)` から始め、残した空中の合の `L` に上げる（`exact_memo_probe --rule retsq`） | `airsqv` との混同 |
 | 地平 | horizon | `horizon` / `capture_mate_horizon` | 無効合の判定や捕獲後の詰み探索で `T(P)` を探す手数上限（`memo_exact_solver.hpp` の `capture_mate_horizon_`） | — |
 | メモ定義の厳密解 | memo-definition exact solution | `memo_exact` | メモ定義で求めた最短手数（`memo_plies`）と手順。`short1000` の主基準 | DB 手数との混同 |
 | 定義手数 | definition length | `definition_len` | 定義と部分局面の実値で確定した個別問題の基準手数 | `short1000` 全体の主基準としての使用 |

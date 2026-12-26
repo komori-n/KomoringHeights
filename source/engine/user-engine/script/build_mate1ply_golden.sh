@@ -14,7 +14,7 @@ Environment overrides:
   OBJDIR    Object cache directory (default $REPO/obj/mate1ply-golden).
   OUT       Output binary path (default $REPO/source/engine/user-engine/out/mate1ply_golden).
   OPT       Optimization flags (default -O2).
-  JOBS      Parallel jobs (default nproc).
+  JOBS      Parallel jobs (default nproc, capped by MAX_JOBS).
   COVERAGE  Set to 1 to add LLVM source-based coverage instrumentation (mate/ and the helper only).
 USAGE
 }
@@ -37,7 +37,13 @@ compiler="${COMPILER:-clang++}"
 objdir="${OBJDIR:-$repo/obj/mate1ply-golden}"
 out="${OUT:-$repo/source/engine/user-engine/out/mate1ply_golden}"
 opt="${OPT:--O2}"
-jobs="${JOBS:-$(nproc)}"
+jobs="${JOBS:-}"
+if [[ -z "$jobs" ]]; then
+  jobs="$(nproc)"
+  if [[ "${MAX_JOBS:-}" =~ ^[1-9][0-9]*$ ]] && ((MAX_JOBS < jobs)); then
+    jobs="$MAX_JOBS"
+  fi
+fi
 coverage_flags=""
 if [[ "${COVERAGE:-0}" == "1" ]]; then
   coverage_flags="-fprofile-instr-generate -fcoverage-mapping"
@@ -58,7 +64,7 @@ SRCS := \\
   ../../testcmd/unit_test.cpp ../../testcmd/mate_test_cmd.cpp ../../testcmd/normal_test_cmd.cpp \\
   ../../testcmd/benchmark.cpp srcs/dummy_engine.cpp script/mate1ply_golden.cpp
 OBJS := \$(patsubst %.cpp,$objdir/%.o,\$(subst ../,,\$(SRCS)))
-CXXFLAGS := -std=c++17 -fno-exceptions -fpermissive $opt -MMD -MP -DUNICODE -DNO_EXCEPTIONS \\
+CXXFLAGS := -std=c++17 -fno-exceptions -fpermissive $opt -MD -MP -DUNICODE -DNO_EXCEPTIONS \\
   -DTARGET_CPU=\"AVX2\" -DUSER_ENGINE -g -w -pthread -I../../../third-party/saturation_arithmetic \\
   -Isrcs -isystem ../.. -Itests -I.
 COVFLAGS := $coverage_flags

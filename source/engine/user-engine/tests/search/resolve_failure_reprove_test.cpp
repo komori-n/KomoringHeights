@@ -25,12 +25,11 @@ class ResolveFailureReproveTest : public testing::Test {
   ResolveFailureReproveTest()
       : monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                  &stop_,
-                 /*tt_capacity=*/1,
                  /*pv_interval_ms=*/1000,
                  /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(),
                  /*num_threads=*/1},
-        core_{monitor_, tt_, root_moves_, 0, false, false, 1, false} {
+        core_{monitor_, tt_, root_moves_, 0, false, 1, false} {
     tt_.Resize(16);
   }
 
@@ -75,6 +74,9 @@ class ResolveFailureReproveTest : public testing::Test {
       n->UndoMove();
     }
     return entry && entry->pn == 0 ? std::optional{entry->len} : std::nullopt;
+  }
+  std::optional<MateResolution> Resolve(::TestNode& n, MateLen max_len, PvConstructionSession& session) {
+    return core_.resolve_.ResolveMate(*n, max_len, session);
   }
   void StoreShortOwnProof(::TestNode& n, MateLen max_len, PvConstructionSession& session) {
     core_.resolve_.StoreShortOwnProof(*n, max_len, session);
@@ -178,6 +180,34 @@ TEST_F(ResolveFailureReproveTest, MemoizesFailureAfterRepetitionOrStageBudgetHit
   EXPECT_FALSE(ResolveOr(n, MateLen{10}, session, /*require_witness=*/true).has_value());
   EXPECT_EQ(session.stats.or_calls, 1U);
   EXPECT_EQ(session.stats.or_failure_memo_hits, 1U);
+  for (std::size_t i = 0; i < moves.size(); ++i) {
+    n->UndoMove();
+  }
+}
+
+// 上限まで探して詰まなかった千日手候補つき OR は、同じ構築の次の ResolveMate では上限まで探し直さない。
+// 探し直すと、縮めた証明を手順に組む最後の ResolveMate が、変わらない局面の失敗だけで PV 全体枠を使い切る。
+TEST_F(ResolveFailureReproveTest, DoesNotRespendStageLimitOnRepetitionOrAcrossCalls) {
+  ::TestNode n{"3pl3p/1+Pn3+Rr1/8k/3+p5/1K2+p1+B1P/4p1l2/5S1+ll/p+B2PN3/3S1+sSPN w 4P4gn4p 198", NodeType::kAndNode};
+  n.Pos().set_nodes(&nodes_);
+  // この後の 3d3e は根へ戻る千日手で、ほかの王手の詰みは node 上限までに見つからない。
+  const std::vector<const char*> moves{"1c1b", "3e3d", "1b1c"};
+  for (const char* usi : moves) {
+    const Move move = USI::to_move(n.Pos(), usi);
+    ASSERT_TRUE(n.Pos().pseudo_legal(move) && n.Pos().legal(move)) << usi;
+    n->DoMove(move);
+  }
+
+  PvConstructionSession session{core_};
+  const auto spent_nodes = [&] {
+    const std::uint64_t start = nodes_.load();
+    const auto result = Resolve(n, MateLen{151}, session);
+    EXPECT_TRUE(!result.has_value() || !result->has_witness);
+    return nodes_.load() - start;
+  };
+  EXPECT_GE(spent_nodes(), kPvStageLimit);
+  EXPECT_LT(spent_nodes(), kPvStageLimit / 2);
+
   for (std::size_t i = 0; i < moves.size(); ++i) {
     n->UndoMove();
   }

@@ -4,9 +4,6 @@
 #include "komori/shogi/typedefs.hpp"
 
 namespace komori::search {
-/// 置換表 GC で削除するエントリの割合
-inline constexpr double kGcRemovalRatio = 0.4;
-static_assert(kGcRemovalRatio > 0 && kGcRemovalRatio < 1.0, "kGcRemovalRatio must be greater than 0 and less than 1");
 struct SearchThresholds {
   PnDn thpn;
   PnDn thdn;

@@ -148,6 +148,24 @@ class GitRepositoryCase(unittest.TestCase):
         return json.loads(target.manifest_path(self.root, kind).read_text(encoding="utf-8"))
 
 
+class WindowsExecutableTest(GitRepositoryCase):
+    def test_normal_and_pgo_accept_exe_targets(self):
+        (self.root / "source/kh-usi-engine").unlink()
+        (self.root / "source/kh-usi-engine.exe").write_bytes(b"normal exe")
+        (self.root / "obj/pgo/use").mkdir(parents=True)
+        (self.root / "obj/pgo/use/.build-config").write_bytes(b"pgo config")
+        (self.root / "source/kh-usi-engine-pgo.exe").write_bytes(b"pgo exe")
+        for kind, data in (("normal", b"normal exe"), ("pgo", b"pgo exe")):
+            target.write_manifest(self.root, kind)
+            self.assertEqual(self.stamp(kind)["target_sha256"], hashlib.sha256(data).hexdigest())
+            target.validate_manifest(self.root, kind)
+
+    def test_missing_target_is_still_rejected(self):
+        (self.root / "source/kh-usi-engine").unlink()
+        with self.assertRaises(target.ManifestError):
+            target.write_manifest(self.root, "normal")
+
+
 class SourceTreeStampTest(GitRepositoryCase):
     """stampが作業ツリーのsource/ tree hashに結び付くことを確認する。"""
 
@@ -290,6 +308,32 @@ class CheckStampKindsTest(GitRepositoryCase):
     def test_normal_stamp_has_no_skipped_checks_field(self):
         target.write_manifest(self.root, "normal")
         self.assertNotIn("skipped_checks", self.stamp("normal"))
+
+
+class OutsideGitTest(unittest.TestCase):
+    def test_write_outside_git_succeeds_without_stamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for kind in ("normal", "pgo"):
+                result = subprocess.run(
+                    ["python3", str(Path(target.__file__).resolve()), "--kind", kind, "--write"],
+                    cwd=directory,
+                    env={**os.environ, "GIT_CEILING_DIRECTORIES": str(Path(directory).parent)},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_validate_outside_git_still_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                ["python3", str(Path(target.__file__).resolve()), "--kind", "normal", "--validate"],
+                cwd=directory,
+                env={**os.environ, "GIT_CEILING_DIRECTORIES": str(Path(directory).parent)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":

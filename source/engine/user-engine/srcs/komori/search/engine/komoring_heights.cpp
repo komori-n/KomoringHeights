@@ -3,11 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -26,14 +24,17 @@
 #include "komori/search/engine/crash_context.hpp"
 #include "komori/search/engine/final_pv_validation.hpp"
 #include "komori/search/engine/komoring_heights_fixture.hpp"
+#include "komori/search/engine/komoring_heights_root_retsq.hpp"
 #include "komori/search/engine/pv_fixture.hpp"
 #include "komori/search/engine/search_request.hpp"
+#include "komori/search/expansion/edge_cost.hpp"
 #include "komori/search/expansion/local_expansion.hpp"
 #include "komori/search/expansion/search_thresholds.hpp"
 #include "komori/search/monitor/search_monitor.hpp"
 #include "komori/search/monitor/search_monitor_defs.hpp"
 #include "komori/search/params/engine_option.hpp"
 #include "komori/search/params/evaluation_parameters.hpp"
+#include "komori/search/pv/budget/proof_limits.hpp"
 #include "komori/search/pv/certificate/proof_certificate_reader.hpp"
 #include "komori/search/pv/fail_safe_pv.hpp"
 #include "komori/search/pv/length_first_poc.hpp"
@@ -61,7 +62,12 @@ std::atomic_bool g_path_key_initialized{false};
 namespace komori::search {
 using detail::FormatFixtureResult;
 using detail::IsFixtureSfen;
+using detail::kPrePvProofNodes;
+using detail::kReadOffImprovementProofMaxNodes;
+using detail::kRootRetSqLineExit;
+using detail::kShorterProofNodeFactor;
 using detail::PvOriginName;
+using detail::VerifyUsiMatePv;
 
 namespace {
 
@@ -86,23 +92,6 @@ std::string ProofHandToString(Hand hand) {
 }
 
 constexpr MateLen kSingleThreadPvRepairMaxLen{128};
-constexpr const char* kRootRetSqLineExit = "root_retsq_line";
-/// 返却則の読みを `kPvLargeStageLimit` まで続ける証明の手数の上限。
-constexpr int kRootRetSqLargeStageMaxLen = 99;
-/// 2 thread 以上で、返却則の読みだけを先に進め、構築を始めるまでの時間。
-constexpr std::chrono::milliseconds kRootRetSqHeadStart{500};
-// 返却則の読みが尽きた根の最初の証明は長い。df-pn は手数を絞ると短い詰みを安く見つけ、手順構築は長い証明から
-// 短い詰みへ届かない。mate11-07#4323 は読みが 11 手の手前で尽き、最初の証明(29手)の構築が 17 手を返した。
-constexpr std::uint32_t kRetSqExhaustedPrePvProofFactor = 4;
-// 最初の証明が安くても短い証明は高いことがあるので、node 数の倍数に下限を置く。下界の手数の探索は
-// 半分の800万 node まで使える。下界の11手の証明に、mate11-00#6405 は約79万 node、mate11-02#59466 は
-// 約580万 node かかる。
-constexpr std::uint64_t kRetSqExhaustedPrePvProofMinNodes = 16'000'000;
-// 総枠で止まった後の構築し直しで、短い証明を探す予算の下限。
-constexpr std::uint64_t kRebuildShorterProofMinNodes = 4'000'000;
-// 読みを切ったとき、根の PV の改善の前に短い証明を探す予算の上限。探索は総枠を使うので、見つからないと
-// 改善が総枠で止まる。
-constexpr std::uint64_t kReadOffImprovementProofMaxNodes = 1'000'000;
 // 読みを切ったとき、根の手の子の構築がこの node 数を使ったら反復の境目で譲り、短い証明を探して根の PV の改善へ
 // 進む。子の構築は短い証明のある別の根の手へ移れず、手数の変わらない反復に総枠を使う(mate9-02#13080)。
 constexpr std::uint64_t kReadOffConstructionYieldNodes = 1'000'000;
@@ -110,42 +99,6 @@ constexpr std::uint64_t kReadOffConstructionYieldNodes = 1'000'000;
 constexpr std::size_t kSettledRootMoveMinPlies = 31;
 /// 根の手の子の構築の間、根の PV の改善へ取り置く総枠の割合(1/n)。
 constexpr std::uint64_t kRootImprovementTotalReserveDivisor = 8;
-
-bool HasThreefoldPosition(const Position& pos) {
-  std::map<std::pair<Key, Key>, int> counts;
-  for (const auto* state = pos.state(); state; state = state->previous) {
-    if (++counts[{state->board_key(), state->hand_key()}] >= 3) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// 実履歴を保持した独立局面で検証し、探索 node 数を変更しない。
-diagnostic::FinalPvTerminal VerifyUsiMatePv(Node& root,
-                                            const MovesFromRoot& pv,
-                                            const std::function<bool()>& consume,
-                                            std::optional<std::uint32_t>* unused = nullptr) {
-  auto position = std::make_unique<Position>();
-  auto state = std::make_unique<StateInfo>();
-  std::atomic_uint64_t verification_nodes{0};
-  position->set(root.Pos().sfen(), state.get(), nullptr);
-  position->set_nodes(&verification_nodes);
-  *state = *root.Pos().state();
-  auto verification_root = std::make_unique<Node>(*position, root.GetNodeType());
-  const auto consume_history_safe = [&] { return consume() && !diagnostic::FourfoldReason(*position); };
-  const auto terminal = diagnostic::VerifyFinalPv(*verification_root, pv, true, consume_history_safe, nullptr);
-  if (terminal == diagnostic::FinalPvTerminal::kInvalid || !consume() ||
-      !diagnostic::HistorySafePv(*verification_root, pv) || !consume()) {
-    return diagnostic::FinalPvTerminal::kInvalid;
-  }
-  if (unused) {
-    const auto scope =
-        RollForwardScoped(*verification_root, Span<const Move>{pv.empty() ? nullptr : &pv[0], pv.size()});
-    *unused = static_cast<std::uint32_t>(Count(verification_root->OrHand()));
-  }
-  return terminal;
-}
 
 // 盤上の駒による移動合は、最終検証が無効合と認証できない。根の PV がそれを省いた手順なら証明から作り直さない。
 bool HasMoveInterpositionAtTerminal(Node& root, const MovesFromRoot& pv) {
@@ -179,8 +132,6 @@ const char* PvTerminalName(diagnostic::FinalPvTerminal terminal) {
       return "actual_capture_tree";
     case diagnostic::FinalPvTerminal::kReturnRule:
       return "return_rule";
-    case diagnostic::FinalPvTerminal::kInvalidMoveInterposition:
-      return "invalid_move_interposition";
     default:
       return "invalid";
   }
@@ -202,121 +153,32 @@ bool PvWorkCapEnabled(const EngineOption& option) {
          !Search::Limits.infinite && option.node_limit == std::numeric_limits<std::uint64_t>::max();
 }
 
-RetSqOracle MakeRootRetSqOracle(SearchCore& core, int max_len) {
-  // 長い証明では大きな予算でもほぼ尽きるので、大きな予算は短い証明に限る。
-  const bool large_stage = max_len <= kRootRetSqLargeStageMaxLen;
-  RetSqOracle oracle{core, large_stage ? kPvLargeStageLimit : kPvStageLimit};
-  if (large_stage) {
-    oracle.Solver().SetTableByteLimit(PvMemoryBudget::kLimit);
-  }
-  return oracle;
-}
-
-struct RootRetSqRead {
-  /// 予算で尽きたとき、返却則の最短手数の下界(この手数未満では詰まない)。
-  std::optional<int> exhausted_floor;
-  /// 検査を通った手順。読み切れないか検査に落ちたら空。
-  std::optional<MovesFromRoot> line;
-  std::string diag;
-};
-
-/// 根 OR を返却則で `max_len` 手以内まで読み、読み切れた最短手順を検査する。
-RootRetSqRead ReadRootRetSqLine(RetSqOracle& oracle, Node& n, int max_len) {
-  const auto shortest = oracle.Shortest(n, max_len);
-  const int len = shortest.len;
-  const auto reads = oracle.TotalReads();
-  auto line = len > 0 && !shortest.cut_off ? oracle.ExtractShortestLine(n, len, kPvStageLimit) : std::nullopt;
-  const char* rejected = len == -2                               ? "exhausted"
-                         : len < 0                               ? "longer_than_proof"
-                         : oracle.AnyCutOff()                    ? "cutoffs"
-                         : !line                                 ? "not_extracted"
-                         : static_cast<int>(line->size()) != len ? "length"
-                         : !ValidatePvSuffix(n, *line, nullptr)  ? "invalid"
-                         : VerifyUsiMatePv(
-                               n, *line, [] { return true; }, nullptr) == diagnostic::FinalPvTerminal::kInvalid
-                             ? "not_mate"
-                             : nullptr;
-  std::ostringstream diag;
-  diag << "root retsq line: max_len=" << max_len
-       << " stage=" << (max_len <= kRootRetSqLargeStageMaxLen ? "large" : "base") << " len=" << len
-       << " reads=" << reads << " extract_reads=" << oracle.TotalReads() - reads
-       << " floor=" << oracle.Solver().ShortestFloor() << " result=" << (rejected ? rejected : "adopted");
-  if (rejected) {
-    line.reset();
-  }
-  return {len == -2 ? std::optional<int>{oracle.Solver().ShortestFloor()} : std::nullopt, std::move(line), diag.str()};
-}
-
-/// 構築と並行に、根の返却則の読みを sub thread で行う。局面と node 数は構築と分ける。
-class ConcurrentRootRetSqRead {
- public:
-  explicit ConcurrentRootRetSqRead(const Position& root) {
-    position_.set(root.sfen(), &state_, nullptr);
-    position_.set_nodes(&nodes_);
-    // 根より前の棋譜も引き継ぐ。根より前の StateInfo は構築の間に書き換わらない。
-    state_ = *root.state();
-  }
-
-  /// sub thread で読む。表は `memory`(構築の予算)へ数え、予約できなければ読み切れなかったものとする。
-  void Run(SearchCore& core, PvMemoryBudget& memory, int max_len) {
-    std::uint64_t charged = 0;
-    const auto release = Defer([&] { memory.Release(charged); });
-    Node n{position_, NodeType::kOrNode};
-    auto oracle = MakeRootRetSqOracle(core, max_len);
-    // 停止の判定(4096 読みごと)で表を予約する。sub thread には構築の node 上限の scope が無いので、
-    // MakeMemoExactSolver の判定のうち残るのは共有の停止だけである。
-    oracle.Solver().SetStopCheck([&](std::uint64_t /*reads*/) {
-      const auto bytes = oracle.Solver().TableBytes();
-      if (bytes > charged) {
-        if (!memory.ReserveConcurrent(bytes - charged)) {
-          return true;
-        }
-        charged = bytes;
-      }
-      return core.ShouldStopShared();
-    });
-    auto read = ReadRootRetSqLine(oracle, n, max_len);
-    {
-      const std::lock_guard lock{mutex_};
-      read_ = std::move(read);
-      done_ = true;
-    }
-    adopted_.store(read_.line.has_value(), std::memory_order_relaxed);
-    cv_.notify_all();
-    // 大きな表の解放は秒単位かかるので、結果を渡した後に行う。
-  }
-
-  /// 読みが終わるか `deadline` を過ぎるまで、`tick` を呼びながら待つ。読みが終わっていなければ nullptr。
-  const RootRetSqRead* Wait(
-      const std::function<void()>& tick,
-      std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()) {
-    std::unique_lock lock{mutex_};
-    while (!cv_.wait_for(lock, std::chrono::milliseconds{50}, [this] { return done_; })) {
-      if (std::chrono::steady_clock::now() >= deadline) {
-        return nullptr;
-      }
-      lock.unlock();
-      tick();
-      lock.lock();
-    }
-    return &read_;
-  }
-
-  /// 検査を通った手順が見つかったら真になる。構築はこれを見て止まる。
-  const std::atomic_bool& Adopted() const { return adopted_; }
-
- private:
-  StateInfo state_;
-  std::atomic_uint64_t nodes_{0};
-  Position position_;
-  std::atomic_bool adopted_{false};
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  bool done_{false};
-  RootRetSqRead read_;
-};
-
 }  // namespace
+
+diagnostic::FinalPvTerminal detail::VerifyUsiMatePv(Node& root,
+                                                    const MovesFromRoot& pv,
+                                                    const std::function<bool()>& consume,
+                                                    std::optional<std::uint32_t>* unused) {
+  auto position = std::make_unique<Position>();
+  auto state = std::make_unique<StateInfo>();
+  std::atomic_uint64_t verification_nodes{0};
+  position->set(root.Pos().sfen(), state.get(), nullptr);
+  position->set_nodes(&verification_nodes);
+  *state = *root.Pos().state();
+  auto verification_root = std::make_unique<Node>(*position, root.GetNodeType());
+  const auto consume_history_safe = [&] { return consume() && !diagnostic::FourfoldReason(*position); };
+  const auto terminal = diagnostic::VerifyFinalPv(*verification_root, pv, true, consume_history_safe, nullptr);
+  if (terminal == diagnostic::FinalPvTerminal::kInvalid || !consume() ||
+      !diagnostic::HistorySafePv(*verification_root, pv) || !consume()) {
+    return diagnostic::FinalPvTerminal::kInvalid;
+  }
+  if (unused) {
+    const auto scope =
+        RollForwardScoped(*verification_root, Span<const Move>{pv.empty() ? nullptr : &pv[0], pv.size()});
+    *unused = static_cast<std::uint32_t>(Count(verification_root->OrHand()));
+  }
+  return terminal;
+}
 
 TimePoint detail::CalcSearchTimeLimit(const Search::LimitsType& limits) {
   if (limits.mate > 0) {
@@ -364,6 +226,12 @@ void KomoringHeights::Init(const EngineOption& option) {
   }
 
   assert(option.Verify());
+  // isready は thread を作り直して node 計数の実体を解放するので、前回の探索状態を参照する側から順に捨てる。
+  search_cores_.clear();
+  reporter_.reset();
+  coordinator_.reset();
+  monitor_.reset();
+  node_counters_.clear();
   fixture_post_state_.reset();
   fixture_post_capture_attempted_ = false;
   root_pv_improvement_started_ = false;
@@ -371,9 +239,12 @@ void KomoringHeights::Init(const EngineOption& option) {
   pv_quality_ = {};
   completed_pv_node_end_.store(0, std::memory_order_relaxed);
   option_ = option;
+  search::detail::g_lazy_phi_open_threshold = option.lazy_phi_open_units * kPnDnUnit;
   configured_node_limit_ = option.node_limit;
   configured_multi_pv_ = option.multi_pv;
   tt_.Resize(option_.hash_mb);
+  tt_prior_nodes_ = 0;
+  restored_nodes_ = 0;
 
   if (!LoadEvaluationParametersFromFile(option_.search_parameter_file)) {
     std::cerr << "Failed to load evaluation parameters from " << option_.search_parameter_file << std::endl;
@@ -384,6 +255,8 @@ void KomoringHeights::Clear() {
   fixture_post_state_.reset();
   fixture_post_capture_attempted_ = false;
   tt_.Clear();
+  tt_prior_nodes_ = 0;
+  restored_nodes_ = 0;
 }
 
 bool KomoringHeights::OutputTtDump(Position& pos) {
@@ -436,12 +309,12 @@ void KomoringHeights::NewSearch(Position& pos,
   node_counters_ = nodes;
   const auto node_type = GuessNodeType(pos, option_.root_is_and_node_if_checked);
   fixture_root_.type = node_type;
-  Node n{pos, node_type};
+  const auto root = MakeSearchRootNode(pos);
+  Node& n = *root;
   tt_.NewSearch();
 
-  monitor_.emplace(Span<std::atomic_uint64_t*>{node_counters_}, &stop, tt_.GetRegularTable().Capacity(),
-                   option_.pv_interval_ms, detail::CalcSearchTimeLimit(Search::Limits), option_.node_limit,
-                   option_.threads);
+  monitor_.emplace(Span<std::atomic_uint64_t*>{node_counters_}, &stop, option_.pv_interval_ms,
+                   detail::CalcSearchTimeLimit(Search::Limits), option_.node_limit, option_.threads);
   const MovePicker root_mp{n};
   root_moves_.NewSearch(ToSpan(root_mp));
 
@@ -452,6 +325,7 @@ void KomoringHeights::NewSearch(Position& pos,
   pv_settled_moves_.clear();
   proven_root_move_count_ = 0;
   best_child_result_.reset();
+  longest_constructed_reply_.reset();
   best_move_ = ExtMove{MOVE_NONE, 0};
   pv_clock_ignored_ = false;
   root_move_filter_completed_ = false;
@@ -459,22 +333,27 @@ void KomoringHeights::NewSearch(Position& pos,
   deferred_pre_pv_proof_nodes_.reset();
   yield_proof_searched_ = false;
   root_retsq_line_attempted_ = false;
+  root_proof_plies_ = 0;
   root_retsq_floor_.reset();
   root_retsq_line_move_ = MOVE_NONE;
+  proof_searched_root_move_ = MOVE_NONE;
 
   coordinator_.emplace(option_.threads);
   coordinator_->SetConcurrentPhase(&monitor_->GetConcurrentPhase());
   search_cores_.clear();
   for (std::uint32_t i = 0; i < option_.threads; ++i) {
     search_cores_.emplace_back(*monitor_, tt_, root_moves_, static_cast<std::uint32_t>(i), i == 0,
-                               i + 1 == option_.threads, option_.pv_construction_iteration,
-                               option_.enable_pv_redundant_interposition);
+                               option_.pv_construction_iteration, option_.enable_pv_redundant_interposition);
     search_cores_.back().SetPvOptions(option_);
     search_cores_.back().SetBusyTable(&coordinator_->GetBusyTable());
   }
 
   // reporter_ を構築するためにこのタイミングでroot nodeを展開しておく。Expansionは探索終了までずっと展開されたまま。
-  search_cores_[0].PushExpansion(n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
+  {
+    // 根の展開も詰みの本探索が使う。範囲の外で作ると、根の鍵の手が不成のときに公開されない。
+    const search::EdgeCostScope edge_cost_scope;
+    search_cores_[0].PushExpansion(n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
+  }
 
   reporter_.emplace(output, *monitor_, tt_, search_cores_[0].GetTopExpansion(), option_, root_moves_,
                     ScoreMaker{option_.score_calculation, n.GetNodeType()}, &pv_failed_moves_);
@@ -484,19 +363,20 @@ void KomoringHeights::NewSearch(Position& pos,
     core.SetReporter(&*reporter_);
   }
 
-  const double hash_rate = tt_.CalculateHashRate();
-  reporter_->UpdateHashRate(hash_rate);
-  // v6 fixtureから復元した直後は、探索を継続するため使用率が高くてもTTを消さない。GCは探索中に走る。
-  if (hash_rate >= kExecuteGcHashRate && !tt_loaded_from_fixture_) {
-    tt_.Clear();
-    reporter_->UpdateHashRate(0.0);
+  reporter_->UpdateHashRate(tt_.CalculateHashRate());
+}
+
+std::unique_ptr<Node> KomoringHeights::MakeSearchRootNode(Position& pos) const {
+  auto n = std::make_unique<Node>(pos, GuessNodeType(pos, option_.root_is_and_node_if_checked));
+  if (option_.multi_pv > 1) {
+    // 根の手の一覧と候補が食い違うと、sub thread が根を確定して main の探索を止め続ける。
+    n->KeepRootMirrorMoves();
   }
-  tt_loaded_from_fixture_ = false;
+  return n;
 }
 
 void KomoringHeights::Search(Position& pos, std::uint32_t thread_id) {
-  const auto node_type = GuessNodeType(pos, option_.root_is_and_node_if_checked);
-  auto n = std::make_unique<Node>(pos, node_type);
+  const auto n = MakeSearchRootNode(pos);
   if (thread_id == 0) {
     SearchMainThread(*n, thread_id);
   } else {
@@ -511,8 +391,10 @@ void KomoringHeights::SearchMainThread(Node& n, std::uint32_t thread_id) {
   const auto clear_pv_total_budget = Defer([this] { pv_total_budget_scope_.reset(); });
 
   // AND 根の子の TT 手数は上界なので、構築で縮んだ手順より長い未構築の応手があれば、それも構築して比べる。
+  // 返却則で根を読み切った手順は、全応手を読んだ値なので比べない。
   const auto has_longer_unsearched_defense = [&] {
-    if (n.GetNodeType() != NodeType::kAndNode || !best_child_result_ || best_child_result_->Pn() != 0) {
+    if (n.GetNodeType() != NodeType::kAndNode || !best_child_result_ || best_child_result_->Pn() != 0 ||
+        root_retsq_line_move_ != MOVE_NONE) {
       return false;
     }
     const MateLen best_len = best_child_result_->GetProvenData().len;
@@ -545,17 +427,27 @@ void KomoringHeights::SearchMainThread(Node& n, std::uint32_t thread_id) {
       }
     }
     // PvMode=Fast は証明後の短縮をしないので、根PVの改善も行わない。
+    // fallback の手順は通常の構築が尽きた後に作ったものなので、同じ構築を重ねて改善しない。
     if (option_.multi_pv == 1 && option_.enable_final_pv_construction && option_.enable_pv_validation &&
         n.GetNodeType() == NodeType::kOrNode && best_child_result_ && best_child_result_->Pn() == 0 &&
         pv_failed_moves_.count(best_move_.move) == 0 && pv_fallback_moves_.count(best_move_.move) == 0) {
-      // fallback の手順は通常の構築が尽きた後に作ったものなので、同じ構築を重ねて改善しない。
-      ImproveRootPv(n, thread_id);
-      if (RebuildFromShorterRootProof(n, thread_id)) {
+      if (!SkipsRootPvImprovement()) {
         ImproveRootPv(n, thread_id);
+        if (RebuildFromShorterRootProof(n, thread_id)) {
+          ImproveRootPv(n, thread_id);
+        }
       }
+      ShortenByReadback(n, thread_id);
     }
   } while (ExcludeUnverifiableBestMove(n, thread_id));
   FinalizeSearch(n);
+  tt_prior_nodes_ += monitor_->NodeCount();
+  restored_nodes_ = 0;
+}
+
+bool KomoringHeights::SkipsRootPvImprovement() const {
+  return best_move_.move == proof_searched_root_move_ &&
+         pv_quality_.exit == PvExitReasonName(PvExitReason::kIterationLimit);
 }
 
 namespace {
@@ -634,6 +526,12 @@ std::optional<tt::SearchResult> KomoringHeights::ShowConstructedPv(Node& n,
   return shown;
 }
 
+// 根の手の子の構築が総枠を使い切ると、根の PV の改善は TT にある別の根の手の短い詰みも読めない。
+void KomoringHeights::PvConstructionFlow::ReserveForRootImprovement() {
+  request.root_improvement_follows = true;
+  root_improvement_reserve.emplace(PvWorkBudget::TotalLimit() / kRootImprovementTotalReserveDivisor);
+}
+
 void KomoringHeights::PreparePvConstruction(SearchCore& core,
                                             Node& n,
                                             PvConstructionFlow& flow,
@@ -652,19 +550,30 @@ void KomoringHeights::PreparePvConstruction(SearchCore& core,
   // TT の証明が循環していたり、子の証明が欠けていたりすると、ConstructPv の ResolveMate がその先で失敗する。
   // fallback の手順を作った後（fallback は循環を避けて手順を選ぶ）、ConstructPv の前に証明を検証して直す。
   if (IsPvProofCycleRepairEnabled(option_)) {
+    const auto report = [this, requested_repair_report](const char* name, const ProofRepairStats& stats) {
+      if (requested_repair_report) {
+        reporter_->RequestedStream() << FormatProofRepairStats(name, stats);
+      } else {
+        reporter_->DiagStream() << FormatProofRepairStats(name, stats);
+      }
+    };
+    auto& walker = flow.repair_walker.emplace(core, n, max_len);
     reporter_->TracePvEvent("proof_repair_start");
-    const auto repair = RepairUnsoundProofs(core, n, max_len, {}, &flow.repair_walk_pv);
+    flow.repair_walk_pv = walker.Walk();
     reporter_->TracePvEvent("proof_repair_end");
-    if (requested_repair_report) {
-      reporter_->RequestedStream() << FormatProofRepairStats(repair);
-    } else {
-      reporter_->DiagStream() << FormatProofRepairStats(repair);
+    report("pv proof repair", walker.Stats());
+    if (flow.repair_walk_pv) {
+      flow.request.repair_walk_pv = &*flow.repair_walk_pv;
+      flow.request.rewalk_repair_pv = [report, &flow] {
+        const auto pv = flow.repair_walker->Rewalk(*flow.repair_walk_pv);
+        report("pv repair rewalk", flow.repair_walker->Stats());
+        return pv;
+      };
     }
   }
   flow.request.resolve_interposition_detours = true;
   // 初回の ResolveMate が完成手順を作れなければ、ConstructPv は fallback の手順を初期の完成 PV として改善する。
   flow.request.fallback_pv = flow.fail_safe_before_construction ? &*flow.fail_safe_before_construction : nullptr;
-  flow.request.repair_walk_pv = flow.repair_walk_pv ? &*flow.repair_walk_pv : nullptr;
   flow.outputs.selected_unused = &flow.unused;
   flow.outputs.fallback_pv_seeded = &flow.fallback_pv_seeded;
   flow.outputs.repair_walk_pv_seeded = &flow.repair_walk_pv_seeded;
@@ -704,9 +613,10 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   // 探して TT に残し、改善に選ばせる。構築の前に探すと、縮めた根の手からの構築が長くなることがある。
   if (!option_.enable_root_retsq_line && option_.enable_improvement_proof_without_read && option_.threads == 1 &&
       old_size > 2 && !yield_proof_searched_) {
-    SearchShorterRootProof(
-        n, thread_id, search_cores_[thread_id].GetTopExpansion(), MateLen{static_cast<std::uint16_t>(old_size - 1)},
-        std::min(monitor_->NodeCount() * kRetSqExhaustedPrePvProofFactor, kReadOffImprovementProofMaxNodes));
+    SearchShorterRootProof(n, thread_id, search_cores_[thread_id].GetTopExpansion(),
+                           MateLen{static_cast<std::uint16_t>(old_size - 1)},
+                           std::min(monitor_->NodeCount() * kShorterProofNodeFactor, kReadOffImprovementProofMaxNodes),
+                           detail::HalfwayToPvDeadline(*monitor_));
   }
   // 手順構築や最終検証に落ちた手は TT では詰みのままなので、改善した PV にも採らない。
   std::unordered_set<Move> rejected_moves{pv_failed_moves_};
@@ -731,8 +641,9 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   reporter_->DiagStream() << "root pv improvement start";
   reporter_->UserStream() << "searching for a shorter mate sequence";
   std::optional<MovesFromRoot> completed_root;
-  const bool capture_stop_pv = Search::Limits.mate != 0 &&
-                               option_.node_limit != std::numeric_limits<std::uint64_t>::max() && !completed_stop_pv_;
+  // 上限停止は認証済みの手順しか返さないので、最初の構築の認証があっても改善の短い手順の認証を取る。
+  const bool capture_stop_pv =
+      Search::Limits.mate != 0 && option_.node_limit != std::numeric_limits<std::uint64_t>::max();
   MovesFromRoot audited_root_pv;
   std::shared_ptr<const PvLengthFirstReceipt> length_first;
   PvConstructionRequest request{MateLen{static_cast<std::uint32_t>(old_size)}, validator};
@@ -783,16 +694,15 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   // 直前のConstructPvが到達した修復上限は、この2回目のConstructPvの結果で消さない。
   const auto prior_budget_hit = search_cores_[thread_id].LastPvQuality().repair_budget_hit;
   const auto candidate = search_cores_[thread_id].ConstructPv(n, request, outputs);
-  if (completed_root) {
+  if (completed_root && (!completed_stop_pv_ || completed_root->size() < completed_stop_pv_->size())) {
     completed_stop_pv_ = std::move(completed_root);
   }
   pv_quality_ = search_cores_[thread_id].LastPvQuality();
   if (pv_quality_.repair_budget_hit == "none") {
     pv_quality_.repair_budget_hit = prior_budget_hit;
   }
-  const bool stopped = monitor_->ShouldStop(thread_id, true);
   const bool valid_candidate =
-      !stopped && candidate && !candidate->empty() && candidate->size() <= old_size && validator(*candidate);
+      candidate && !candidate->empty() && candidate->size() <= old_size && validator(*candidate);
   if (!valid_candidate) {
     return;
   }
@@ -811,7 +721,8 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   if (!audit_allows && !replaces_baseline) {
     return;
   }
-  if (monitor_->ShouldStop(thread_id, true)) {
+  // 検証済みの手順で終えた構築の候補は、止まっても採る。ここまでは盤上の検査だけで済む。捨てると改善の短い手順を失う。
+  if (pv_quality_.exit != "stop_with_validated" && monitor_->ShouldStop(thread_id, true)) {
     return;
   }
   const Move move = (*candidate)[0];
@@ -845,6 +756,18 @@ void KomoringHeights::ImproveRootPv(Node& n, std::uint32_t thread_id) {
   fixture_post_state_.reset();
 }
 
+void KomoringHeights::AdaptConstructionToProof(int proof_plies) {
+  // TT は go をまたいで残る。前の探索の証明を読むだけの探索を軽いとみなすと、重い証明の構築中の読みを減らしてしまう。
+  const RootProofSize proof{proof_plies, tt_prior_nodes_ + monitor_->NodeCount()};
+  root_proof_plies_ = proof_plies;
+  const auto read_divisor = ConstructionReadDivisor(proof);
+  const bool use_length_bounds = UsesLengthBounds(proof.plies);
+  search_cores_.front().SetConstructionReadDivisor(read_divisor);
+  search_cores_.front().SetUseLengthBounds(use_length_bounds);
+  reporter_->DiagStream() << "root proof: plies=" << proof.plies << " nodes=" << proof.nodes
+                          << " read_divisor=" << read_divisor << " length_bounds=" << use_length_bounds;
+}
+
 bool KomoringHeights::RunMultiPvIteration(Node& n, std::uint32_t thread_id) {
   LocalExpansion& local_expansion = search_cores_[thread_id].GetTopExpansion();
   const SearchRequest request{searched_moves_};
@@ -852,6 +775,7 @@ bool KomoringHeights::RunMultiPvIteration(Node& n, std::uint32_t thread_id) {
   if (root_result.Pn() == 0) {
     // 全 worker の合流後に観測した証明時刻。最初の worker が証明した時刻とは区別する。
     reporter_->TracePvEvent("proof_observed");
+    AdaptConstructionToProof(static_cast<int>(root_result.GetProvenData().len.Len()));
   }
   // 停止時でも root が証明済みなら、証明として扱って後続の PV 処理へ進む。
   if (root_result.Pn() != 0 && monitor_->ShouldStop(thread_id)) {
@@ -890,6 +814,20 @@ bool KomoringHeights::RunMultiPvIteration(Node& n, std::uint32_t thread_id) {
     }
   }
 
+  // 玉方の根は応手の絞り込みと応手ごとの構築が重いので、その前に返却則で読み切れるかを試す。
+  if (n.GetNodeType() == NodeType::kAndNode && root_result.Pn() == 0 && !root_retsq_line_attempted_ &&
+      option_.multi_pv == 1 && option_.enable_final_pv_construction && option_.enable_pv_validation &&
+      option_.enable_pv_redundant_interposition) {
+    root_retsq_line_attempted_ = true;
+    const int proof_len = static_cast<int>(root_result.GetProvenData().len.Len());
+    const auto deadline = detail::HalfwayToPvDeadline(*monitor_);
+    std::optional<detail::RootDfpnRead> dfpn;
+    if (AdoptRootRetSqLine(n, thread_id, proof_len, deadline, dfpn) ||
+        (dfpn && AdoptRootRetSqLine(n, thread_id, proof_len, deadline, dfpn))) {
+      return true;
+    }
+  }
+
   if (!root_move_filter_completed_ && option_.enable_pv_redundant_interposition &&
       n.GetNodeType() == NodeType::kAndNode) {
     IgnorePvClock();
@@ -919,45 +857,50 @@ bool KomoringHeights::RunMultiPvIteration(Node& n, std::uint32_t thread_id) {
     break;
   }
 
+  const auto selected_len = [&selected_result] {
+    return static_cast<int>(selected_result.GetProvenData().len.Len()) + 1;
+  };
+  std::optional<detail::RootDfpnRead> dfpn;
+  auto deadline = detail::HalfwayToPvDeadline(*monitor_);
   if (selected_move.move != MOVE_NONE && selected_result.Pn() == 0 && !root_retsq_line_attempted_ &&
       n.GetNodeType() == NodeType::kOrNode && option_.enable_final_pv_construction && option_.enable_pv_validation &&
       searched_moves_.empty()) {
     root_retsq_line_attempted_ = true;
-    const int max_len = static_cast<int>(selected_result.GetProvenData().len.Len()) + 1;
-    // 構築の間は他の thread が空くので、2 thread 以上なら返却則の読みを構築と並行に行う。
-    if (option_.threads > 1 &&
-        ConstructWithRootRetSqLine(n, selected_move, selected_result, local_expansion, thread_id, max_len)) {
-      return true;
-    }
-    if (AdoptRootRetSqLine(n, thread_id, max_len)) {
+    if (AdoptRootRetSqLine(n, thread_id, selected_len(), deadline, dfpn)) {
       return true;
     }
   }
   if (selected_move.move != MOVE_NONE && selected_result.Pn() == 0 && !pre_pv_proof_attempted_ &&
-      n.GetNodeType() == NodeType::kOrNode && option_.threads == 1 && option_.multi_pv == 1 &&
+      n.GetNodeType() == NodeType::kOrNode && (option_.threads == 1 || dfpn) && option_.multi_pv == 1 &&
       option_.enable_final_pv_construction && option_.enable_pv_validation && searched_moves_.empty()) {
     const MateLen initial_len = selected_result.GetProvenData().len;
-    const std::uint32_t factor = option_.pre_pv_proof_factor > 0 ? option_.pre_pv_proof_factor
-                                 : root_retsq_floor_             ? kRetSqExhaustedPrePvProofFactor
-                                                                 : 0;
-    if (factor > 0) {
+    const std::uint32_t factor = option_.pre_pv_proof_factor;
+    // 難問では読みが小さな予算で必ず尽き、この探索が全体の約半分を使う。縮めても縮めなくても構築は同じ手数に
+    // 届いた(#1623)。総枠で止まった後の構築し直しも行わない。
+    if (root_retsq_floor_ && factor == 0 && selected_len() >= kLongProofMinPlies) {
       pre_pv_proof_attempted_ = true;
-    } else {
+      reporter_->DiagStream() << "pre pv proof: skipped long first proof from=" << initial_len
+                              << " floor=" << *root_retsq_floor_;
+    } else if (!root_retsq_floor_ && factor == 0) {
       deferred_pre_pv_proof_nodes_ = monitor_->NodeCount();
-    }
-    const std::uint64_t min_nodes = root_retsq_floor_ ? kRetSqExhaustedPrePvProofMinNodes : 0;
-    if (const auto shorter = factor > 0 ? SearchShorterRootProof(n, thread_id, local_expansion, initial_len,
-                                                                 std::max(monitor_->NodeCount() * factor, min_nodes))
-                                        : std::nullopt) {
-      if (root_retsq_floor_ &&
-          shorter->second.GetProvenData().len.Len() + 1 == static_cast<std::uint32_t>(*root_retsq_floor_) &&
-          AdoptRootMoveRetSqLine(n, shorter->first.move, *root_retsq_floor_, thread_id)) {
-        return true;
+    } else {
+      pre_pv_proof_attempted_ = true;
+      const std::uint64_t budget = root_retsq_floor_ ? kPrePvProofNodes : monitor_->NodeCount() * factor;
+      // 1 回目の読みは期限まで続くことがある。この探索が動けるように、残りの時間から期限を決め直す。
+      deadline = detail::HalfwayToPvDeadline(*monitor_);
+      if (const auto shorter = SearchShorterRootProof(n, thread_id, local_expansion, initial_len, budget, deadline)) {
+        selected_move = shorter->first;
+        selected_result = shorter->second;
+        search_cores_[thread_id].MarkPrePvProofShortened();
       }
-      selected_move = shorter->first;
-      selected_result = shorter->second;
-      search_cores_[thread_id].MarkPrePvProofShortened();
+      // 読みを切った根の探索は予算が小さく、期限で切れた探索は探し終えていない。
+      if (root_retsq_floor_ && std::chrono::steady_clock::now() < deadline) {
+        proof_searched_root_move_ = selected_move.move;
+      }
     }
+  }
+  if (dfpn && AdoptRootRetSqLine(n, thread_id, selected_len(), deadline, dfpn)) {
+    return true;
   }
 
   if (selected_move.move != MOVE_NONE) {
@@ -965,305 +908,6 @@ bool KomoringHeights::RunMultiPvIteration(Node& n, std::uint32_t thread_id) {
     return true;
   }
   return ShouldContinueMateSearch(thread_id);
-}
-
-// 返却則の探索器は根より前の履歴を見ない。手順内の再登場は探索器が落とすので、根より前に3回現れた局面へ戻って
-// 4回目の千日手になる場合だけ判定がずれる。そのような局面が根までの棋譜にあれば読まない。
-bool KomoringHeights::AdoptRootRetSqLine(Node& n, std::uint32_t thread_id, int max_len) {
-  if (!CanReadRootRetSqLine(n)) {
-    return false;
-  }
-  const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
-  // 構築と同じく go の時間では止めない。時計を無視しない間は停止の確認が間引かれ、外部 stop
-  // も読みの終わりまで届かない。
-  IgnorePvClock();
-  const NodeRollback rollback_nodes{search_cores_[thread_id]};
-  auto oracle = MakeRootRetSqOracle(search_cores_[thread_id], max_len);
-  const auto read = ReadRootRetSqLine(oracle, n, max_len);
-  reporter_->DiagStream() << read.diag;
-  root_retsq_floor_ = read.exhausted_floor;
-  if (!read.line || !root_moves_.GetIndex((*read.line)[0])) {
-    return false;
-  }
-  FreezeRootLine(n, *read.line, kRootRetSqLineExit);
-  return true;
-}
-
-// 根の読みが尽きた後、短い証明の探索が下界の手数で見つけた根の手 `move` の子だけを読み直す。子は根より1手短いので、
-// 根を読むより安く読み切れることがある。読みが尽きれば従来の構築へ進む。
-bool KomoringHeights::AdoptRootMoveRetSqLine(Node& n, Move move, int floor, std::uint32_t thread_id) {
-  if (!CanReadRootRetSqLine(n) || !root_moves_.GetIndex(move) || floor < 2) {
-    return false;
-  }
-  const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
-  IgnorePvClock();
-  const NodeRollback rollback_nodes{search_cores_[thread_id]};
-  auto oracle = MakeRootRetSqOracle(search_cores_[thread_id], floor);
-  auto line = memo_exact::ExtractRetSqLineThroughMove(oracle.Solver(), n, move, floor, kPvStageLimit);
-  const char* rejected = !line                                  ? "not_extracted"
-                         : oracle.AnyCutOff()                   ? "cutoffs"
-                         : !ValidatePvSuffix(n, *line, nullptr) ? "invalid"
-                         : VerifyUsiMatePv(
-                               n, *line, [] { return true; }, nullptr) == diagnostic::FinalPvTerminal::kInvalid
-                             ? "not_mate"
-                             : nullptr;
-  reporter_->DiagStream() << "root move retsq line: move=" << move << " floor=" << floor
-                          << " reads=" << oracle.TotalReads() << " result=" << (rejected ? rejected : "adopted");
-  if (rejected) {
-    return false;
-  }
-  FreezeRootLine(n, *line, kRootRetSqLineExit);
-  return true;
-}
-
-bool KomoringHeights::CanReadRootRetSqLine(Node& n) const {
-  return option_.enable_root_retsq_line && !HasThreefoldPosition(n.Pos()) && !IsPvFastPathEnabled(option_);
-}
-
-// 読みは表の大きさ以外で構築と資源を取り合わないので、構築の手順は読みの有無によらない。読み切った手順を採るときは、
-// 構築が根の状態へ残したものを捨てる。
-bool KomoringHeights::ConstructWithRootRetSqLine(Node& n,
-                                                 ExtMove move,
-                                                 tt::SearchResult result,
-                                                 LocalExpansion& local_expansion,
-                                                 std::uint32_t thread_id,
-                                                 int max_len) {
-  auto& core = search_cores_[thread_id];
-  const auto memory = core.SharedPvMemoryBudget();
-  if (!CanReadRootRetSqLine(n) || !memory) {
-    return false;
-  }
-  const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
-  IgnorePvClock();
-  auto read = std::make_shared<ConcurrentRootRetSqRead>(n.Pos());
-  const auto task = [read, memory, max_len](Node& /*sub_root*/, SearchCore& sub_core) {
-    read->Run(sub_core, *memory, max_len);
-  };
-  if (!coordinator_->DispatchSingle(task)) {
-    return false;
-  }
-  const auto tick = [this, thread_id] { monitor_->TickBlockingProgress(thread_id); };
-  const auto adoptable = [&](const RootRetSqRead& outcome, bool overlapped) {
-    reporter_->DiagStream() << outcome.diag << " overlapped=" << overlapped;
-    return outcome.line && root_moves_.GetIndex((*outcome.line)[0]);
-  };
-  // 短い問題の読みの多くは数百ms以内に終わる。その間は構築を始めず、構築と並べたときの時間と PV のメモリを使わない。
-  if (const auto* outcome = read->Wait(tick, std::chrono::steady_clock::now() + kRootRetSqHeadStart)) {
-    if (adoptable(*outcome, false)) {
-      FreezeRootLine(n, *outcome->line, kRootRetSqLineExit);
-    } else {
-      HandleFinalizedChild(n, move, result, local_expansion, thread_id);
-    }
-    return true;
-  }
-
-  const auto root_moves = root_moves_.ToSnapshot();
-  const auto searched_moves = searched_moves_;
-  const auto pv_failed_moves = pv_failed_moves_;
-  const auto pv_fallback_moves = pv_fallback_moves_;
-  const auto pv_fast_moves = pv_fast_moves_;
-  const auto pv_settled_moves = pv_settled_moves_;
-  const auto proven_root_move_count = proven_root_move_count_;
-  const auto best_child_result = best_child_result_;
-  const auto best_move = best_move_;
-  const auto pv_quality = pv_quality_;
-  const auto completed_stop_pv = completed_stop_pv_;
-  const auto fixture_post_state = fixture_post_state_;
-  {
-    core.SetPvAbort(&read->Adopted());
-    const auto clear_abort = Defer([&core] { core.SetPvAbort(nullptr); });
-    HandleFinalizedChild(n, move, result, local_expansion, thread_id);
-  }
-  const auto& outcome = *read->Wait(tick);
-  if (!adoptable(outcome, true)) {
-    return true;
-  }
-  root_moves_.Restore(root_moves);
-  searched_moves_ = searched_moves;
-  pv_failed_moves_ = pv_failed_moves;
-  pv_fallback_moves_ = pv_fallback_moves;
-  pv_fast_moves_ = pv_fast_moves;
-  pv_settled_moves_ = pv_settled_moves;
-  proven_root_move_count_ = proven_root_move_count;
-  best_child_result_ = best_child_result;
-  best_move_ = best_move;
-  pv_quality_ = pv_quality;
-  completed_stop_pv_ = completed_stop_pv;
-  fixture_post_state_ = fixture_post_state;
-  FreezeRootLine(n, *outcome.line, kRootRetSqLineExit);
-  return true;
-}
-
-void KomoringHeights::FreezeRootLine(Node& n, const MovesFromRoot& line, const char* exit) {
-  const Move move = line[0];
-  const auto root_index = root_moves_.GetIndex(move);
-  tt::SearchResult result{};
-  {
-    const auto scope = n.DoMoveScoped(move);
-    result = tt::SearchResult::MakeProven(n.OrHand(), MateLen{line.size() - 1}, 0);
-  }
-  searched_moves_.insert(move);
-  ++proven_root_move_count_;
-  root_moves_[*root_index].Freeze(ToView(line), result);
-  best_child_result_ = result;
-  best_move_ = ExtMove{move, 0};
-  root_retsq_line_move_ = move;
-  pv_quality_ = {};
-  pv_quality_.exit = exit;
-  pv_quality_.origin = exit;
-  reporter_->SetBestResult(result, false, move);
-  reporter_->UserStream() << "constructed the mate sequence starting with " << move << ": " << line.size()
-                          << " plies from the exact shortest-mate search";
-}
-
-std::optional<std::pair<ExtMove, tt::SearchResult>> KomoringHeights::SearchShorterRootProof(
-    Node& n,
-    std::uint32_t thread_id,
-    LocalExpansion& local_expansion,
-    MateLen initial_len,
-    std::uint64_t node_budget) {
-  constexpr std::uint64_t kMinNodes = 10'000;
-  const std::uint64_t budget = std::max(kMinNodes, node_budget);
-  // 証明探索は全体の node の 1% に満たない一方、手順構築の費用は最初の証明の長さと形で桁が変わる。
-  // 手順構築と同じく時計では止めず、node 予算だけで有界にする。
-  IgnorePvClock();
-  // 見つからなければ元の証明から PV を作るので、GC で元の証明を消さない。
-  search_cores_[thread_id].SetKeepProvenOnGc(true);
-  const auto restore_gc_policy = Defer{[this, thread_id] { search_cores_[thread_id].SetKeepProvenOnGc(false); }};
-  // 手数の上限つき探索は根の手に「上限内で不詰」を記録する。根の PV 改善はこれを不詰と区別できず、
-  // その手の短い詰みを捨てるので、根の手の情報は探索前へ戻す。
-  const auto root_snapshot = root_moves_.ToSnapshot();
-  const auto restore_root_moves = Defer{[this, &root_snapshot] { root_moves_.Restore(root_snapshot); }};
-  // 手数の上限つき探索は、上限内で詰まない枝の pn/dn と読んだ手数を未解決 entry に残す。手順構築の短縮 probe は
-  // これに導かれて長い証明を返し、受けを縮め損ねる。確定した詰み・不詰だけを残して戻す。
-  SearchCore& core = search_cores_[thread_id];
-  core.BeginTtWriteUndo();
-  const auto rollback_unknown = Defer{[this] { tt_.RollbackWriteUndoUnlessFinal(); }};
-
-  const ExpansionView view = local_expansion.GetView();
-  std::optional<std::pair<ExtMove, tt::SearchResult>> best;
-  MateLen best_len = initial_len;
-  std::uint64_t spent_total = 0;
-  std::uint32_t rounds = 0;
-  // 返却則の読みが尽きていれば、最短はその下界以上である。まず下界の手数で探し、2 手ずつ縮める回を省く。
-  // 見つかればそれより短い証明は探さない。
-  std::optional<MateLen> floor_len;
-  if (root_retsq_floor_ && static_cast<std::uint32_t>(*root_retsq_floor_) + 1 < initial_len.Len()) {
-    floor_len = MateLen{static_cast<std::uint16_t>(*root_retsq_floor_)};
-  }
-  while (best_len >= MateLen{2} && spent_total < budget) {
-    // 子の詰み手数は偶数なので、2 手短い子の証明を root の手数 best_len - 1 以内で探す。
-    const MateLen root_len = floor_len ? *floor_len : MateLen{best_len.Len() - 1};
-    // 下界の手数の探索は予算の半分までにし、見つからなければ残りで 2 手ずつ縮める。
-    const std::uint64_t limit = floor_len ? budget / 2 : budget;
-    if (spent_total >= limit) {
-      floor_len.reset();
-      continue;
-    }
-    std::uint64_t spent = 0;
-    const auto result = core.SearchWithinNodes(n, limit - spent_total, &spent, root_len, /*explore_to_len=*/true);
-    spent_total += spent;
-    ++rounds;
-    if ((!result || result->Pn() != 0) && core.UndoGcStopped() && spent > 0) {
-      // 取消しの区間では GC できないので、区間を閉じて GC し、同じ上限で探索を続ける。
-      tt_.RollbackWriteUndoUnlessFinal();
-      core.BeginTtWriteUndo();
-      continue;
-    }
-    const bool floor_round = floor_len.has_value();
-    floor_len.reset();
-    if (!result || result->Pn() != 0) {
-      if (floor_round) {
-        continue;
-      }
-      break;
-    }
-    std::optional<std::pair<ExtMove, tt::SearchResult>> found;
-    for (std::uint32_t i = 0; i < view.Size(); ++i) {
-      const Move move = view.GetMove(i);
-      if (pv_failed_moves_.count(move) > 0) {
-        continue;
-      }
-      const auto child = tt_.RetrieveAfter<LookupMode::kExactLen>(n, move, root_len).result;
-      if (child.Pn() == 0 && child.GetProvenData().len < best_len &&
-          (!found || child.GetProvenData().len < found->second.GetProvenData().len)) {
-        found.emplace(view.GetExtMove(i), child);
-      }
-    }
-    if (!found) {
-      break;
-    }
-    best = found;
-    best_len = found->second.GetProvenData().len;
-    if (floor_round) {
-      break;
-    }
-  }
-  reporter_->DiagStream() << "pre pv proof: from=" << initial_len << " to=" << best_len
-                          << " root_move=" << (best ? best->first.move : MOVE_NONE) << " rounds=" << rounds
-                          << " budget=" << budget << " pre_nodes=" << spent_total << " nodes=" << monitor_->NodeCount();
-  return best;
-}
-
-void KomoringHeights::SearchShorterRootProofOnYield(Node& n,
-                                                    Move move,
-                                                    std::uint32_t thread_id,
-                                                    LocalExpansion& local_expansion,
-                                                    MateLen constructed_child_len) {
-  if (constructed_child_len < MateLen{2} || monitor_->ShouldStop(thread_id, true)) {
-    return;
-  }
-  yield_proof_searched_ = true;
-  n.UndoMove<kSkipRepetitionJudge>();
-  const auto redo = Defer{[&n, move] { n.DoMove<kSkipRepetitionJudge>(move); }};
-  const auto shorter = SearchShorterRootProof(
-      n, thread_id, local_expansion, constructed_child_len,
-      std::min(monitor_->NodeCount() * kRetSqExhaustedPrePvProofFactor, kReadOffImprovementProofMaxNodes));
-  reporter_->DiagStream() << "pv construction yield: root_move=" << move
-                          << " constructed_child=" << constructed_child_len
-                          << " shorter_root_move=" << (shorter ? shorter->first.move : MOVE_NONE)
-                          << " nodes=" << monitor_->NodeCount();
-}
-
-// 構築の前の探索を常に行うと、探索が縮めた証明の根の手が最初の証明から構築した手順より長くなる回帰がある
-// (short1000 #90、scan112)。総枠で止まった手順だけを、構築の前と同じ予算の探索で比べる。
-bool KomoringHeights::RebuildFromShorterRootProof(Node& n, std::uint32_t thread_id) {
-  if (!deferred_pre_pv_proof_nodes_ || pre_pv_proof_attempted_ || !pv_total_budget_scope_ || !best_child_result_ ||
-      best_child_result_->Pn() != 0 || monitor_->ShouldStop(thread_id, true)) {
-    return false;
-  }
-  auto& core = search_cores_[thread_id];
-  if (!PvWorkBudget::TotalExhausted(core.TotalPvNodes())) {
-    return false;
-  }
-  pre_pv_proof_attempted_ = true;
-  // 尽きた総枠のままでは探索がすぐ止まる。構築し直す手には新しい総枠を使う。
-  pv_total_budget_scope_.reset();
-  const std::uint64_t budget =
-      std::max(*deferred_pre_pv_proof_nodes_ * kRetSqExhaustedPrePvProofFactor, kRebuildShorterProofMinNodes);
-  const auto shorter =
-      SearchShorterRootProof(n, thread_id, core.GetTopExpansion(), best_child_result_->GetProvenData().len, budget);
-  // 同じ根の手を構築し直すと、失敗したときに総枠で止まった手順の表示を上書きする。
-  if (!shorter || shorter->first.move == best_move_.move) {
-    return false;
-  }
-  const Move move = shorter->first.move;
-  reporter_->DiagStream() << "pv rebuild after total budget stop: root_move=" << move
-                          << " expected_child=" << shorter->second.GetProvenData().len;
-  const auto prior_result = *best_child_result_;
-  const auto prior_move = best_move_;
-  const auto prior_quality = pv_quality_;
-  core.MarkPrePvProofShortened();
-  HandleFinalizedChild(n, shorter->first, shorter->second, core.GetTopExpansion(), thread_id);
-  if (best_move_.move == move && pv_failed_moves_.count(move) == 0 && pv_fallback_moves_.count(move) == 0) {
-    return true;
-  }
-  // 構築し直した手順が短くないか、検査済みの手順でなければ、総枠で止まった手順を返す。
-  best_child_result_ = prior_result;
-  best_move_ = prior_move;
-  pv_quality_ = prior_quality;
-  reporter_->SetBestResult(prior_result, false, prior_move.move);
-  return false;
 }
 
 // PV 確定後の状態遷移を順序どおりに保持する。
@@ -1315,8 +959,8 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
     provisional_best = result;
     reporter_->SetBestResult(result, true, move);
   };
-  // 返却則の読みの手順は根の全ての手を返却則で読んだ最短である。同手数の構築の手順は返却則では長いことがある
-  // (short1000 #551 の 6g5f は15手だが返却則では17手)ので、厳密に短いときだけ置き換える。
+  // 返却則の読みの手順は根の全ての手を返却則で読んだ最短である。同手数の構築の手順は返却則では長いことがあるので、
+  // 厳密に短いときだけ置き換える。
   const auto keeps_root_retsq_line = [&](const tt::SearchResult& result) {
     if (!best_child_result_ || best_move_.move != root_retsq_line_move_) {
       return false;
@@ -1350,6 +994,7 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
     if (child_result.Pn() == 0) {
       reporter_->TracePvEvent("pv_candidate_start");
       TimePoint fast_pv_ms = 0;
+      bool reply_has_no_shorter_mate = false;
       if (!option_.enable_final_pv_construction) {
         ++proven_root_move_count_;
         reporter_->DiagStream() << "pv construction skipped: root_move=" << move
@@ -1368,10 +1013,22 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
         update_best_score(child_result, false);
         reporter_->UserStream() << "constructed the mate sequence starting with " << move << ": " << pv_moves.size()
                                 << " plies in " << fast_pv_ms << " ms (fast)";
+      } else if (auto retsq_suffix = root_node_type == NodeType::kAndNode
+                                         ? ReadShorterReplyRetSqLine(n, thread_id, child_result.GetProvenData().len,
+                                                                     &reply_has_no_shorter_mate)
+                                         : std::nullopt) {
+        for (const Move pv_move : *retsq_suffix) {
+          pv_moves.Push(pv_move);
+        }
+        ++proven_root_move_count_;
+        child_result = tt::SearchResult::MakeProven(n.OrHand(), MateLen{pv_moves.size() - 1}, 0);
+        update_best_score(child_result, false);
+        reporter_->UserStream() << "constructed the mate sequence starting with " << move << ": " << pv_moves.size()
+                                << " plies from the exact shortest-mate search";
       } else {
-        // 手順構築(修復・短縮・ConstructPv・fallback)の間は、GC が手順上の証明を消さないようにする。
-        search_cores_[thread_id].SetKeepProvenOnGc(true);
-        const auto restore_gc_policy = Defer{[this, thread_id] { search_cores_[thread_id].SetKeepProvenOnGc(false); }};
+        // 手順構築(修復・短縮・ConstructPv・fallback)の間は、手順上の証明を追い出さないようにする。
+        tt_.SetKeepProven(true);
+        const auto restore_keep_proven = Defer{[this] { tt_.SetKeepProven(false); }};
         const SearchMonitor::PvPhaseScope pv_phase{*monitor_};
         // 短い証明の修復探索も go の時間では打ち切らない。手数が時間と機械の速さで変わらないようにする。
         // 短い証明の修復探索も go の時間では打ち切らない。手数が時間と機械の速さで変わらないようにする。
@@ -1401,20 +1058,7 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
           update_provisional_score(child_result);
         }
         MateLen max_len = child_result.GetProvenData().len;
-        const double hash_rate = tt_.CalculateHashRate();
-        reporter_->UpdateHashRate(hash_rate);
-        if (hash_rate >= kExecuteGcHashRate) {
-          tt_.AdvanceProtectionGeneration();
-          const auto gc_stats = tt_.CollectGarbage(kGcRemovalRatio, n.OrColor(), /*keep_proven=*/true,
-                                                   [this, thread_id] { monitor_->TickBlockingProgress(thread_id); });
-          reporter_->DiagStream() << "pv gc: used_before=" << gc_stats.UsedBefore()
-                                  << " used_after=" << gc_stats.UsedAfter()
-                                  << " target=" << gc_stats.target_removed_entries
-                                  << " removed=" << gc_stats.removed_entries << " deficit=" << gc_stats.RemovalDeficit()
-                                  << " removed_non_final=" << gc_stats.removed_non_final_entries
-                                  << " removed_disproven=" << gc_stats.removed_disproven_entries
-                                  << " removed_proven=" << gc_stats.removed_proven_entries;
-        }
+        reporter_->UpdateHashRate(tt_.CalculateHashRate());
         {
           std::ostringstream os;
           os << "constructing root_move=" << move << " expected_child=" << max_len;
@@ -1423,11 +1067,6 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
         if (!pv_total_budget_scope_) {
           pv_total_budget_scope_.emplace(search_cores_[thread_id].TotalPvNodes(),
                                          search_cores_[thread_id].PvTotalNodeLimit());
-        }
-        // 根の手の子の構築が総枠を使い切ると、根の PV の改善は TT にある別の根の手の短い詰みも読めない。
-        std::optional<PvWorkBudget::TotalReserveScope> root_improvement_reserve;
-        if (root_improvement_follows) {
-          root_improvement_reserve.emplace(PvWorkBudget::TotalLimit() / kRootImprovementTotalReserveDivisor);
         }
         const TimePoint pv_construction_start_time = monitor_->ElapsedMs();
         const std::uint64_t pv_construction_start_nodes = monitor_->NodeCount();
@@ -1486,7 +1125,21 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
             Search::Limits.mate != 0 && option_.node_limit == std::numeric_limits<std::uint64_t>::max();
         flow.request.completed_pv_work_cap = PvWorkCapEnabled(option_);
         flow.request.shared_completed_node_end = &completed_pv_node_end_;
-        flow.request.root_improvement_follows = root_improvement_follows;
+        if (root_improvement_follows) {
+          flow.ReserveForRootImprovement();
+        }
+        if (root_node_type == NodeType::kAndNode && longest_constructed_reply_ && best_child_result_) {
+          // 玉方の根は手数、次に持駒で応手を選ぶ。根の最長と同じ手数で選ばれない応手は、そこまで縮めれば足りる。
+          // 選ばれる応手も、返却則で短い詰みが無いと読み切れていれば、その手数で改善の目標に届けば足りる。
+          const MateLen longest = *longest_constructed_reply_;
+          const auto tied = tt::SearchResult::MakeProven(n.OrHand(), longest, 0);
+          const bool tied_is_selected = root_comparer(MoveResult{tied, ext_move, captured_piece},
+                                                      MoveResult{*best_child_result_, best_move_, best_captured_piece});
+          const bool shorten_below_longest = tied_is_selected && !reply_has_no_shorter_mate;
+          const int enough_len = static_cast<int>(longest.Len()) - (shorten_below_longest ? 2 : 0);
+          flow.request.enough_len = static_cast<std::size_t>(std::max(enough_len, 0));
+          flow.request.enough_len_needs_goal = tied_is_selected && !shorten_below_longest;
+        }
         bool yielded = false;
         if (!option_.enable_root_retsq_line && option_.enable_improvement_proof_without_read && option_.threads == 1 &&
             root_improvement_follows && searched_moves_.empty()) {
@@ -1595,6 +1248,8 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
           pv_fallback_moves_.insert(move);
         }
         if (!pv_constructed && IsPvFailSafeAfterConstructionEnabled(option_)) {
+          // この後の fallback の手と失敗した手は根の PV を改善しないので、取り置いた分も fallback に使う。
+          flow.root_improvement_reserve.reset();
           const bool before_construction = flow.fail_safe_before_construction.has_value();
           auto fail_safe = std::move(flow.fail_safe_before_construction);
           bool fail_safe_valid = before_construction;
@@ -1623,6 +1278,10 @@ void KomoringHeights::HandleFinalizedChild(Node& n,
         if (pv_constructed) {
           ++proven_root_move_count_;
           child_result = tt::SearchResult::MakeProven(n.OrHand(), MateLen{pv_moves.size() - 1}, 0);
+          if (root_node_type == NodeType::kAndNode && !fail_safe_used) {
+            longest_constructed_reply_ =
+                std::max(longest_constructed_reply_.value_or(MateLen::Zero()), child_result.GetProvenData().len);
+          }
           update_best_score(child_result, false);
           reporter_->UserStream() << "constructed the mate sequence starting with " << move << ": " << pv_moves.size()
                                   << " plies in " << monitor_->ElapsedMs() - pv_construction_start_time << " ms"
@@ -1825,6 +1484,7 @@ bool KomoringHeights::ExcludeUnverifiableBestMove(Node& n, std::uint32_t thread_
   --proven_root_move_count_;
   best_child_result_.reset();
   best_move_ = ExtMove{MOVE_NONE, 0};
+  longest_constructed_reply_.reset();
   return true;
 }
 
@@ -1834,7 +1494,8 @@ std::optional<std::size_t> KomoringHeights::OutputFinalResult(Node& n) {
       option_.node_limit > 0 && monitor_ &&
       ((monitor_->StopReason() & kNodeLimit) != 0 || monitor_->NodeCount() >= option_.node_limit);
   const bool finite_mate = Search::Limits.mate != 0 && option_.node_limit != std::numeric_limits<std::uint64_t>::max();
-  if (stopped_by_node_limit && (finite_mate || !root_pv_improvement_started_)) {
+  // 通常の go は、node 上限で止まっても構築済みの手順があれば出力する。
+  if (stopped_by_node_limit && (finite_mate || !best_child_result_ || best_child_result_->Pn() != 0)) {
     std::optional<std::uint32_t> unused;
     const auto terminal = completed_stop_pv_ ? VerifyUsiMatePv(
                                                    n, *completed_stop_pv_, [] { return true; }, &unused)

@@ -33,6 +33,12 @@ std::vector<std::string> SplitMoves(const std::string& moves) {
   return out;
 }
 
+// USI::to_move() は resign などの盤面に適用できない手も返すので、合法手の一覧と照合する。
+Move ToLegalMove(const Position& pos, const std::string& text) {
+  const Move move = USI::to_move(pos, text);
+  return MoveList<LEGAL_ALL>{pos}.contains(move) ? move : MOVE_NONE;
+}
+
 int ToInt(const char* value) {
   return static_cast<int>(std::strtol(value, nullptr, 10));
 }
@@ -387,8 +393,8 @@ int main(int argc, char** argv) {
       Threads.set(0);
       return 3;
     }
-    const auto move = USI::to_move(pos, history[i]);
-    if (move == MOVE_NONE || !MoveList<LEGAL_ALL>{pos}.contains(move)) {
+    const auto move = ToLegalMove(pos, history[i]);
+    if (move == MOVE_NONE) {
       std::cerr << "illegal history move\n";
       Threads.set(0);
       return 3;
@@ -422,7 +428,7 @@ int main(int argc, char** argv) {
         Threads.set(0);
         return 3;
       }
-      const Move move = USI::to_move(pos, text);
+      const Move move = ToLegalMove(pos, text);
       if (move == MOVE_NONE) {
         std::cerr << "illegal PV move\n";
         Threads.set(0);
@@ -472,7 +478,7 @@ int main(int argc, char** argv) {
   std::vector<StateInfo> pv_states(moves.size() + 1);
   if (probe_current) {
     for (std::size_t ply = 0; ply < moves.size(); ++ply) {
-      const Move move = USI::to_move(pos, moves[ply]);
+      const Move move = ToLegalMove(pos, moves[ply]);
       if (move == MOVE_NONE) {
         std::cerr << "illegal_move ply=" << ply << " move=" << moves[ply] << "\n";
         Threads.set(0);
@@ -516,7 +522,7 @@ int main(int argc, char** argv) {
         DumpLegalMoves(pos, show, jsonl, ply);
       }
     }
-    const Move pv_move = USI::to_move(pos, moves[ply]);
+    const Move pv_move = ToLegalMove(pos, moves[ply]);
     if (pv_move == MOVE_NONE) {
       std::cerr << "illegal_pv_move ply=" << ply << " move=" << moves[ply] << "\n";
       Threads.set(0);

@@ -25,6 +25,11 @@
 #include "komori/shogi/typedefs.hpp"
 
 namespace komori::search {
+namespace {
+// 組み直しのやり直しに取り置く、`pv_nodes` の残りに対する割合の逆数。やり直しは先の組み直しが残した証明を使うので、
+// 少ない node 数で終わる。取り置きを増やすと、枠の足りていた組み直しまで切れる。
+constexpr std::uint64_t kReconstructReserveDivisor = 8;
+}  // namespace
 
 void RefineStage::PrepareRefinementSlice(ConstructPvFrame& f, RefinementIteration& it) {
   auto& n = f.n;
@@ -337,6 +342,35 @@ RefinementFlow RefineStage::RunRefinementShortenStage(ConstructPvFrame& f, Refin
   return RefinementFlow::kProceed;
 }
 
+std::optional<MateResolution> RefineStage::ResolveMateWithinBudget(Node& n,
+                                                                   MateLen max_len,
+                                                                   PvConstructionSession& session) {
+  const std::uint64_t start_nodes = core_.Monitor().NodeCount();
+  const std::uint64_t remaining = PvWorkBudget::Remaining(start_nodes);
+  const std::uint64_t node_end = PvWorkBudget::End(start_nodes, remaining - remaining / kReconstructReserveDivisor);
+  std::optional<MateResolution> result;
+  {
+    const auto old_node_end = core_.PvNodeEnd();
+    const auto restore_node_end = Defer([&] { core_.SetPvNodeEnd(old_node_end); });
+    core_.SetPvNodeEnd(old_node_end ? std::min(*old_node_end, node_end) : node_end);
+    result = resolve_.ResolveMate(n, max_len, session);
+  }
+  const std::uint64_t retry_start_nodes = core_.Monitor().NodeCount();
+  if ((result && result->has_witness) || retry_start_nodes < node_end || core_.ShouldStop()) {
+    return result;
+  }
+
+  const auto end_retry = Defer([&] { session.resolve.budget_retry = false; });
+  session.resolve.budget_retry = true;
+  auto retried = resolve_.ResolveMate(n, max_len, session);
+  if (core_.Reporter()) {
+    core_.Reporter()->DiagStream() << "pv construction budget retry: first_nodes=" << retry_start_nodes - start_nodes
+                                   << " nodes=" << core_.Monitor().NodeCount() - retry_start_nodes
+                                   << " witness=" << (retried && retried->has_witness);
+  }
+  return retried ? retried : result;
+}
+
 RefinementFlow RefineStage::ReconstructRefinementRoot(ConstructPvFrame& f, RefinementIteration& it) {
   auto& n = f.n;
   auto& max_len = f.request.max_len;
@@ -411,7 +445,7 @@ RefinementFlow RefineStage::ReconstructRefinementRoot(ConstructPvFrame& f, Refin
                                     selected_root_update->effective_unused == 0 && iteration + 1 == f.iteration_limit;
     next_root_result = strict_reconstruct ? ReconstructStrictDisplay(n, max_len, session, last_successful_pv,
                                                                      strict_display_reconstruct_attempted)
-                                          : resolve_.ResolveMate(n, attempt_max_len, session);
+                                          : ResolveMateWithinBudget(n, attempt_max_len, session);
     // 通常の再構築がshortenの根上界へ届かないときだけ、完成鎖に隠れた短い保護proofを子候補値へ戻して再構築する。
     // 入れ子の子手順構築では行わない。子PVだけが先に縮むと、根のshortenが根の別手へ届かなくなることがある。
     // 根の手を指した後の局面（深さ1）から始まる最上位の手順構築も根として扱う。

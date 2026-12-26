@@ -47,7 +47,7 @@ void SearchInfoReporter::OutputResult(NodeState state,
 }
 
 void SearchInfoReporter::UpdateHashRate() {
-  // PV中の時計依存info出力でTT走査を増やさない。GCが渡す実測snapshotと、PV外の最終更新は維持する。
+  // PV中の時計依存info出力でTT走査を増やさない。明示的に渡された実測値と、PV外の最終更新は維持する。
   if (!PvWorkBudget::Active()) {
     UpdateHashRate(tt_.CalculateHashRate());
   }
@@ -117,6 +117,9 @@ std::vector<Move> SearchInfoReporter::ConstructProgressPv(Move first) const {
   pos.set(root_sfen_, &state, nullptr);
   pos.set_nodes(&nodes);
   Node n{pos, root_node_type_};
+  if (option_.multi_pv > 1) {
+    n.KeepRootMirrorMoves();
+  }
   {
     const MovePicker picker{n};
     if (std::none_of(picker.begin(), picker.end(), [first](const ExtMove& m) { return m.move == first; })) {

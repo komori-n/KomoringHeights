@@ -77,23 +77,6 @@ class OffPvInterpositionProbeWindow {
   const int previous_;
 };
 
-int EndPlyFromRoot(int and_depth, const ResolveCandidate& c) {
-  return and_depth + 1 + static_cast<int>(c.lookup.len.Len());
-}
-
-bool IsFiniteProof(const ResolveCandidate& c) {
-  return c.lookup.pn == 0 && c.lookup.repetition_start >= kMaxDepthFromRoot;
-}
-
-/// AND の全応手の詰みが、祖先から渡された終了手数(根からの半手数)の上限 ancestor_limit_end_ply 以下で終わるか。
-bool AllRepliesEndWithinPly(int and_depth,
-                            const std::vector<ResolveCandidate>& candidates,
-                            int ancestor_limit_end_ply) {
-  return ancestor_limit_end_ply > 0 && std::all_of(candidates.begin(), candidates.end(), [&](const auto& c) {
-           return IsFiniteProof(c) && EndPlyFromRoot(and_depth, c) <= ancestor_limit_end_ply;
-         });
-}
-
 /// AND の先頭の応手を縮めるときに渡す、根からの手数の上限。0 なら最短まで縮める。
 /// 最短まで縮めた他の応手より短くしても、この AND の値は変わらない。先頭が既にそこまで短ければ従来どおり最短まで
 /// 縮める。縮め終えていない応手の手数を使うと、後でその応手が縮んだときに先頭を縮め直す作業が増える。
@@ -117,9 +100,8 @@ bool LongestIsStoppedByAncestorLimit(const std::vector<ResolveCandidate>& candid
   const auto longest = std::max_element(candidates.begin(), candidates.end(), [](const auto& lhs, const auto& rhs) {
     return lhs.lookup.len < rhs.lookup.len;
   });
-  return std::any_of(candidates.begin(), candidates.end(), [&](const auto& c) {
-    return c.shorten_stopped_by_ancestor_limit && c.lookup.len >= longest->lookup.len;
-  });
+  return std::any_of(candidates.begin(), candidates.end(),
+                     [&](const auto& c) { return c.stopped_by_ancestor_limit && c.lookup.len >= longest->lookup.len; });
 }
 
 /// 最長の有効応手の手数 + 1 と、それより長く残りうる証明済みの合駒の添字を返す。
@@ -399,16 +381,14 @@ bool ShortenStage::ReprobeFarLongerProof(ShortenOrLoop& loop, ResolveCandidate& 
       candidate.lookup = *entry;
     }
   }
-  if (proven && candidate.lookup.pn == 0 && candidate.lookup.len <= target && !core_.UndoGcStopped()) {
+  if (proven && candidate.lookup.pn == 0 && candidate.lookup.len <= target) {
     trial.Commit();
     return true;
   }
   trial.Rollback();
   session.stats.shorten_search_calls = saved_shorten_search_calls;
-  if (!core_.UndoGcStopped()) {
-    auto& failed_target = session.shorten.far_longer_reprobe_failures[key];
-    failed_target = std::max(failed_target, static_cast<std::uint16_t>(target.Len()));
-  }
+  auto& failed_target = session.shorten.far_longer_reprobe_failures[key];
+  failed_target = std::max(failed_target, static_cast<std::uint16_t>(target.Len()));
   return false;
 }
 
@@ -532,12 +512,8 @@ void ShortenStage::ExtendRootUnknownProbe(ShortenOrLoop& loop,
   const std::uint64_t start_calls = session.stats.shorten_search_calls;
   const std::uint64_t allocation =
       std::min(PvWorkBudget::Get(PvLimit::kUnknownProbeNodes), PvWorkBudget::Remaining(start_nodes) / (pending + 1));
-  // 呼出回数は局面数の配分と、TTのGC発動線までの空きに収める。目標に届かない読み足しの書込みは戻すので、
-  // GCを起こしてまでTTを埋めない。局面数を数えずGCも起きない文脈で、満杯のTTの走査が伸び続けるのも防ぐ。
-  const auto& table = core_.Tt().GetRegularTable();
-  const std::uint64_t tt_room = static_cast<std::uint64_t>(
-      std::max(0.0, kExecuteGcHashRate - table.CalculateHashRate()) * static_cast<double>(table.Capacity()));
-  std::uint64_t call_allocation = std::min(allocation, tt_room);
+  // 呼出回数は局面数の配分とTTの容量の1/4に収める。小さいTTで読み足しが続くと、手順上の証明まで追い出す。
+  std::uint64_t call_allocation = std::min<std::uint64_t>(allocation, core_.Tt().GetRegularTable().Capacity() / 4);
   if (session.shorten_budget_active) {
     call_allocation = std::min(
         call_allocation,
@@ -756,8 +732,7 @@ void ShortenStage::ShortenOrProvenChild(ShortenOrLoop& loop, ResolveCandidate& c
       recursive_update = ShortenExistingProof(loop, candidate);
     }
     const bool far_failed = far_longer_than_target && candidate.lookup.len > recursive_query_len;
-    // 取消しの区間がGCの延期で止まった失敗は、GCの後に届き得るので記録しない。
-    if (far_failed && !core_.UndoGcStopped()) {
+    if (far_failed) {
       auto& failed_target = session.shorten.far_longer_proof_failures[failure_key];
       failed_target = std::max(failed_target, static_cast<std::uint16_t>(recursive_query_len.Len()));
     }
@@ -1227,7 +1202,7 @@ bool ShortenStage::ShortenCandidate(Node& n,
   }
   if (recursive_update) {
     candidate.lookup.resolved = !child_stopped_by_ancestor_limit;
-    candidate.shorten_stopped_by_ancestor_limit = child_stopped_by_ancestor_limit;
+    candidate.stopped_by_ancestor_limit = child_stopped_by_ancestor_limit;
   } else {
     // 再帰が中断・予算切れで終わった候補は調べ残しとして記録し、`resolved` は立てない。
     candidate.alternatives_incomplete = true;
@@ -1386,9 +1361,6 @@ bool ShortenStage::VerifyNarrowLongestDefense(Node& n,
       // node数による予算・上限を確認前と同じに保つため、確認で数えたnodeを戻す。報告するnode数もその分減る。
       core_.Monitor().ThreadCounter(core_.ThreadId())->fetch_sub(spent_nodes, std::memory_order_relaxed);
       core_.Monitor().AddRolledBack(spent_nodes);
-      // GC の確認の時期も戻す。戻さないと次の確認が戻した node 数だけ遅れ、その間は GC されずに表が埋まり、
-      // 空きのない表の線形探索で1 node あたりの費用が表の容量に比例する。
-      core_.Monitor().RewindNextHashfullCheck(spent_nodes);
       // 外部の停止は条件でないので記録しない。確認自身の上限で打ち切った確認は、そのときの上限を記録する。
       if (!stopped) {
         session.shorten.narrow_defense_failures.Record(

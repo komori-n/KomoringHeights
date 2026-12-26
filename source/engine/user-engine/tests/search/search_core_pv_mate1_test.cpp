@@ -49,12 +49,11 @@ class SearchCorePvMate1Test : public testing::Test {
   SearchCorePvMate1Test()
       : monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                  &stop_,
-                 /*tt_capacity=*/1,
                  /*pv_interval_ms=*/1000,
                  /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(),
                  /*num_threads=*/1},
-        core_{monitor_, tt_, root_moves_, 0, false, false, 1, false} {
+        core_{monitor_, tt_, root_moves_, 0, false, 1, false} {
     tt_.Resize(16);
   }
 
@@ -1000,8 +999,7 @@ TEST_F(SearchCorePvMate1Test, HandlesLiteralMateWhileEvadingCheck) {
 }
 
 TEST_F(SearchCorePvMate1Test, TreatsOnlyRedundantDropsAsOnePlyWhileEvadingCheck) {
-  auto redundant_interposition_core =
-      std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 1, true);
+  auto redundant_interposition_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 1, true);
   ::TestNode n{"3pkp3/3p1p3/5G3/9/4r3R/9/9/9/4K4 b g 1", NodeType::kOrNode};
   ASSERT_TRUE(n->Pos().in_check());
 
@@ -1022,7 +1020,7 @@ TEST_F(SearchCorePvMate1Test, TreatsOnlyRedundantDropsAsOnePlyWhileEvadingCheck)
 }
 
 TEST_F(SearchCorePvMate1Test, RedundantOnePlyBoundIsNotAnAllLegalOnePlyCertificate) {
-  auto redundant_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 1, true);
+  auto redundant_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 1, true);
   ::TestNode n{"3pkp3/3p1p3/5G3/9/4r3R/9/9/9/4K4 b g 1", NodeType::kOrNode};
   const auto before = n->Pos().sfen();
   const auto path = n->GetPathKey();
@@ -1060,12 +1058,11 @@ class SearchCoreGetEvasionTest : public testing::Test {
   SearchCoreGetEvasionTest()
       : monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                  &stop_,
-                 /*tt_capacity=*/1,
                  /*pv_interval_ms=*/1000,
                  /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(),
                  /*num_threads=*/1},
-        core_{monitor_, tt_, root_moves_, 0, false, false, 1, false} {
+        core_{monitor_, tt_, root_moves_, 0, false, 1, false} {
     tt_.Resize(16);
   }
 

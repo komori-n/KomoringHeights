@@ -31,34 +31,6 @@ TEST_F(SearchCorePvFinalizationTest, MissingGuideRecoveryKeepsOuterLengthAndRead
   CheckMissingShortGuideRecovery(63, 1, false);
 }
 
-TEST_F(SearchCorePvFinalizationTest, SingleThreadReplayFrontRunsSharedGcThroughSearchRoleGate) {
-  CheckSharedReplayGcRole(true);
-}
-
-TEST_F(SearchCorePvFinalizationTest, OrdinaryNonGcCoreKeepsSharedTableForItsGcWorker) {
-  CheckSharedReplayGcRole(false);
-}
-
-TEST_F(SearchCorePvFinalizationTest, MainCoreRunsSharedGcOnlyDuringPvConstruction) {
-  CheckSharedGcRole(SharedGcRole::kMainPvConstruction);
-}
-
-TEST_F(SearchCorePvFinalizationTest, MainCoreKeepsSharedTableForItsGcWorkerDuringOrdinarySearch) {
-  CheckSharedGcRole(SharedGcRole::kMainSearch);
-}
-
-TEST_F(SearchCorePvFinalizationTest, ReplayGcAssignmentPreservesMonitorCountersAndCheckSchedule) {
-  CheckReplayGcRoleKeepsMonitorSchedule();
-}
-
-TEST_F(SearchCorePvFinalizationTest, PrivateGcReclaimsAtOwnNodeCadence) {
-  CheckPrivateGc(false);
-}
-
-TEST_F(SearchCorePvFinalizationTest, PrivateGcPressureStopsOnlyThePrivateCore) {
-  CheckPrivateGc(true);
-}
-
 TEST_F(SearchCorePvFinalizationTest, ZeroWorkLimitPreservesUserStopReason) {
   CheckZeroWorkLimitPreservesMonitorStop(true);
 }

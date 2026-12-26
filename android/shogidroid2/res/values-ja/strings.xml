@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="info">このアプリは ShogiDroid2 で使う詰将棋エンジンです。ShogiDroid2 のエンジン選択画面で、KomoringHeights の右にあるコピーボタンを押してください。\n\nhttps://github.com/komori-n/KomoringHeights</string>
+    <string name="license">このアプリは GNU General Public License version 3(GPLv3)で提供する自由ソフトウェアで、無保証です。ライセンスの全文は下にあります。\n\nソースコード: https://github.com/komori-n/KomoringHeights/tree/kh-v%1$s</string>
+</resources>

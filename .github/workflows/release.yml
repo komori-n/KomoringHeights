@@ -1,6 +1,6 @@
 name: release
 
-# build workflow が tag(kh-v*)の push で成功したときだけ、その成果物でGitHub Releaseを作る。
+# build workflow が tag(kh-v*)の push で成功したときだけ、その成果物でGitHub Releaseの下書きを作る。公開はしない。
 # build workflow の push trigger は tag のみなので、event == 'push' は tag 起動と同値。
 # workflow_run.head_branch は tag 起動のとき tag 名になると想定しているが、公式ドキュメントに
 # 明記がないため、refs/tags/ 付きでも扱えるよう "Resolve tag" で正規化する。
@@ -54,7 +54,7 @@ jobs:
         with:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          # pgo-profile の artifact(kh.profdata)は配布物ではないので、build-* だけを取る。
+          # pgo-profile と、未署名の APK(shogidroid2-unsigned-apk)は配布物ではないので、build-* だけを取る。
           pattern: build-*
           path: artifacts
           merge-multiple: true
@@ -74,8 +74,21 @@ jobs:
           python3 script/package_release.py --tag "$TAG" --repository "$REPOSITORY" \
             --artifacts artifacts --out dist --body release-body.md "${brand[@]}"
 
-      # 変更不可リリース(公開後は zip を足せない)でも動くよう、下書きに zip を上げてから公開する。
-      # action は rc(prerelease)を先に公開してから zip を上げるため、draft で止めて次の段で公開する。
+      # 下の action は同じ tag の release があると本文と同名の zip を上書きし、公開済みでも同じなので、先に止める。
+      # 一覧には下書きも出る。取得に失敗したときも、ここで止まる。
+      - name: Refuse to overwrite an existing release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          tags=$(gh release list --repo "$REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -qxF "$TAG" <<< "$tags"; then
+            echo "release $TAG already exists; delete it first if it is still a draft" >&2
+            exit 1
+          fi
+
+      # CI は下書きまでにする。公開すると資産とタグを変えられない(immutable releases)ので、人が確かめて手で公開する。
       - name: Create draft release
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
@@ -85,10 +98,3 @@ jobs:
           body_path: release-body.md
           draft: true
           prerelease: ${{ contains(steps.tag.outputs.name, '-rc.') }}
-
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.tag.outputs.name }}
-          REPOSITORY: ${{ github.repository }}
-        run: gh release edit "$TAG" --repo "$REPOSITORY" --draft=false

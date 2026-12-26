@@ -36,6 +36,7 @@ namespace komori::search {
 
 using PvValidator = std::function<bool(const MovesFromRoot&)>;
 using PvProgressCallback = std::function<void(const MovesFromRoot&)>;
+using PvSeedSource = std::function<MovesFromRoot()>;
 
 /// `SearchCore::ConstructPv` への入力。`max_len` 以外は既定値のまま使える。
 struct PvConstructionRequest {
@@ -53,6 +54,9 @@ struct PvConstructionRequest {
   /// 証明の修復で根が健全になったときに、健全な証明をたどって作った手順 (根の手を除く)。
   /// 初回の ResolveMate が完成手順を作れなかったときに、`fallback_pv` より先に初期の完成 PV として使う。
   const MovesFromRoot* repair_walk_pv{nullptr};
+  /// `repair_walk_pv` をたどり直した手順を返す。時間がかかるので、`repair_walk_pv` から証明つきの手順を組めず、
+  /// 手順のまま初期の完成 PV として使うときにだけ呼ぶ。
+  PvSeedSource rewalk_repair_pv{};
   /// 構築の前に、通常TT の証明で合駒を取って戻る長い迂回を専有の空 TT で解き直す。根の初回の構築だけが true にする。
   bool resolve_interposition_detours{false};
   /// 根の改善で子の証明を短縮し直さない根の手。1回目の構築が `refinement_settled` で収束した手を渡す。
@@ -61,6 +65,11 @@ struct PvConstructionRequest {
   bool root_improvement_follows{false};
   /// 0 でなければ、完成 PV を得た後の改善反復の境目で node 数がこの値に届いたら構築を譲って終える。
   std::uint64_t yield_node_end{0};
+  /// 0 でなければ、改善反復の境目で完成 PV (根の手を除く) の手数がこの値以下なら改善を終える。
+  /// 玉方の根で、縮めても根の手数も選ぶ手も変わらない応手の構築に使う。
+  std::size_t enough_len{0};
+  /// `enough_len` で終える手順を、駒余りの無い厳密な詰みで終わる検証済みの手順に限る。
+  bool enough_len_needs_goal{false};
 };
 
 /// `SearchCore::ConstructPv` の追加出力先。nullptr の項目は受け取らない。

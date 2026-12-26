@@ -320,6 +320,8 @@ struct MateResolution {
   PvNodePtr<const PvWitnessNode> witness;
   bool has_witness{false};
   std::shared_ptr<const PvRepairScope> repair_scope{};
+  /// 祖先の AND の値に足りる手数で止めた値。最短とは限らず、witness も無い。
+  bool stopped_by_ancestor_limit{false};
 };
 
 /// 通常ResolveMateの正確な選択R。H/receipt/完成鎖とは別型で、線形PVやTT数値から生成しない。

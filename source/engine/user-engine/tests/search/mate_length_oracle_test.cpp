@@ -70,13 +70,13 @@ struct ResultOutput : EngineOutputInterface {
   void SetMateSearch(bool) override {}
 };
 
-// KH の通常の go mate で得た手順の手数。詰みを証明できなければ -1。
-int KhPlies(const char* sfen) {
+// KH の go mate infinite で得た手順の手数。詰みを証明できなければ -1。
+// 時計の期限で手順構築が切れると負荷で手数が変わるので、期限を無くし node・work 上限だけで打ち切る。
+// `root_retsq_line` が false なら、証明直後の返却則の読みを使わずに構築した手順の手数を返す。
+int KhPlies(const char* sfen, bool root_retsq_line = true) {
   const auto saved = Search::Limits;
   Search::Limits = Search::LimitsType{};
-  Search::Limits.mate = 10000;
-  // go と同じく探索ごとに時計を戻す。戻さないと、手順構築の期限に前の問題の時間が入る。
-  Time.reset();
+  Search::Limits.mate = INT32_MAX;
   Position pos;
   StateInfo state_info;
   auto& nodes = ResetSearchNodes();
@@ -92,6 +92,7 @@ int KhPlies(const char* sfen) {
     return -1;
   }
   EngineOption option = *parsed;
+  option.enable_root_retsq_line = root_retsq_line;
   KomoringHeights engine;
   engine.Init(option);
   ResultOutput output;
@@ -176,22 +177,23 @@ TEST(MateLengthOracle, ReconstructedLineMatchesMemoPlies) {
   EXPECT_EQ(static_cast<int>(line.size()), plies);
 }
 
-// 捕獲後の局面の TT 手数が正確でも、捕獲に依存する打合(飛の横利きを角が遮る合駒など)を有効合へ戻す。
-// メモ定義は R*3e から4手である。
-TEST(MateLengthOracle, CaptureDependentDropsReturnToMemoPlies) {
+// R*3e は取った飛で詰みが縮むので、メモ定義では有効合で4手になる。返却則では、空中の合は取って駒を持ったまま
+// max(M, A)=2 手以内に詰めば無駄合なので、1g1f からの2手である。
+TEST(MateLengthOracle, AirDropShortenedByCapturedPieceIsFutile) {
   constexpr const char* kSfen = "9/9/9/5B3/R8/9/8k/6S2/7LP w r 1";
   EXPECT_EQ(OraclePlies(kSfen, 6), 4);
-  EXPECT_EQ(KhPlies(kSfen), 4);
+  EXPECT_EQ(KhPlies(kSfen), 2);
+  EXPECT_EQ(KhPlies(kSfen, /*root_retsq_line=*/false), 2);
 }
 
-// S*2c 2e2c の後は T(P)=T(P返却)=6 で、S*2c は無効合かつ無駄合(L=6 <= M+2=6)である。最短の続きは捕獲を含まず
-// T(P) > L(d)-2 なので、T(P) を L(d)-2 手で打ち切ると S*2c を有効合と誤り6手になる。KH は根の打合を
-// 捕獲後の詰みを地平まで探すメモ定義の判定に回し、4手を返す。
+// S*2c 2e2c の後は T(P)=T(P返却)=6 で、S*2c はメモ定義では無効合かつ無駄合(L=6 <= M+2=6)である。最短の続きは
+// 捕獲を含まず T(P) > L(d)-2 なので、T(P) を L(d)-2 手で打ち切ると S*2c を有効合と誤り6手になる。
+// KH の返却則では、空中の合 S*2c を取って駒を持ったまま max(M, A)=4 手以内に詰まないので、S*2c を残して6手になる。
 TEST(MateLengthOracle, InvalidDropWhoseCaptureIsNotOnShortestLine) {
   constexpr const char* kSfen = "7k1/9/9/6R2/5LRL1/9/9/9/9 w SSsb 1";
   EXPECT_EQ(OraclePlies(kSfen, 8), 6);
   EXPECT_EQ(OraclePliesWithCaptureMateHorizon(kSfen, 15), 4);
-  EXPECT_EQ(KhPlies(kSfen), 4);
+  EXPECT_EQ(KhPlies(kSfen, /*root_retsq_line=*/false), 6);
 }
 
 // B*1d 1i1d の後は T(P)=8、角を返すと T(P返却)=10 で、B*1d は有効合(L=10)である。
@@ -200,7 +202,7 @@ TEST(MateLengthOracle, InvalidDropWhoseCaptureIsNotOnShortestLine) {
 TEST(MateLengthOracle, RootFilterKeepsMemoValidAdjacentDrop) {
   constexpr const char* kSfen = "9/5P1l1/5+R1Pk/9/9/5s1S1/9/9/8R w Sbp 1";
   EXPECT_EQ(OraclePlies(kSfen, 12), 10);
-  EXPECT_EQ(KhPlies(kSfen), 10);
+  EXPECT_EQ(KhPlies(kSfen, /*root_retsq_line=*/false), 10);
 }
 
 // short1000 #768(メモ定義7手、airsqv 9手)。KH は airsqv に従い、1e の有効合を同じ升の無効合の手数へそろえて
@@ -221,6 +223,16 @@ TEST(MateLengthOracle, ReturnRuleExamples) {
   EXPECT_EQ(OracleProvenPlies("9/9/9/4+R+s3/4+L4/4Bk3/9/9/4+B4 b r4g3s4n3l18p 1", 13, 13), 11);
   EXPECT_EQ(OracleProvenPlies("8+R/7sG/4+B4/8k/9/6R2/9/9/9 b b3g3s4n4l18p 1", 9, 9), 7);
   EXPECT_EQ(OracleProvenPlies("9/9/3B5/9/9/9/7G1/3R2+P2/8k b rb3g4s4n4l17p 1", 9, 9), 7);
+  g_rule = saved;
+}
+
+// v6 unsound rank 4834。空中の合を取って B 手以内に詰めば L <= B + 2 なので、捕獲の問いの前に L == cap + 2
+// を証明しない。
+// 先に証明すると、合を取るたびに攻方の持駒が増えた局面で同じ証明が入れ子になり、11手を読み切るのに5,500万読みを超える。
+TEST(MateLengthOracle, ReturnRuleAsksCaptureMateBeforeProvingAirDropLength) {
+  const Rule saved = g_rule;
+  g_rule = Rule::kRetSq;
+  EXPECT_EQ(OracleProvenPlies("9/5G3/+R5Bgk/8g/8S/9/6N2/9/9 b rbg3s3n4l18p 1", 11, 13), 11);
   g_rule = saved;
 }
 

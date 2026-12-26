@@ -61,8 +61,6 @@ class PvTtStore {
   PvTtStore& operator=(PvTtStore&&) = delete;
   virtual ~PvTtStore() = default;
 
-  virtual void MaybeCollectGarbage(const Node& n) = 0;
-
   CertifiedRepairState& CertifiedRepair() { return certified_repair_state_; }
   const CertifiedRepairState& CertifiedRepair() const { return certified_repair_state_; }
   std::function<bool()>& CertifiedSeedRecompareConsume() { return certified_seed_recompare_consume_; }
@@ -176,7 +174,6 @@ class PvCorePort : public PvTtStore {
   SearchInfoReporter* Reporter() const { return reporter_; }
   bool RedundantInterpositionEnabled() const { return enable_pv_redundant_interposition_; }
 
-  bool DiagnosticOutputEnabled() const { return reporter_ && reporter_->DiagnosticOutputEnabled(); }
   /// reporter が無いときは何も出力しない。
   DiagMessageStream DiagStream() const {
     return reporter_ ? reporter_->DiagStream() : DiagMessageStream{nullptr, SearchState{}};
@@ -193,6 +190,8 @@ class PvCorePort : public PvTtStore {
   /// `mark` 以後の書込みを残し、`mark` へ戻す必要が無くなったことを伝える。記録の重なりを減らす。
   void CommitTtWriteUndoTo(const tt::TranspositionTable::WriteUndoMark& mark) { tt_.CommitWriteUndoTo(mark); }
   std::size_t TtWriteUndoRecords() const { return tt_.WriteUndoRecords(); }
+  /// 以後の通常 TT の書込みを取り消せるよう記録する。他 thread が書き込まない区間だけで使う。
+  void BeginTtWriteUndo() { tt_.BeginWriteUndo(); }
   std::uint64_t TtWriteUndoBytes() const { return tt_.WriteUndoBytes(); }
   /// 停止の判定から次の判定までに積む取消しの記録の件数の上限。探索は展開 1 回の子の参照（合法手の最大 593）と、
   /// 停止してから戻る間の深さの上限（`kMaxDepthFromRoot`）ぶんの結果の書込みを積む。
@@ -205,12 +204,10 @@ class PvCorePort : public PvTtStore {
   std::uint64_t TotalPvNodes() const { return monitor_.NodeCount() + monitor_.RolledBackCount(); }
 
   // probe が専有の探索本体へ渡す上限と状態
-  void SetPvNodeEnd(std::uint64_t node_end) { pv_node_end_ = node_end; }
+  void SetPvNodeEnd(std::optional<std::uint64_t> node_end) { pv_node_end_ = node_end; }
   std::optional<std::uint64_t> PvNodeEnd() const { return pv_node_end_; }
   void SetIsolatedSeedSource(const CertifiedRepairState* source) { isolated_seeds_.source = source; }
   std::uint64_t IsolatedSeedHits() const { return isolated_seeds_.hits; }
-  void SetPrivateGcNextNodes(std::uint64_t nodes) { private_gc_next_nodes_ = nodes; }
-  bool PrivateGcPressureStopped() const { return private_gc_pressure_stop_; }
   void SetOptionalPvRefinementMaxLen(MateLen max_len) { optional_pv_refinement_max_len_ = max_len; }
   const std::optional<MateLen>& OptionalPvRefinementMaxLen() const { return optional_pv_refinement_max_len_; }
   // 改善反復の段と停止の判定が共有する状態
@@ -224,8 +221,6 @@ class PvCorePort : public PvTtStore {
   virtual bool ShouldStopShared() = 0;
   virtual std::uint64_t PvTotalNodeLimit() const = 0;
   virtual std::uint64_t RemainingPvWork() const = 0;
-  virtual bool UndoGcStopped() const = 0;
-  virtual void BeginTtWriteUndo() = 0;
 
   // 局面の展開
   virtual LocalExpansion& PushExactLenExpansion(Node& n, VisitState visit_state, MateLen len) = 0;
@@ -251,7 +246,9 @@ class PvCorePort : public PvTtStore {
                                             SearchThresholds thresholds,
                                             PvConstructionSession& session,
                                             std::uint64_t node_limit) = 0;
-  virtual memo_exact::ExactSolver MakeMemoExactSolver(std::uint64_t read_limit, memo_exact::Rule rule) = 0;
+  virtual memo_exact::ExactSolver MakeMemoExactSolver(std::uint64_t read_limit) = 0;
+  /// 根の最初の返却則の読みが、十分に読んでも決まらずに終わったか。
+  virtual bool FirstRootReadUndecided() const = 0;
   /// 専有の TT `tt` で読む、設定を引き継いだ別の探索本体を作る。
   virtual std::unique_ptr<PvCorePort> MakePrivateCore(tt::TranspositionTable& tt, RootMoves& root_moves) const = 0;
 
@@ -318,8 +315,7 @@ class PvCorePort : public PvTtStore {
   virtual std::unique_ptr<PvCorePort> MakeProbeCore(tt::TranspositionTable& tt,
                                                     RootMoves& root_moves,
                                                     std::uint32_t thread_id,
-                                                    bool is_gc_thread,
-                                                    bool enable_pv_redundant_interposition) const = 0;
+                                                    bool enable_pv_redundant_interposition) = 0;
   virtual tt::SearchResult SearchIsolatedProbe(Node& n,
                                                SearchThresholds thresholds,
                                                MateLen len,
@@ -357,9 +353,6 @@ class PvCorePort : public PvTtStore {
   // 手順構築の開始時に診断設定から作る。入れ子の探索本体には親の値をコピーする。
   PvEnv pv_env_;
   std::optional<std::uint64_t> pv_node_end_;
-  // 専有TTだけの決定論的GC。共有monitorの保存GC状態は変更しない。
-  std::optional<std::uint64_t> private_gc_next_nodes_;
-  bool private_gc_pressure_stop_{false};
   // 専有refinementだけの取得ヒント。達成した線形手順は後続の全H/R readerで再認証する。
   std::optional<MateLen> optional_pv_refinement_max_len_;
   // 専有探索だけで有効。保持根は呼出中不変で、context/手数の照合後だけ使う。

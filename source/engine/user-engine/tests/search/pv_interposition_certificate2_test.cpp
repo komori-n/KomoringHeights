@@ -1,6 +1,7 @@
 #include "komori/search/pv/certificate/interposition_certificate.hpp"
 #include "komori/search/pv/certificate/proof_certificate_reader.hpp"
 #include "komori/search/pv/certificate/selection_compare.hpp"
+#include "komori/search/pv/memo_exact_solver.hpp"
 #include "search/pv_interposition_certificate_fixture.hpp"
 
 namespace komori::search {
@@ -1075,21 +1076,222 @@ TEST_F(PvShortInterpositionCertificateTest, FixedBaselineKeepsUnknownAndRecomput
   EXPECT_FALSE(batch.candidates[0].removed);
 }
 
-TEST(PvRuleSupportSelectionTest, FixedBaselineRetainsMoveInterpositionsAndStaticInvalidAboveMargin) {
+// 返却則6手の局面と2手の局面。前者の G*2d は取った駒を返した局面が6手で、基準4手を超える。
+TEST_F(PvInterpositionCertificateTest, RuleUpperKeepsDropsWhoseReturnedMateExceedsBaseline) {
+  struct Case {
+    const char* sfen;
+    MateLen actual_cap;
+    MateLen rule_upper;
+  };
+  for (const auto& [sfen, actual_cap, rule_upper] :
+       {Case{"7nl/9/5+P1n1/6R1k/7Pp/5RPL1/nns2L1p1/sss6/bb7 w L4g13p 1", MateLen{6}, MateLen{6}},
+        Case{"9/7gl/7n1/6R1k/7Pp/7p1/nn1g4N/ssss5/rbbg5 w G3l15p 1", MateLen{4}, MateLen{2}}}) {
+    SCOPED_TRACE(sfen);
+    TestNode n{sfen, NodeType::kAndNode};
+    n.Pos().set_nodes(&nodes_);
+    CertifiedRepairProbe actual_probe;
+    const auto actual =
+        core_.Certified().ReadFinitePvVirtualProof(*n, actual_cap, kAlwaysTrue, 5000, 2000000, 50000, actual_probe);
+    ASSERT_TRUE(actual);
+    const PvVirtualProofProvider provider = [&](Node& native, Move drop, Move capture, const auto& completed,
+                                                MateLen cap) -> std::optional<PvVirtualCaptureEvidence> {
+      PvNodePtr<const PvProofCertificateNode> native_proof = completed;
+      CertifiedRepairProbe native_probe, adjusted_probe;
+      if (!native_proof) {
+        const auto proof =
+            core_.Certified().ReadFinitePvVirtualProof(native, cap, kAlwaysTrue, 2000, 500000, 50000, native_probe);
+        if (!proof) {
+          return std::nullopt;
+        }
+        native_proof = proof->root;
+      }
+      const auto restore_hand = StealHandScoped(native, move_dropped_piece(drop));
+      const auto adjusted =
+          core_.Certified().ReadFinitePvVirtualProof(native, cap, kAlwaysTrue, 2000, 500000, 50000, adjusted_probe);
+      if (!adjusted) {
+        return std::nullopt;
+      }
+      return PvVirtualCaptureEvidence{capture, native_proof, adjusted->root, adjusted->root->Update().len};
+    };
+    PvRuleCompositionCoverage coverage;
+    PvInterpositionVerificationStatus status;
+    const auto rule = ReadComposedPvRuleProof(*n, actual->root, kAlwaysTrue, coverage, status, 200000, provider);
+    ASSERT_TRUE(rule) << status.reason;
+    EXPECT_EQ(coverage.missing_virtual, 0U);
+    EXPECT_EQ(rule->rule_upper, rule_upper);
+    EXPECT_EQ(VerifyPvRuleProof(*n, rule, kAlwaysTrue), std::optional{rule_upper});
+  }
+}
+
+// 返却則8手の局面。1d1c は最短4手だが、4c3b を選ばない6手の完成証明もある。6手を基準とみなすと、返却局面が6手の
+// L*2d まで除いて6手を認証する。
+TEST_F(PvInterpositionCertificateTest, RuleUpperIsNotShortenedByLooseBaselineProof) {
+  TestNode n{"8+P/9/5+P1n1/6R1k/7Pp/5RPp1/gn1g1L2N/bsss5/gbsg5 w Ll12p 1", NodeType::kAndNode};
+  n.Pos().set_nodes(&nodes_);
+  std::string loose_sfen;
+  Move loose_move = MOVE_NONE;
+  {
+    const auto escape = n->DoMoveScoped(USI::to_move(n.Pos(), "1d1c"));
+    const auto check = n->DoMoveScoped(USI::to_move(n.Pos(), "L*1d"));
+    const auto reply = n->DoMoveScoped(USI::to_move(n.Pos(), "1c2b"));
+    loose_sfen = n.Pos().sfen();
+    loose_move = USI::to_move(n.Pos(), "1a2a");
+  }
+  for (const bool loose : {false, true}) {
+    SCOPED_TRACE(loose);
+    const auto guide = [&](const Node& current) -> std::optional<Move> {
+      if (loose && current.Pos().sfen() == loose_sfen) {
+        return loose_move;
+      }
+      TestNode copy{current.Pos().sfen(), NodeType::kOrNode};
+      copy.Pos().set_nodes(&nodes_);
+      memo_exact::ExactSolver solver{100000, memo_exact::ExactSolver::Clock::time_point::max()};
+      const int len = solver.Shortest(*copy, 7);
+      return len > 0 ? std::optional{solver.MovesWithin(*copy, len).front()} : std::nullopt;
+    };
+    const auto read = [&](Node& node) { return ReadBoundedPvProofCertificate(node, MateLen{8}, guide, kAlwaysTrue); };
+    const auto actual = read(*n);
+    ASSERT_TRUE(actual);
+    const PvVirtualProofProvider provider = [&](Node& native, Move drop, Move capture, const auto& completed,
+                                                MateLen) -> std::optional<PvVirtualCaptureEvidence> {
+      const auto restore_hand = StealHandScoped(native, move_dropped_piece(drop));
+      const auto adjusted = read(native);
+      return completed && adjusted ? std::optional{PvVirtualCaptureEvidence{capture, completed, adjusted->root,
+                                                                            adjusted->root->Update().len}}
+                                   : std::nullopt;
+    };
+    PvRuleCompositionCoverage coverage;
+    PvInterpositionVerificationStatus status;
+    const auto rule = ReadComposedPvRuleProof(*n, actual->root, kAlwaysTrue, coverage, status, 200000, provider);
+    ASSERT_TRUE(rule) << status.reason;
+    ASSERT_TRUE(rule->batch);
+    EXPECT_EQ(coverage.missing_virtual, 0U);
+    EXPECT_EQ(rule->batch->valid_len, loose ? MateLen{6} : MateLen{4});
+    EXPECT_EQ(rule->rule_upper, MateLen{8});
+    EXPECT_EQ(VerifyPvRuleProof(*n, rule, kAlwaysTrue), std::optional{MateLen{8}});
+
+    // 基準が6手に達すると偽った証拠は、合成の数値がそろっていても検証器が拒否する。
+    auto forged = std::make_shared<PvRuleProofNode>(*rule);
+    forged->batch->accepted_baseline = MateLen{6};
+    detail::ComposeInterpositionBatch(*forged->batch);
+    forged->rule_upper = forged->batch->rule_upper;
+    EXPECT_EQ(forged->rule_upper, loose ? MateLen{6} : MateLen{8});
+    EXPECT_EQ(VerifyPvRuleProof(*n, forged, kAlwaysTrue, &status).has_value(), !loose);
+    if (loose) {
+      EXPECT_STREQ(status.reason, "unconfirmed_rule_upper");
+    }
+  }
+}
+
+// 返却則が無駄合にするのは打合だけである。応手が移動合だけでも、無駄合の打合が混ざっても、移動合を残した2手を認証する。
+TEST_F(PvInterpositionCertificateTest, RuleUpperKeepsMoveInterpositionsWithoutOtherValidReplies) {
+  for (const char* sfen : {"4+B4/8k/9/7+R1/6r2/8+R/9/9/9 w N 15",
+                           "lnk4+Rl/1rg1GbS2/6n2/p2Sppp1p/8b/P1p1P1P2/1+p1S1P2P/2G1G1S2/LN1K3NL w P5p 78"}) {
+    SCOPED_TRACE(sfen);
+    TestNode n{sfen, NodeType::kAndNode};
+    n.Pos().set_nodes(&nodes_);
+    memo_exact::ExactSolver solver{100000, memo_exact::ExactSolver::Clock::time_point::max()};
+    EXPECT_FALSE(solver.Within(*n, 0).ok);
+    EXPECT_FALSE(solver.Exhausted());
+
+    CertifiedRepairProbe actual_probe;
+    const auto actual =
+        core_.Certified().ReadFinitePvVirtualProof(*n, MateLen{10}, kAlwaysTrue, 5000, 2000000, 50000, actual_probe);
+    ASSERT_TRUE(actual);
+    const PvVirtualProofProvider provider = [&](Node& native, Move drop, Move capture, const auto& completed,
+                                                MateLen cap) -> std::optional<PvVirtualCaptureEvidence> {
+      const auto restore_hand = StealHandScoped(native, move_dropped_piece(drop));
+      CertifiedRepairProbe adjusted_probe;
+      const auto adjusted =
+          core_.Certified().ReadFinitePvVirtualProof(native, cap, kAlwaysTrue, 2000, 500000, 50000, adjusted_probe);
+      return completed && adjusted ? std::optional{PvVirtualCaptureEvidence{capture, completed, adjusted->root,
+                                                                            adjusted->root->Update().len}}
+                                   : std::nullopt;
+    };
+    PvRuleCompositionCoverage coverage;
+    PvInterpositionVerificationStatus status;
+    const auto rule = ReadComposedPvRuleProof(*n, actual->root, kAlwaysTrue, coverage, status, 200000, provider);
+    ASSERT_TRUE(rule) << status.reason;
+    ASSERT_TRUE(rule->batch);
+    EXPECT_EQ(coverage.missing_virtual, 0U);
+    EXPECT_EQ(rule->rule_upper, MateLen{2});
+    EXPECT_EQ(VerifyPvRuleProof(*n, rule, kAlwaysTrue), std::optional{MateLen{2}});
+
+    // 移動合を無効とした証拠は、合成の数値がそろっていても検証器が拒否する。
+    auto forged = std::make_shared<PvRuleProofNode>(*rule);
+    for (auto& row : forged->batch->candidates) {
+      row.invalid = row.invalid || !is_drop(row.move);
+      row.removed = true;
+    }
+    forged->batch->valid_len = MateLen::Zero();
+    forged->batch->baseline_move = MOVE_NONE;
+    forged->batch->baseline_proof.reset();
+    forged->batch->rule_upper = MateLen::Zero();
+    forged->rule_upper = MateLen::Zero();
+    EXPECT_FALSE(VerifyPvRuleProof(*n, forged, kAlwaysTrue, &status));
+  }
+}
+
+// 基準の上界6手に対し、玉の隣の金は返却局面が4手、空中の銀は取った後が6手。どちらも上界だけでは除かない。
+TEST(PvRuleSupportSelectionTest, ConfirmedCompositionRemovesOnlyWhatTheReadConfirms) {
+  const auto native = [](std::uint32_t len) {
+    auto proof = std::make_shared<PvProofCertificateNode>();
+    MutatePvCompletedUpdateForTest(*proof, [&](auto& value) { value.len = MateLen{len}; });
+    return proof;
+  };
+  auto batch = MakeSupportSelectionDraft();
+  batch.candidates[0].child_rule_upper = MateLen{5};
+  auto& gold = batch.candidates[1];
+  gold.child_rule_upper = MateLen{7};
+  gold.virtual_capture = PvVirtualCaptureEvidence{make_move(SQ_51, SQ_52, B_ROOK), native(4), native(4), MateLen{4}};
+  auto& silver = batch.candidates[2];
+  silver.move = make_move_drop(SILVER, SQ_53, WHITE);
+  silver.distance = 2;
+  silver.child_rule_upper = MateLen{9};
+  silver.far_capture = PvVirtualCaptureEvidence{make_move(SQ_54, SQ_53, B_ROOK), native(6), nullptr, MateLen::Zero()};
+
+  std::vector<MateLen> asked;
+  const auto compose = [&](MateLen shortest_confirmed) {
+    asked.clear();
+    detail::ComposeConfirmedInterpositionBatch(batch, [&](MateLen upper) {
+      asked.push_back(upper);
+      return upper >= shortest_confirmed;
+    });
+  };
+  compose(MateLen{6});
+  EXPECT_TRUE(gold.removed);
+  EXPECT_TRUE(silver.removed);
+  EXPECT_EQ(batch.rule_upper, MateLen{6});
+  EXPECT_EQ(asked, std::vector{MateLen{6}});
+
+  // 銀を残すと上界は10手のままなので、金を除くのに読みは要らない。
+  compose(MateLen{8});
+  EXPECT_TRUE(gold.removed);
+  EXPECT_FALSE(silver.removed);
+  EXPECT_EQ(batch.rule_upper, MateLen{10});
+  EXPECT_EQ(asked, std::vector{MateLen{6}});
+
+  silver.child_rule_upper = MateLen{5};
+  compose(MateLen{8});  // 金だけが上界を決める。
+  EXPECT_FALSE(gold.removed);
+  EXPECT_FALSE(silver.removed);
+  EXPECT_EQ(batch.rule_upper, MateLen{8});
+}
+
+TEST(PvRuleSupportSelectionTest, FixedBaselineCountsMoveInterpositions) {
   auto batch = MakeSupportSelectionDraft();
   batch.rule_version = 2;
   auto& row = batch.candidates[1];
   row.distance = 3;
   row.child_rule_upper = MateLen{5};
   detail::ComposeInterpositionBatch(batch);
-  EXPECT_TRUE(row.invalid_drop);
+  EXPECT_TRUE(row.invalid);
   EXPECT_FALSE(row.removed);
   row.move = make_move(SQ_53, SQ_52, W_GOLD);
-  row.valid_move_interposition = false;
   detail::ComposeInterpositionBatch(batch);
   EXPECT_FALSE(row.invalid);
   EXPECT_FALSE(row.removed);
-  EXPECT_EQ(batch.valid_len, MateLen{2});
+  EXPECT_EQ(batch.valid_len, MateLen{6});
 }
 
 TEST(PvFixedBaselineProofTest, PartialVirtualComparisonProducesVerifiedRuleWithKeptChildren) {

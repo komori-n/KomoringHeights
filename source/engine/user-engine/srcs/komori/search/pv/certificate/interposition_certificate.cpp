@@ -10,11 +10,23 @@
 #include <utility>
 #include <vector>
 
+#include "komori/search/pv/memo_exact_solver.hpp"
 #include "komori/search/pv/resolve/resolve_mate_candidates.hpp"
 #include "komori/search/pv/resolve/resolve_mate_lookup.hpp"
 #include "komori/search/pv/types/witness_helpers.hpp"
 
 namespace komori::search {
+namespace {
+/// 1回の確認の読みの上限。確かめるRの大半は4手と6手で、数百読みで決まる。
+constexpr std::uint64_t kReturnRuleConfirmReadLimit = 4096;
+}  // namespace
+
+bool detail::ConfirmsReturnRuleUpper(Node& n, MateLen cap) {
+  memo_exact::ExactSolver solver{kReturnRuleConfirmReadLimit, memo_exact::ExactSolver::Clock::time_point::max()};
+  const bool within = solver.Within(n, static_cast<int>(cap.Len())).ok;
+  // 入れ子を打ち切った読みは、詰みでも返却局面の値が決まっていないことがある。
+  return within && !solver.Exhausted() && solver.Cutoffs() == 0;
+}
 
 std::optional<MateResolution> ComposePvRuleProjection(
     const Node& n,

@@ -162,7 +162,8 @@ MateLen ValidReplyLen(const ResolveCandidate& candidate) {
 
 MateLen RedundancyValidLen(const std::vector<ResolveCandidate>& candidates) {
   for (const ResolveCandidate& candidate : candidates) {
-    if (candidate.lookup.pn == 0 && !candidate.invalid_interposition) {
+    // 返却則の基準 M は空中の合を数えない。数えると値を決める玉の隣の有効合を除く。
+    if (candidate.lookup.pn == 0 && !candidate.invalid_interposition && !candidate.air_drop) {
       return ValidReplyLen(candidate);
     }
   }
@@ -177,6 +178,22 @@ MateLen RedundancyAirValidLen(const std::vector<ResolveCandidate>& candidates, M
     }
   }
   return air_valid_len;
+}
+
+bool LongRepliesRemovedOnlyByAdjacentDrops(const std::vector<ResolveCandidate>& candidates, MateLen min_len) {
+  const MateLen valid_len = RedundancyValidLen(candidates);
+  const MateLen air_valid_len = RedundancyAirValidLen(candidates, valid_len);
+  bool removed_only_by_adjacent = false;
+  for (const ResolveCandidate& candidate : candidates) {
+    if (candidate.lookup.pn != 0 || candidate.lookup.len < min_len || IsRedundantInterposition(candidate, valid_len)) {
+      continue;
+    }
+    if (!candidate.air_drop || !IsRedundantInterposition(candidate, air_valid_len)) {
+      return false;
+    }
+    removed_only_by_adjacent = true;
+  }
+  return removed_only_by_adjacent;
 }
 
 RedundantInterpositionRemovalResult RemoveRedundantInterpositions(std::vector<ResolveCandidate>& candidates,
@@ -203,13 +220,73 @@ RedundantInterpositionRemovalResult RemoveRedundantInterpositions(std::vector<Re
       continue;
     }
 
-    if (candidate.invalid_drop) {
-      result.invalid_drop_removed = true;
-    }
+    result.invalid_drop_removed = true;
   }
   // output は candidates の走査位置なので ptrdiff_t の範囲内である。
   candidates.erase(candidates.begin() + static_cast<std::ptrdiff_t>(output), candidates.end());
   return result;
+}
+
+int EndPlyFromRoot(int parent_depth, const ResolveCandidate& candidate) {
+  return parent_depth + 1 + static_cast<int>(candidate.lookup.len.Len());
+}
+
+bool IsFiniteProof(const ResolveCandidate& candidate) {
+  return candidate.lookup.pn == 0 && candidate.lookup.repetition_start >= kMaxDepthFromRoot;
+}
+
+bool AllRepliesEndWithinPly(int and_depth,
+                            const std::vector<ResolveCandidate>& candidates,
+                            int ancestor_limit_end_ply) {
+  return ancestor_limit_end_ply > 0 && std::all_of(candidates.begin(), candidates.end(), [&](const auto& c) {
+           return IsFiniteProof(c) && EndPlyFromRoot(and_depth, c) <= ancestor_limit_end_ply;
+         });
+}
+
+int KeptRepliesLimitEndPly(int and_depth,
+                           const std::vector<ResolveCandidate>& all,
+                           const std::vector<ResolveCandidate>& kept,
+                           int ancestor_limit_end_ply) {
+  if (ancestor_limit_end_ply <= 0) {
+    return 0;
+  }
+  const bool removed_beyond_limit = std::any_of(all.begin(), all.end(), [&](const ResolveCandidate& c) {
+    return (!IsFiniteProof(c) || EndPlyFromRoot(and_depth, c) > ancestor_limit_end_ply) &&
+           std::none_of(kept.begin(), kept.end(), [&](const ResolveCandidate& k) { return k.move == c.move; });
+  });
+  // AND の手数は偶数なので、除く合駒と kept の手数の差は kRedundantInterpositionLengthSlack より 1 小さい。
+  const int margin = removed_beyond_limit ? kRedundantInterpositionLengthSlack - 1 : 0;
+  return std::max(0, ancestor_limit_end_ply - margin);
+}
+
+int NegligibleReplyEndPly(int and_depth,
+                          const std::vector<ResolveCandidate>& all,
+                          const std::vector<ResolveCandidate>& kept,
+                          int ancestor_limit_end_ply) {
+  int end_ply = KeptRepliesLimitEndPly(and_depth, all, kept, ancestor_limit_end_ply);
+  for (const ResolveCandidate& reply : kept) {
+    if (reply.lookup.resolved && IsFiniteProof(reply)) {
+      end_ply = std::max(end_ply, EndPlyFromRoot(and_depth, reply) - 1);
+    }
+  }
+  return end_ply;
+}
+
+const ResolveCandidate* FindBestMateWithinPly(int or_depth,
+                                              const std::vector<ResolveCandidate>& candidates,
+                                              int ancestor_limit_end_ply) {
+  if (ancestor_limit_end_ply <= 0 || candidates.empty()) {
+    return nullptr;
+  }
+  const auto best = std::min_element(candidates.begin(), candidates.end(), PreferResolveMateOrCandidate);
+  return IsFiniteProof(*best) && EndPlyFromRoot(or_depth, *best) <= ancestor_limit_end_ply ? &*best : nullptr;
+}
+
+void AdoptResolution(ResolveCandidate& candidate, const MateResolution& result) {
+  static_cast<NodeValue&>(candidate.lookup) = result.update;
+  candidate.witness = result.witness;
+  candidate.has_witness = result.has_witness;
+  candidate.stopped_by_ancestor_limit = result.stopped_by_ancestor_limit;
 }
 
 std::vector<ResolveCandidate>& ResolveCandidates(const Node& n, ResolveMateScratch& scratch) {
@@ -227,7 +304,7 @@ std::vector<ResolveCandidate>& ResolveCandidates(const Node& n, ResolveMateScrat
       lookup = LookupFromSearchResult(lookup.hand, tt::SearchResult::MakeRepetition(lookup.hand, *repetition_start));
     }
     candidates.push_back(ResolveCandidate{move.move, lookup, ResolveMateMoveOrderKeyFor(n, move.move), false, false,
-                                          false, nullptr, false, false});
+                                          nullptr, false, false});
   }
   return candidates;
 }

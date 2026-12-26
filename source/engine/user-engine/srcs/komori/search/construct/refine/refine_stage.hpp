@@ -61,6 +61,8 @@ class RefineStage {
   void EnablePvContinuation(std::optional<MovesFromRoot>& last_successful_pv,
                             bool& continuation_active,
                             bool validated);
+  /// 短縮した証明を根から組み直す。`pv_nodes` で切れる前に、値を決める応手だけの組み直しへ切り替える。
+  std::optional<MateResolution> ResolveMateWithinBudget(Node& n, MateLen max_len, PvConstructionSession& session);
   std::optional<MateResolution> ReconstructStrictDisplay(Node& n,
                                                          MateLen max_len,
                                                          PvConstructionSession& session,
@@ -87,6 +89,12 @@ class RefineStage {
                                 Node& n,
                                 std::optional<MovesFromRoot>& last_successful_pv,
                                 std::optional<NodeValue>& selected_root_update);
+  /// `pv` が `max_len` 手以内で、駒余りの無い厳密な詰みで終わる検証済みの手順か。
+  bool IsRefinementGoalPv(const PvValidator& validator,
+                          Node& n,
+                          const std::optional<MovesFromRoot>& pv,
+                          const std::optional<NodeValue>& update,
+                          std::size_t max_len);
   void CapturePvStopCertificate(std::optional<MovesFromRoot>* completed_on_stop,
                                 const PvValidator& validator,
                                 Node& n,

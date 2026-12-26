@@ -22,6 +22,7 @@
 #include <variant>
 #include <vector>
 
+#include "komori/common/defer.hpp"
 #include "komori/common/inline_stack.hpp"
 #include "komori/common/span.hpp"
 #include "komori/search/construct/certified/certified_stage.hpp"
@@ -49,6 +50,7 @@
 #include "komori/search/report/root_info.hpp"
 #include "komori/search/report/search_info_reporter.hpp"
 #include "komori/search/report/search_state.hpp"
+#include "komori/tt/length_bound_table.hpp"
 #include "komori/tt/transposition_table.hpp"
 
 namespace komori::search {
@@ -109,7 +111,6 @@ class alignas(64) SearchCore final : public PvCorePort {
              RootMoves& root_moves,
              std::uint32_t thread_id,
              bool is_main_thread,
-             bool is_gc_thread,
              std::uint32_t pv_construction_iteration,
              bool enable_pv_redundant_interposition);
 
@@ -125,6 +126,21 @@ class alignas(64) SearchCore final : public PvCorePort {
   }
   void SetPvQualitySettings(const PvWorkBudget::Settings& settings) { pv_quality_ = settings; }
   void SetPvDiagnostics(const DiagnosticSettings& diag) { pv_diagnostics_ = diag; }
+  /// `MakeMemoExactSolver` が作る探索器の読みの上限を `divisor` で割る。
+  void SetConstructionReadDivisor(std::uint64_t divisor) { construction_read_divisor_ = divisor; }
+  /// `SearchWithinNodes` で、手数の下界を覚える表を使ってよいか。真でも、細かい探索では使わない。
+  void SetUseLengthBounds(bool use) { use_length_bounds_ = use; }
+  /// 戻り値が生きている間は、続けて呼んだ `SearchWithinNodes` が手数の下界を引き継ぐ。間に手順構築を挟んではいけない。
+  [[nodiscard]] auto KeepLengthBounds() {
+    if (length_bounds_) {
+      length_bounds_->NewGeneration();
+    }
+    keep_length_bounds_ = true;
+    return Defer{[this] { keep_length_bounds_ = false; }};
+  }
+  /// 手数の下界を覚える表。まだ使っていなければ nullptr。
+  const tt::LengthBoundTable* LengthBounds() const { return length_bounds_.get(); }
+  void SetFirstRootReadUndecided(bool undecided) { first_root_read_undecided_ = undecided; }
   std::unique_ptr<PvCorePort> MakePrivateCore(tt::TranspositionTable& tt, RootMoves& root_moves) const override;
   void InheritPvSettings(const SearchCore& parent) {
     pv_env_ = parent.pv_env_;
@@ -136,18 +152,12 @@ class alignas(64) SearchCore final : public PvCorePort {
     pv_quality_ = parent.pv_quality_;
     pv_diagnostics_ = parent.pv_diagnostics_;
     pv_session_exits_ = parent.SessionExitSink();
-    pv_abort_ = parent.pv_abort_;
+    construction_read_divisor_ = parent.construction_read_divisor_;
+    first_root_read_undecided_ = parent.first_root_read_undecided_;
   }
 
-  /// `reporter` は `nullptr` 可。GC サブスレッドには設定しない。
-  void SetReporter(SearchInfoReporter* reporter) { reporter_ = is_gc_thread_ && !is_main_thread_ ? nullptr : reporter; }
-
-  /// 単独で動く保存TT再生のfrontへ、停止中の末尾coreに代わる通常GCの責務を渡す。
-  void EnableSingleThreadReplayGc() { is_gc_thread_ = true; }
-
-  /// 通常 TT の GC で証明済み終端をできるだけ残すかを切り替える（手順構築の間だけ true）。
-  /// 手順上の証明が GC で消えると、手順構築が同じ局面の再証明を繰り返して進まなくなる。
-  void SetKeepProvenOnGc(bool keep) { keep_proven_on_gc_ = keep; }
+  /// `reporter` は `nullptr` 可。
+  void SetReporter(SearchInfoReporter* reporter) { reporter_ = reporter; }
 
   /// 手順構築の前の短い証明の探索が根の証明を縮めたことを伝える。メモ定義の反復に足す回数の上限を上げる。
   void MarkPrePvProofShortened() { refine_.SetPrePvProofShortened(true); }
@@ -170,7 +180,7 @@ class alignas(64) SearchCore final : public PvCorePort {
                                                     std::optional<std::uint64_t> undo_byte_end = std::nullopt) override;
 
   /// OR局面 `n` の自局面の証明に保存された pv_move。合法な王手でなければ `MOVE_NONE`。
-  /// 子の lookup は局面を渡さないので pv_move を戻せず、GCで玉方局面の証明が消えると手の選択の材料が残らない。
+  /// 子の lookup は局面を渡さないので pv_move を戻せず、玉方局面の証明が追い出されると手の選択の材料が残らない。
   Move LookupOwnPvMove(const Node& n) override;
   /// `n` の自局面の詰み手数。証明が無ければ `std::nullopt`。
   std::optional<MateLen> LookupOwnProvenLen(const Node& n) override;
@@ -180,12 +190,6 @@ class alignas(64) SearchCore final : public PvCorePort {
   /// OR局面 `n` で `move` を指した後の受けのうち、受けの後のORに証明も1手詰めも無いもの。ANDの証明があれば空。
   /// ANDの不詰がTTにあるか深さの上限に届くなら `std::nullopt`。`n` は呼出し前後で同状態。
   std::optional<std::vector<Move>> UnprovenRepliesAfter(Node& n, Move move);
-
-  /// 以後の通常 TT の書込みを取り消せるよう記録する。他 thread が書き込まない区間だけで使う。
-  /// 前の区間が GC の延期で止まっていたら、区間を開く前にその GC を済ませる。
-  void BeginTtWriteUndo() override;
-  /// 開いている取消しの区間がGCの延期で止まっているなら true。
-  bool UndoGcStopped() const override { return undo_gc_stop_ && tt_.RegularGcDeferred(); }
 
   /// 共有停止と局所停止のどちらかが成立していれば true
   bool ShouldStop() override;
@@ -198,10 +202,8 @@ class alignas(64) SearchCore final : public PvCorePort {
   bool IsOrdinaryStopState() const;
   /// 診断設定 `diag_pv_work_limits` を反映した手順構築全体の node 上限。
   std::uint64_t PvTotalNodeLimit() const override;
-  /// 手順構築の PV のメモリの予算。構築と並行に読む返却則の表もここへ数える。構築が予算を使わない設定なら nullptr。
+  /// 手順構築の PV のメモリの予算。構築の前に読む返却則の表もここへ数える。構築が予算を使わない設定なら nullptr。
   std::shared_ptr<PvMemoryBudget> SharedPvMemoryBudget();
-  /// `abort` が真になったら、このcoreと作業用coreの探索を止める。nullptr で外す。
-  void SetPvAbort(const std::atomic_bool* abort) { pv_abort_ = abort; }
   void SignalSolutionFound();
   void ResetSolutionFound();
   /// 先頭の応手が不詰と確認できたときだけ手を返す。停止や確定で抜けたときは `std::nullopt`。
@@ -264,7 +266,8 @@ class alignas(64) SearchCore final : public PvCorePort {
   /// 長く戻らない処理の途中から呼ぶ進捗表示。主スレッドの core だけが表示する。
   void TickBlockingProgress();
   /// 読みの途中でも `PvInterval` ごとの進捗表示が出るようにした solver を作る。
-  memo_exact::ExactSolver MakeMemoExactSolver(std::uint64_t read_limit, memo_exact::Rule rule) override;
+  memo_exact::ExactSolver MakeMemoExactSolver(std::uint64_t read_limit) override;
+  bool FirstRootReadUndecided() const override { return first_root_read_undecided_; }
   std::optional<MovesFromRoot> FinishPvConstruction(ConstructPvFrame& f);
   void TracePvSelectionCandidate(Node& n,
                                  bool trace_enabled,
@@ -294,11 +297,8 @@ class alignas(64) SearchCore final : public PvCorePort {
   std::uint64_t RemainingPvWork() const override;
   /// `SearchWithinNodes` の探索を止める、取消しの区間の領域の上限（byte）。
   std::optional<std::uint64_t> undo_byte_end_;
-  std::uint64_t private_gc_count_{};
-  /// 取消しの区間でGCが要る量に達したら真。区間の探索を止め、区間の外の最初のGC判定で確認の時期を待たずにGCする。
-  bool undo_gc_stop_{false};
-  /// `undo_gc_stop_` を立てたときの攻方の手番。区間を開く前のGCに使う。
-  Color undo_gc_or_color_{BLACK};
+  /// `node_limit` まで読む次の手数の上限つき探索が使う表。使わないか、手順構築のメモリの予算に入らなければ nullptr。
+  tt::LengthBoundTable* PrepareLengthBounds(std::uint64_t node_limit);
   /// PV scope内（または詰み探索と確認できない状態）の局所停止（PV予算系）。`shared_stopped` は共有停止の結果。
   bool ShouldStopLocal(bool shared_stopped);
   // 詰み探索中だけ真。ShouldStop() がPV専用のthread_localとoptional_*を読まずに共有monitorへ直行する。
@@ -309,8 +309,7 @@ class alignas(64) SearchCore final : public PvCorePort {
   static constexpr std::uint32_t kPvStopCheckInterval = 16;
   std::uint32_t pv_stop_check_count_{0};
   std::shared_ptr<PvMemoryBudget> pv_memory_budget_;  // sessionを越えて所有中のPV概算を数える。
-  const std::atomic_bool* pv_abort_{nullptr};
-  bool PvAborted() const { return pv_abort_ && pv_abort_->load(std::memory_order_relaxed); }
+  PvOwnedPtr<tt::LengthBoundTable> length_bounds_;    ///< 初めて使うときに確保する
   // 最終応答の kh_pv_quality 用。探索判定へ戻さない。
   PvQualityInfo last_pv_quality_;
   // 入れ子sessionを持つ作業用coreと共有する。外側のsessionが開始時に空にする。
@@ -373,15 +372,14 @@ class alignas(64) SearchCore final : public PvCorePort {
   std::unique_ptr<PvCorePort> MakeProbeCore(tt::TranspositionTable& tt,
                                             RootMoves& root_moves,
                                             std::uint32_t thread_id,
-                                            bool is_gc_thread,
-                                            bool enable_pv_redundant_interposition) const override;
+                                            bool enable_pv_redundant_interposition) override;
   tt::SearchResult SearchIsolatedProbe(Node& n,
                                        SearchThresholds thresholds,
                                        MateLen len,
                                        IsolatedProbeBudget& budget) override;
   friend class SearchCorePvLookupTest;
   friend class ResolveFailureReproveTest;
-  friend class SearchCoreUndoGcTest;
+  friend class ResolveAncestorLimitTest;
   friend class SearchCoreCoverageTest;
   friend class SearchCoreInvalidInterpositionTest;
 
@@ -475,9 +473,6 @@ class alignas(64) SearchCore final : public PvCorePort {
   void UpdateRootAndReport(const Node& n, std::optional<RootMoveIndex> root_index, PvUpdateMode pv_update_mode);
   /// 現在の局面がroot直下でない場合に、root手の添字を1回だけ求める。
   std::optional<RootMoveIndex> FindRootMoveIndex(const Node& n) const;
-  void MaybeCollectGarbage(const Node& n) override;
-  /// `MaybeCollectGarbage()` の本体。取消しの区間ではGCせず、要る量に達したら区間の探索を止める。
-  void MaybeCollectGarbage(Color or_color);
 
   void ReportPvConstructionStage(const char* name,
                                  std::uint32_t iteration,
@@ -496,15 +491,17 @@ class alignas(64) SearchCore final : public PvCorePort {
   RefineStage refine_{*this, resolve_, shorten_, display_};
 
   bool is_main_thread_;
-  bool is_gc_thread_;
   bool explore_to_len_{false};  ///< `SearchWithinNodes` の `explore_to_len`
-  bool keep_proven_on_gc_{false};
+  bool use_length_bounds_{false};
+  bool keep_length_bounds_{false};
   std::uint32_t pv_construction_iteration_;
   std::uint32_t tca_reset_min_depth_{kDefaultTcaResetMinDepth};
   BusyTable* busy_table_{nullptr};  ///< 非所有。nullptr なら無効
   PvWorkBudget::Settings pv_quality_;
   DiagnosticSettings pv_diagnostics_;  ///< SearchParameterFileの診断設定
-  PnDn legacy_observed_max_thpn_{0};   ///< `Snapshot::legacy_observed_max_thpn` の保管場所。探索では読まない。
+  std::uint64_t construction_read_divisor_{1};
+  bool first_root_read_undecided_{false};
+  PnDn legacy_observed_max_thpn_{0};  ///< `Snapshot::legacy_observed_max_thpn` の保管場所。探索では読まない。
 
   InlineStack<ExpansionRecord, kMaxDepthFromRoot> expansion_stack_;
   /// TCA の探索延長フラグ
@@ -512,7 +509,7 @@ class alignas(64) SearchCore final : public PvCorePort {
 };
 inline std::unique_ptr<PvCorePort> SearchCore::MakePrivateCore(tt::TranspositionTable& tt,
                                                                RootMoves& root_moves) const {
-  auto private_core = std::make_unique<SearchCore>(monitor_, tt, root_moves, thread_id_, false, false,
+  auto private_core = std::make_unique<SearchCore>(monitor_, tt, root_moves, thread_id_, false,
                                                    pv_construction_iteration_, enable_pv_redundant_interposition_);
   private_core->InheritPvSettings(*this);
   return private_core;
@@ -520,11 +517,11 @@ inline std::unique_ptr<PvCorePort> SearchCore::MakePrivateCore(tt::Transposition
 inline std::unique_ptr<PvCorePort> SearchCore::MakeProbeCore(tt::TranspositionTable& tt,
                                                              RootMoves& root_moves,
                                                              std::uint32_t thread_id,
-                                                             bool is_gc_thread,
-                                                             bool enable_pv_redundant_interposition) const {
-  auto probe_core = std::make_unique<SearchCore>(monitor_, tt, root_moves, thread_id, false, is_gc_thread,
-                                                 pv_construction_iteration_, enable_pv_redundant_interposition);
+                                                             bool enable_pv_redundant_interposition) {
+  auto probe_core = std::make_unique<SearchCore>(monitor_, tt, root_moves, thread_id, false, pv_construction_iteration_,
+                                                 enable_pv_redundant_interposition);
   probe_core->InheritPvSettings(*this);
+  probe_core->interposition_.ShareRetSqJudgments(interposition_);
   return probe_core;
 }
 static_assert(alignof(SearchCore) >= 64);

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -25,9 +26,8 @@ struct RegularTableMock {
   MOCK_METHOD(void, Clear, ());
   MOCK_METHOD(void, AdvanceProtectionGeneration, ());
   MOCK_METHOD(ProtectionGeneration, CurrentProtectionGeneration, (), (const));
-  MOCK_METHOD(CircularEntryPointer, PointerOf, (Key));
+  MOCK_METHOD(CandidateRange, Candidates, (), (const));
   MOCK_METHOD(double, CalculateHashRate, (), (const));
-  MOCK_METHOD(void, CollectGarbage, (double, Color));
 };
 
 struct RepetitionTableMock {
@@ -217,7 +217,7 @@ TEST_F(TranspositionTableTest, RetrieveAfterWithCachedChildState) {
   const Hand hand = test_node_->OrHandAfter(move_);
   const MateLen len{9};
   EXPECT_CALL(tt_.GetRegularTable(), CurrentProtectionGeneration).WillOnce(Return(kGeneration));
-  EXPECT_CALL(tt_.GetRegularTable(), PointerOf(board_key)).Times(1);
+  EXPECT_CALL(tt_.GetRegularTable(), Candidates()).Times(1);
   EXPECT_CALL(*AccessStrategyMock::instance_, RetrieveLenMock)
       .WillOnce(testing::Invoke([&](const Context& context, LookupMode strategy, MateLen child_len, auto, auto) {
         context_in = context;
@@ -310,7 +310,7 @@ TEST_F(TranspositionTableTest, StoreAfterWithCachedChildKey) {
   const auto result = SearchResult::MakeProven(hand, MateLen{7}, 0, move_);
   Context context_in;
   EXPECT_CALL(tt_.GetRegularTable(), CurrentProtectionGeneration).WillOnce(Return(kGeneration));
-  EXPECT_CALL(tt_.GetRegularTable(), PointerOf(board_key)).Times(1);
+  EXPECT_CALL(tt_.GetRegularTable(), Candidates()).Times(1);
   EXPECT_CALL(tt_.GetRepetitionTable(), Insert(0x334, Depth{1})).WillOnce(Return());
   EXPECT_CALL(*AccessStrategyMock::instance_, StoreMock)
       .WillOnce(testing::Invoke([&](const Context& context, const SearchResult& stored, auto repetition_store) {
@@ -840,6 +840,49 @@ TEST(TranspositionTableRealTest, StrictRetrieveFillsSameLenPvMoveFromLaterEntry)
   EXPECT_EQ(result.GetProvenData().pv_move, pv_move);
 }
 
+/// 5一玉だけの盤面で、攻方の持駒が `hand` の局面。
+TestNode LoneKingNode(const std::string& hand) {
+  return {"4k4/9/9/9/9/9/9/9/9 b " + hand + " 1", NodeType::kOrNode};
+}
+
+TranspositionTable::Facts FindLoneKingFacts(const TranspositionTable& tt, const std::string& hand) {
+  TestNode n = LoneKingNode(hand);
+  return tt.FindFacts(n->BoardKey(), n->OrHand());
+}
+
+TEST(TranspositionTableRealTest, FindFactsUsesHandDominance) {
+  TranspositionTable tt;
+  tt.Resize(1);
+  const auto store = [&tt](const std::string& hand, const auto& make_result) {
+    TestNode n = LoneKingNode(hand);
+    tt.Store(*n, make_result(n->OrHand()));
+  };
+  store("GP", [](Hand hand) { return SearchResult::MakeProven(hand, MateLen{7}, 0); });
+  store("GPN", [](Hand hand) { return SearchResult::MakeProven(hand, MateLen{5}, 0); });
+  store("SP", [](Hand hand) { return SearchResult::MakeDisproven(hand); });
+
+  EXPECT_EQ(FindLoneKingFacts(tt, "GP").proven_len, MateLen{7});
+  EXPECT_EQ(FindLoneKingFacts(tt, "GN2P").proven_len, MateLen{5});
+  EXPECT_FALSE(FindLoneKingFacts(tt, "GP").disproven);
+  EXPECT_EQ(FindLoneKingFacts(tt, "G").proven_len, MateLen::Infinite());
+  EXPECT_TRUE(FindLoneKingFacts(tt, "S").disproven);
+  EXPECT_FALSE(FindLoneKingFacts(tt, "S2P").disproven);
+
+  // メモ定義で縮めた証明が混ざりうる間は、証明を答えに使わない。
+  tt.MarkMemoDefinitionProofs();
+  EXPECT_EQ(FindLoneKingFacts(tt, "GP").proven_len, MateLen::Infinite());
+  EXPECT_TRUE(FindLoneKingFacts(tt, "S").disproven);
+}
+
+// 手数の上限つきの不詰は、長い詰みを否定しない。
+TEST(TranspositionTableRealTest, FindFactsIgnoresBoundedDisproof) {
+  TranspositionTable tt;
+  tt.Resize(1);
+  TestNode n = LoneKingNode("GP");
+  tt.Store(*n, SearchResult::MakeDisproven(n->OrHand(), MateLen{5}));
+  EXPECT_FALSE(FindLoneKingFacts(tt, "GP").disproven);
+}
+
 TEST_F(TranspositionTableTest, CalculateHashRate) {
   EXPECT_CALL(tt_.GetRegularTable(), CalculateHashRate).WillOnce(Return(0.2));
   EXPECT_CALL(tt_.GetRepetitionTable(), CalculateHashRate).WillOnce(Return(0.8));
@@ -848,70 +891,25 @@ TEST_F(TranspositionTableTest, CalculateHashRate) {
   EXPECT_NEAR(tt_.CalculateHashRate(), expected, 1e-6);
 }
 
-TEST_F(TranspositionTableTest, CollectGarbage) {
-  EXPECT_CALL(tt_.GetRegularTable(), CollectGarbage(0.334, BLACK)).Times(1);
-  tt_.CollectGarbage(0.334, BLACK);
-}
-
-namespace {
-/// 取消しの区間で通常TTの全slotへ1回ずつ書き込む。記録は slot ごとに1件になる。
-void FillRegularTableInUndo(TranspositionTable& tt) {
-  auto& regular = tt.GetRegularTable();
-  auto p = regular.PointerOf(0);
-  for (std::size_t i = 0; i < regular.Capacity(); ++i, ++p) {
-    std::lock_guard lock(*p);
-    p->Init(static_cast<Key>(i + 1) * 0x9e37'79b9'7f4a'7c15ULL, HAND_ZERO, 0);
-  }
-}
-}  // namespace
-
-TEST(TranspositionTableWriteUndoTest, RegularGcWaitsUntilUndoCommit) {
+TEST(TranspositionTableDefaultTest, DefaultIsEmpty) {
   TranspositionTable tt;
+  EXPECT_EQ(tt.GetRegularTable().Capacity(), 0U);
+  EXPECT_EQ(tt.GetRepetitionTable().Capacity(), 0U);
+  EXPECT_EQ(tt.CalculateHashRate(), 0.0);
+  tt.Clear();
+  tt.NewSearch();
+  EXPECT_EQ(tt.GetRegularTable().Capacity(), 0U);
+  EXPECT_EQ(tt.GetRepetitionTable().Capacity(), 0U);
+
   tt.Resize(1);
-  const auto capacity = tt.GetRegularTable().Capacity();
-  EXPECT_FALSE(tt.RegularGcDeferred());
-
-  tt.BeginWriteUndo();
-  EXPECT_TRUE(tt.RegularGcDeferred());
-  FillRegularTableInUndo(tt);
-  ASSERT_EQ(tt.WriteUndoRecords(), capacity);
-
-  // GC は全slotを lock するので、区間の中で走ると記録が表のサイズを超える。
-  const auto deferred = tt.CollectGarbage(0.4, BLACK);
-  EXPECT_EQ(deferred.removed_entries, 0);
-  EXPECT_LE(tt.WriteUndoRecords(), capacity);
-  const auto deferred_keep_proven = tt.CollectGarbage(0.4, BLACK, /*keep_proven=*/true);
-  EXPECT_EQ(deferred_keep_proven.removed_entries, 0);
-  EXPECT_LE(tt.WriteUndoRecords(), capacity);
-
-  tt.CommitWriteUndo();
-  EXPECT_FALSE(tt.RegularGcDeferred());
-  const auto collected = tt.CollectGarbage(0.4, BLACK);
-  EXPECT_GT(collected.removed_entries, 0);
-}
-
-TEST(TranspositionTableWriteUndoTest, RegularGcDeferredUntilUndoRollbackRestoresTable) {
-  TranspositionTable tt;
-  tt.Resize(1);
-  const auto capacity = tt.GetRegularTable().Capacity();
-
-  tt.BeginWriteUndo();
-  FillRegularTableInUndo(tt);
-  const auto deferred = tt.CollectGarbage(0.4, BLACK);
-  EXPECT_EQ(deferred.removed_entries, 0);
-  EXPECT_LE(tt.WriteUndoRecords(), capacity);
-  tt.RollbackWriteUndo();
-
-  auto p = tt.GetRegularTable().PointerOf(0);
-  for (std::size_t i = 0; i < capacity; ++i, ++p) {
-    ASSERT_TRUE(p->IsNull()) << i;
-  }
+  EXPECT_GT(tt.GetRegularTable().Capacity(), 0U);
+  EXPECT_GT(tt.GetRepetitionTable().Capacity(), 0U);
 }
 
 TEST(TranspositionTableWriteUndoTest, RollbackToMarkRestoresSlotsWrittenBeforeAndAfterMark) {
   TranspositionTable tt;
   tt.Resize(1);
-  auto p = tt.GetRegularTable().PointerOf(0);
+  auto p = tt.GetRegularTable().Candidates().First(0);
   p->Init(0x1234, HAND_ZERO, 0);
   p->UpdateProven(MateLen{9}, 0);
 
@@ -946,7 +944,7 @@ TEST(TranspositionTableWriteUndoTest, RollbackToMarkRestoresSlotsWrittenBeforeAn
 TEST(TranspositionTableWriteUndoTest, CommitToMarkDropsRecordsOfSlotsRecordedOutside) {
   TranspositionTable tt;
   tt.Resize(1);
-  auto a = tt.GetRegularTable().PointerOf(0);
+  auto a = tt.GetRegularTable().Candidates().First(0);
   auto b = a;
   ++b;
   a->Init(0x1234, HAND_ZERO, 0);
@@ -1001,7 +999,7 @@ TEST(TranspositionTableWriteUndoTest, UndoBytesDoNotDependOnTableSize) {
     tt.Resize(hash_mb);
     tt.BeginWriteUndo();
     EXPECT_EQ(tt.WriteUndoBytes(), 0U);
-    auto p = tt.GetRegularTable().PointerOf(0);
+    auto p = tt.GetRegularTable().Candidates().First(0);
     for (std::size_t i = 0; i < kRecords; ++i, ++p) {
       std::lock_guard lock(*p);
       p->Init(static_cast<Key>(i + 1) * 0x9e37'79b9'7f4a'7c15ULL, HAND_ZERO, 0);
@@ -1017,11 +1015,11 @@ TEST(TranspositionTableWriteUndoTest, UndoBytesDoNotDependOnTableSize) {
   EXPECT_LE(bytes[0], kRecords * 40);
 }
 
-// 空の slot は GC が残した古い word を持っていても、巻戻しで未使用の slot と同じ内容の空へ戻す。
+// 空の slot が古い word を持っていても、巻戻しで未使用の slot と同じ内容の空へ戻す。
 TEST(TranspositionTableWriteUndoTest, RollbackRestoresNullSlotsAsBlank) {
   TranspositionTable tt;
   tt.Resize(1);
-  auto blank = tt.GetRegularTable().PointerOf(0);
+  auto blank = tt.GetRegularTable().Candidates().First(0);
   auto stale = blank;
   ++stale;
   stale->Init(0x1234, HAND_ZERO, 0);
@@ -1055,7 +1053,7 @@ TEST(TranspositionTableWriteUndoTest, PeakBytesAfterCoversRegularAndRepetitionRe
   TranspositionTable tt;
   tt.Resize(1);
   tt.BeginWriteUndo();
-  auto p = tt.GetRegularTable().PointerOf(0);
+  auto p = tt.GetRegularTable().Candidates().First(0);
   Key path_key = 1;
   // 千日手表の記録（1 件 24 byte）も数える。
   for (int i = 0; i < 100; ++i) {

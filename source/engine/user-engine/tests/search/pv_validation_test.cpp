@@ -84,25 +84,38 @@ TEST(PvValidation, FinalVerifierDistinguishesCertifiedStrictInvalidAndStopped) {
   EXPECT_EQ(n->GetPathKey(), path);
 }
 
-// 2d1d は IsValidMoveInterposition が無効と判定する移動合。終端の全応手がそれだけなら最終検証が認証する。
-TEST(PvValidation, FinalVerifierCertifiesOnlyInvalidMoveInterpositionTerminal) {
+// 返却則は移動合を無駄合にしない。応手が移動合だけでも、無駄合の打合が混ざっても、移動合を取るまで手順は終わらない。
+// 後の4局面は取り返しても詰まない。5b へ寄る4駒はほかの3駒が 5b を守り、3d3e を 5e3e と取ると飛車が角の利きを塞ぎ、
+// 3e3f を取る王手駒は角に pin され、P*6a を竜で取ると玉が取り返せる。
+TEST(PvValidation, FinalVerifierRejectsMoveInterpositionTerminal) {
   using diagnostic::FinalPvTerminal;
-  ::TestNode n{"7l1/7lk/7l1/7r1/nn5N1/sss4R1/nlg6/bgg5p/bgs6 b 17p 1", NodeType::kOrNode};
-  const auto pv = ParseValidatedMoves(*n, "2f1f");
-  ASSERT_TRUE(ValidatePvSuffix(*n, pv, nullptr));
-  EXPECT_FALSE(IsStrictPvTerminal(*n, pv));
-  EXPECT_TRUE(HasInvalidMoveInterpositionTerminal(*n, pv));
-  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr), FinalPvTerminal::kInvalidMoveInterposition);
-  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysFalse, nullptr), FinalPvTerminal::kInvalid);
-}
-
-// 有効な移動合が残る終端は認証しない。5b へ寄る4駒は、ほかの3駒が 5b を守る。
-TEST(PvValidation, FinalVerifierRejectsValidMoveInterpositionTerminal) {
-  ::TestNode n{"3sks3/3g1g3/9/9/9/9/9/8R/K8 b - 1", NodeType::kOrNode};
-  const auto pv = ParseValidatedMoves(*n, "1h5h");
-  ASSERT_TRUE(ValidatePvSuffix(*n, pv, nullptr));
-  EXPECT_FALSE(HasInvalidMoveInterpositionTerminal(*n, pv));
-  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr), diagnostic::FinalPvTerminal::kInvalid);
+  struct Case {
+    const char* sfen;
+    NodeType node_type;
+    const char* line;
+  };
+  const auto verify = [](const Case& c) {
+    ::TestNode n{c.sfen, c.node_type};
+    const auto pv = ParseValidatedMoves(*n, c.line);
+    EXPECT_TRUE(ValidatePvSuffix(*n, pv, nullptr));
+    return diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr);
+  };
+  constexpr const char* kOnlyMove = "7l1/7lk/7l1/7r1/nn5N1/sss4R1/nlg6/bgg5p/bgs6 b 17p 1";
+  constexpr const char* kMixed = "ln3S1+Rl/1rgk1b3/6n2/p2Sppp1p/8b/P1p1P1P2/1+p1S1P2P/2G1G1S2/LN1K3NL b GP5p 75";
+  for (const Case& c : {
+           Case{kOnlyMove, NodeType::kOrNode, "2f1f"},
+           Case{kMixed, NodeType::kOrNode, "G*5b 6b7a 4a3b"},
+           Case{"3sks3/3g1g3/9/9/9/9/9/8R/K8 b - 1", NodeType::kOrNode, "1h5h"},
+           Case{"9/9/8G/4R1p2/8k/9/4B2PP/9/9 b - 1", NodeType::kOrNode, "5d5e"},
+           Case{"3B5/4r4/9/7GG/6p2/4R3k/9/7GG/4K4 w - 1", NodeType::kAndNode, ""},
+           Case{"lnk2S1+Rl/1rg2b3/3P2n2/p2Sppp1p/8b/P1p1P1P2/1+p1S1P2P/2G1G1S2/LN1K3NL b P5p 1", NodeType::kOrNode,
+                "4a3b"},
+       }) {
+    SCOPED_TRACE(c.sfen);
+    EXPECT_EQ(verify(c), FinalPvTerminal::kInvalid);
+  }
+  EXPECT_EQ(verify({kOnlyMove, NodeType::kOrNode, "2f1f 2d1d 1f1d"}), FinalPvTerminal::kStrict);
+  EXPECT_EQ(verify({kMixed, NodeType::kOrNode, "G*5b 6b7a 4a3b 4b3a 2a3a"}), FinalPvTerminal::kImmediate);
 }
 
 // short1000 #267 の 11 手 PV(メモ定義の最短)。終端に残る 1h の打合は飛車か竜で取れば詰む無駄合なので、
@@ -239,13 +252,15 @@ TEST(PvValidation, ConsecutiveCaptureTreeChecksFourfoldInHiddenDefense) {
   EXPECT_TRUE(ReadReturnedMate<ReturnedMateRead::kCaptureTreeTerminal>(fresh, fresh_line, kAlwaysTrue, accepted));
 }
 
-TEST(PvValidation, FinalVerifierRejectsInternalWorkLimit) {
+// 以前は履歴を1局面ずつ課金し、長い棋譜の後の正しい詰みを内部の作業上限で落としていた。
+// 作業量は履歴の長さによらないので、上限を超える長さの履歴でも認証する。
+TEST(PvValidation, FinalVerifierWorkDoesNotGrowWithHistory) {
   using diagnostic::FinalPvTerminal;
   ::TestNode n{"6pk1/6l1P/8+P/9/9/9/9/9/7R1 w r2b4g4s4n3l15p 1", NodeType::kAndNode};
   Position foreign;
   StateInfo foreign_state;
   foreign.set("4k4/9/9/9/9/9/9/9/4K4 w - 1", &foreign_state, nullptr);
-  // 診断用の人工履歴で作業量を増やす。合法手順の再現ではない。
+  // 診断用の人工履歴で長さを増やす。合法手順の再現ではない。
   std::vector<StateInfo> history(50001, foreign_state);
   for (std::size_t i = 1; i < history.size(); ++i) {
     history[i].previous = &history[i - 1];
@@ -253,22 +268,54 @@ TEST(PvValidation, FinalVerifierRejectsInternalWorkLimit) {
   history[0].previous = nullptr;
   auto* state = n.Pos().state();
   auto* previous = state->previous;
-  state->previous = &history[0];
-  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, {}, true, kAlwaysTrue, nullptr), FinalPvTerminal::kDescendingLongEffect);
-  state->previous = &history.back();
-  std::uint64_t calls = 0;
-  EXPECT_EQ(diagnostic::VerifyFinalPv(
-                *n, {}, true,
-                [&] {
-                  ++calls;
-                  return true;
-                },
-                nullptr),
-            FinalPvTerminal::kInvalid);
-  EXPECT_EQ(calls, 50001U);  // 事前確認1回と認証内部の上限50000回。
+  const auto count_calls = [&](StateInfo* past) {
+    state->previous = past;
+    std::uint64_t calls = 0;
+    EXPECT_EQ(diagnostic::VerifyFinalPv(
+                  *n, {}, true,
+                  [&] {
+                    ++calls;
+                    return true;
+                  },
+                  nullptr),
+              FinalPvTerminal::kDescendingLongEffect);
+    EXPECT_EQ(state->previous, past);
+    return calls;
+  };
+  EXPECT_EQ(count_calls(&history.back()), count_calls(&history[0]));
   EXPECT_EQ(n.Pos().state(), state);
-  EXPECT_EQ(state->previous, &history.back());
   state->previous = previous;
+}
+
+TEST(PvValidation, FinalVerifierCertifiesDistantCheckAfterLongHistory) {
+  using diagnostic::FinalPvTerminal;
+  Position foreign;
+  StateInfo foreign_state;
+  foreign.set("4k4/9/9/9/9/9/9/9/4K4 w - 1", &foreign_state, nullptr);
+  // 診断用の人工履歴。合法手順の再現ではない。
+  std::vector<StateInfo> history(1000, foreign_state);
+  for (std::size_t i = 0; i < history.size(); ++i) {
+    history[i].previous = i == 0 ? nullptr : &history[i - 1];
+  }
+  for (int distance = 3; distance <= 8; ++distance) {
+    // 飛車が3筋の distance+1 段目から2筋へ回り、2一の玉に王手する。
+    std::string sfen = "g5pk1/6l1P/8+P";
+    for (int rank = 3; rank < 9; ++rank) {
+      sfen += rank == distance ? (rank == 8 ? "/G5R2" : "/6R2") : (rank == 8 ? "/G8" : "/9");
+    }
+    sfen += " b r2b2g4s4n3l15p 1";
+    ::TestNode n{sfen, NodeType::kOrNode};
+    const std::string rank(1, static_cast<char>('a' + distance));
+    const auto pv = ParseValidatedMoves(*n, "3" + rank + "2" + rank);
+    auto* state = n.Pos().state();
+    auto* previous = state->previous;
+    for (const std::size_t length : {0, 100, 130, 200, 300, 400, 600, 1000}) {
+      state->previous = length == 0 ? nullptr : &history[length - 1];
+      EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr), FinalPvTerminal::kDescendingLongEffect)
+          << "distance=" << distance << " history=" << length;
+    }
+    state->previous = previous;
+  }
 }
 
 TEST(PvValidation, FixedSoftAndStrictEndpointsWithoutSearch) {

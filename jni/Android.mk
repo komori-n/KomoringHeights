@@ -246,6 +246,7 @@ LOCAL_SRC_FILES += \
                 ../source/engine/user-engine/srcs/komori/search/engine/komoring_heights.cpp \
                 ../source/engine/user-engine/srcs/komori/diagnostic/pv_build_provenance.cpp \
                 ../source/engine/user-engine/srcs/komori/search/engine/komoring_heights_fixture.cpp \
+                ../source/engine/user-engine/srcs/komori/search/engine/komoring_heights_root_retsq.cpp \
                 ../source/engine/user-engine/srcs/komori/search/core/search_core.cpp \
                 ../source/engine/user-engine/srcs/komori/search/core/search_core_diagnostics.cpp \
                 ../source/engine/user-engine/srcs/komori/search/construct/display/display_stage.cpp \

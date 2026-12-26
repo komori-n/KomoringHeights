@@ -35,11 +35,10 @@ tt::SearchResult RunNormalSearch(const char* sfen, std::uint64_t node_limit, std
   root_moves.NewSearch(Span<const ExtMove>{legal_moves.begin(), legal_moves.size()});
 
   auto monitor = std::make_unique<SearchMonitor>(Span<std::atomic_uint64_t*>{node_counters}, &stop,
-                                                 /*tt_capacity=*/1,
                                                  /*pv_interval_ms=*/1000,
                                                  /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(), node_limit,
                                                  /*num_threads=*/1);
-  auto core = std::make_unique<SearchCore>(*monitor, *tt, root_moves, 0, /*is_main_thread=*/true, false, 1, false);
+  auto core = std::make_unique<SearchCore>(*monitor, *tt, root_moves, 0, /*is_main_thread=*/true, 1, false);
   EngineOption option{};
   option.tca_reset_min_depth = tca_reset_min_depth;
   core->SetPvOptions(option);

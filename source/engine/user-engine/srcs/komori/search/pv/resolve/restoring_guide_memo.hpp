@@ -13,7 +13,7 @@
 namespace komori::search {
 
 /// 静止TTのstrict候補選択だけを再利用する。R/履歴/除外可否/詰み証明は保持しない。
-/// callerは全workerの合流後、Store/GC/Clear/PV保護世代更新のない単一pass内でだけ使う。
+/// callerは全workerの合流後、Store/Clear/PV保護世代更新のない単一pass内でだけ使う。
 /// SelectStrictProvenFinalはboard内の順序付きentry、hand、PV保護世代だけに依存する。
 /// path/depthの異なるhitも単なるguideで、各履歴の全応手証明と独立Verifierは省略しない。
 class PvRestoringGuideMemo {

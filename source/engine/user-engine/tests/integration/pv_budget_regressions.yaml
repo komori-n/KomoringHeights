@@ -1,5 +1,8 @@
 pv_budget_regressions:
   time_limit: 60000
+  # 根の返却則の読みで採る手順は、最初の探索が TT に残した証明しだいで、同じ手数の別の手順になる。複数 thread では
+  # それが実行ごとに変わるので、pv_prefix は根の手だけを固定する。駒の余らない手順を採ったかを見る局面だけは、thread 数に
+  # よらず同じ手順になるので、全体を固定する。
   tests:
     - name: rank25-completed-witness
       sfen: 2+R3+R2/9/9/9/9/9/6+N+P1/9/8k b 2b4g4s3n4l17p 1
@@ -23,25 +26,29 @@ pv_budget_regressions:
       sfen: k8/9/9/1L7/9/9/r8/9/L8 b r2b4g4s4n2l18p 1
       result: proven
       mate_len: 3
-    # short1000 #551。構築は 6g5f S*4g から始まる15手を返すが、S*4g は最長の応手でない(後は11手、最長は13手)。
-    # 2 thread 以上でも根の返却則の読みを使い、読み切った返却則の最短の手順を採る。
+    # short1000 #551(返却則の最短13手)。2 thread 以上でも根を返却則で読み、読み切った最短の手順を採る。
     - name: short1000-551-root-retsq-line-concurrent
       sfen: 9/9/9/9/9/6S2/2R+BR4/6k2/9 b b4g3s4n4l18p 1
       result: proven
-      mate_len: 15
+      mate_len: 13
       exit: root_retsq_line
-      pv_prefix: 3f2g 3h3i 7g7i 3i2h 7i7h P*6h 7h6h P*5h 6h5h 2h1i 5h1h 1i2i 5g5i S*3i 6g5f
-    # #1481 の違反36問の rank 43(v6)。返却則の読みは約430万読み(約2秒)かかり、構築を始めた後に読み切る。読み切った時点で
-    # 構築を止め、返却則の最短の7手を採る。
-    - name: v6-rank43-root-retsq-line-stops-construction
+      pv_prefix: 3f2g
+    # v6 default の11手詰。2 thread 以上でも、読み切った最短手順で駒が余れば、同じ手数で駒の余らない手順を採る。
+    - name: v6-default-root-retsq-line-zero-unused-concurrent
+      sfen: 9/9/9/9/9/9/2+B6/3s2+P2/1g2k1S2 b RSrb3gs4n4l17p 1
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+      pv_prefix: 3i4h 5i6i S*5h 6i5h 4h4g 5h6i 4g5h 6i5i R*4i 5i5h 3h4h
+    # #1481 の違反36問の rank 43(v6)。2 thread 以上でも返却則の最短の7手を採る。
+    - name: v6-rank43-root-retsq-line-concurrent
       sfen: 8k/7lr/R7+L/8S/9/9/9/9/9 b 2P2b4g3s4n2l16p 1
       result: proven
       mate_len: 7
       exit: root_retsq_line
-      pv_prefix: 9c9a+ N*2a 1c1b 1a1b P*1c 1b1a R*1b
+      pv_prefix: 9c9a+
     # v6 unsound rank 195。構築だけでは 5h6i の後に G*6h を選び、25手のまま PV の総 node 上限で止まる。
-    # MultiPV>1 でも根の返却則の読み(約305万読み)を構築と並べ、返却則の最短の17手を採る。go mate は MultiPV を
-    # 1として扱うので go byoyomi で読む。
+    # MultiPV>1 でも根を返却則で読み、最短の17手を採る。go mate は MultiPV を1として扱うので go byoyomi で読む。
     - name: v6-unsound-195-root-retsq-line-multipv
       sfen: 9/9/9/9/2+R6/3+B1g2+R/4g4/2G1kg+L2/5b3 b 4s4n3l18p 1
       go: byoyomi
@@ -50,24 +57,41 @@ pv_budget_regressions:
       result: proven
       mate_len: 17
       exit: root_retsq_line
-      pv_prefix: 3h4h 5h6i 7h7i 6i5i 4h4i 5i4i B*5h 5g5h 1f1i 4i3h 1i3i 3h4g G*3g 4f3g 7e4e B*4f 6f5f
+      pv_prefix: 3h4h
     # v6 unsound rank 379。6e6d の後の応手 5d4e(13手)は、先に読む 5d4c が17手以内で詰んだ後に初めて読まれる。
-    # cap 17 で直接読むと約3,000万読みかかって根の返却則の読みが尽き、構築の23手が残る。小さい cap から読めば
-    # 返却則の最短の19手を採る。
+    # 長い手数から問うと読みが尽き、構築の23手が残る。短い手数から問えば、返却則の最短の19手を採る。
     - name: v6-unsound-379-root-retsq-line-deepening
       sfen: 9/3+R5/4g4/3gkp3/3RB4/9/4S4/9/9 b b2g3s4n4l17p 1
       result: proven
       mate_len: 19
       exit: root_retsq_line
-      pv_prefix: 6e6d 5d4c G*3c 4c3c 6b5c L*4c 5e4d
+      pv_prefix: 6e6d
+    # やねうら王 mate11-00#6405、mate11-02#59466(11手詰)。最初の証明からの構築は15〜17手と13手を返す。2 thread 以上でも
+    # 根を返却則で読み切り、11手を採る。
+    - name: yane-mate11-00-6405-root-retsq-line-concurrent
+      sfen: ln4k1l/6s2/+P4g3/4pBpPp/1+r7/2SK4P/1P2P4/2G4+n1/LN6L w 2Prb2g2sn8p 150
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+    - name: yane-mate11-02-59466-root-retsq-line-concurrent
+      sfen: lng3p1+R/5s+Lp1/p1pkp3p/5+P3/9/2+s2G3/PP5PP/5K2R/7NL b 2B2G2SNL2Pn5p 105
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+    # 玉方の根(返却則の最短8手)。2 thread 以上でも、応手ごとの構築の前に返却則で読む。
+    - name: defender-root-retsq-line-multi-thread
+      sfen: 9/9/9/9/2+R5+R/9/5k1+S1/5B3/9 b b4g3s4n4l18p 1 moves 7e7g 4g4h 1e4e
+      result: proven
+      mate_len: 8
+      exit: root_retsq_line
     - name: bare-kings-no-mate
       sfen: 4k4/9/9/9/9/9/9/9/4K4 b - 1
       nomate: true
-    # v6 default train-00005-of-00027.parquet#477408(DB は5手)。8g4g の後の 3g の空中の合は、取った金を 1f に打つ
-    # 1手で詰むので返却則では無駄合になり、返却則の最短は3手である。
+    # v6 default train-00005-of-00027.parquet#477408(DB は5手)。8g4g の後の 3g の空中の合は、同じ升で取ると駒を
+    # 持ったままでも6手かかり、max(M, A) = 0 手以内に詰まないので無駄合でない。返却則の最短は5手である。
     - name: train5-477408-air-drop-terminal-concurrent
       sfen: 9/9/9/9/7+N1/9/1R3g1k1/5B3/7+L1 b rb3g4s3n3l18p 1
       result: proven
-      mate_len: 3
+      mate_len: 5
       exit: root_retsq_line
-      pv_prefix: 2e2f 2g1g 8g4g
+      pv_prefix: 2e2f 2g1g 8g4g R*3g G*1f

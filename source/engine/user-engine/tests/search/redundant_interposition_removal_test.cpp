@@ -64,12 +64,11 @@ TEST(RemoveRedundantInterpositionsTest, WithoutValidCandidateOnlyImmediateCaptur
   const int slack = kRedundantInterpositionLengthSlack;
   std::vector<ResolveCandidate> candidates{MakeInvalid(1, 0, 2), MakeInvalid(2, 0, slack), MakeInvalid(3, 0, slack + 1),
                                            MakeInvalid(4, 0, 4)};
-  const auto result = RemoveRedundantInterpositions(candidates);
+  RemoveRedundantInterpositions(candidates);
   EXPECT_FALSE(Contains(candidates, 1));
   EXPECT_FALSE(Contains(candidates, 2));
   EXPECT_TRUE(Contains(candidates, 3));
   EXPECT_TRUE(Contains(candidates, 4));
-  EXPECT_FALSE(result.invalid_drop_removed);
 }
 
 TEST(RemoveRedundantInterpositionsTest, AllCandidatesCanBeRemoved) {
@@ -101,7 +100,6 @@ TEST(RemoveRedundantInterpositionsTest, KeepsCandidateWithoutInterpositionMark) 
 
 TEST(RemoveRedundantInterpositionsTest, ReportsInvalidDropRemoval) {
   auto drop = MakeInvalid(1, 0, 2);
-  drop.invalid_drop = true;
   std::vector<ResolveCandidate> candidates{MakeValid(2, 1), drop};
   const auto result = RemoveRedundantInterpositions(candidates);
   EXPECT_TRUE(result.invalid_drop_removed);
@@ -136,6 +134,50 @@ TEST(RemoveRedundantInterpositionsTest, RemovedAdjacentDropDoesNotRaiseAirBase) 
   RemoveRedundantInterpositions(candidates);
   EXPECT_FALSE(Contains(candidates, 2));
   EXPECT_TRUE(Contains(candidates, 3));
+}
+
+TEST(LongRepliesRemovedOnlyByAdjacentDropsTest, TrueWhenAdjacentLengthAloneRemovesAirDrop) {
+  auto adjacent = MakeInvalid(2, 0, 12);
+  adjacent.lookup.len = MateLen{9};
+  adjacent.adjacent_drop = true;
+  auto air = MakeInvalid(3, 0, 12);
+  air.lookup.len = MateLen{11};
+  air.air_drop = true;
+  const std::vector<ResolveCandidate> candidates{air, adjacent, MakeValid(1, 3)};
+  EXPECT_TRUE(LongRepliesRemovedOnlyByAdjacentDrops(candidates, MateLen{11}));
+  // 玉の隣の打合は残るので、その組まで含めると値はそこで決まる。
+  EXPECT_FALSE(LongRepliesRemovedOnlyByAdjacentDrops(candidates, MateLen{9}));
+}
+
+TEST(LongRepliesRemovedOnlyByAdjacentDropsTest, FalseWhenAirDropIsKeptOrRemovedByValidReply) {
+  auto air = MakeInvalid(2, 0, 12);
+  air.lookup.len = MateLen{11};
+  air.air_drop = true;
+  EXPECT_FALSE(LongRepliesRemovedOnlyByAdjacentDrops({air, MakeValid(1, 3)}, MateLen{11}));
+  EXPECT_FALSE(LongRepliesRemovedOnlyByAdjacentDrops({air, MakeValid(1, 9)}, MateLen{11}));
+}
+
+TEST(LongRepliesRemovedOnlyByAdjacentDropsTest, FalseWhenAnotherLongReplyIsKept) {
+  auto adjacent = MakeInvalid(2, 0, 12);
+  adjacent.lookup.len = MateLen{9};
+  adjacent.adjacent_drop = true;
+  auto air = MakeInvalid(3, 0, 12);
+  air.lookup.len = MateLen{11};
+  air.air_drop = true;
+  auto kept = MakeInvalid(4, 0, 14);
+  kept.lookup.len = MateLen{11};
+  EXPECT_FALSE(LongRepliesRemovedOnlyByAdjacentDrops({air, kept, adjacent, MakeValid(1, 3)}, MateLen{11}));
+}
+
+TEST(RemoveRedundantInterpositionsTest, ValidAirDropDoesNotRaiseAdjacentBase) {
+  auto air = MakeValid(1, 7);
+  air.air_drop = true;
+  auto adjacent = MakeInvalid(2, 0, 8);
+  adjacent.lookup.len = MateLen{7};
+  adjacent.adjacent_drop = true;
+  std::vector<ResolveCandidate> candidates{air, adjacent, MakeValid(3, 1)};
+  RemoveRedundantInterpositions(candidates);
+  EXPECT_TRUE(Contains(candidates, 2));
 }
 
 }  // namespace

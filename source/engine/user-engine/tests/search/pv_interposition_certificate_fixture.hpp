@@ -219,9 +219,9 @@ struct VirtualProofCapturingOutput : EngineOutputInterface {
 class PvInterpositionCertificateTest : public testing::Test {
  protected:
   explicit PvInterpositionCertificateTest(const char* sfen = "3pkp3/3p1p3/5G3/9/4r3R/9/9/9/4K4 b g 1")
-      : monitor_{Span<std::atomic_uint64_t*>{counters_},    &stop_, 1, 1000, std::numeric_limits<TimePoint>::max(),
+      : monitor_{Span<std::atomic_uint64_t*>{counters_},    &stop_, 1000, std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(), 1},
-        core_{monitor_, tt_, moves_, 0, false, false, 1, true},
+        core_{monitor_, tt_, moves_, 0, false, 1, true},
         n_{sfen, NodeType::kOrNode} {
     tt_.Resize(16);
   }

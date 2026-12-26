@@ -11,6 +11,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from job_limit import cap_jobs
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 ALLOW_ENV = "KH_ALLOW_NO_ENGINE"
 BUILD_SUFFIXES = {".cpp", ".cc", ".c", ".h", ".hpp"}
@@ -133,7 +135,7 @@ def ensure_built(repo: Path = REPO_ROOT) -> str | None:
 def build_normal(repo: Path = REPO_ROOT) -> subprocess.CompletedProcess:
     """`cd source && make -j$(nproc) normal` と同じ build を行う。"""
     return subprocess.run(
-        ["make", f"-j{os.cpu_count() or 1}", "normal"],
+        ["make", f"-j{cap_jobs(os.cpu_count() or 1)}", "normal"],
         cwd=repo / "source",
         capture_output=True,
         text=True,

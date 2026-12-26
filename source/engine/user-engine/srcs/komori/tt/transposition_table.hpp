@@ -22,7 +22,7 @@
 #include "komori/tt/repetition_table.hpp"
 
 namespace komori::tt {
-/// 専有TTのStore/GC/Resize/NewSearch完了後、書込みのない認証scopeだけで使う。
+/// 専有TTのStore/Resize/NewSearch完了後、書込みのない認証scopeだけで使う。
 /// 選択結果やhistory/queryは保存せず、同boardの完全走査から得たraw snapshotだけを保持する。
 struct ImmutableDebugSnapshotCache {
   const void* owner{};
@@ -49,7 +49,7 @@ struct DefaultEvalFunc {
 };
 
 /// USI_Hash のうちどの程度を RegularTable に使用するかを示す割合。
-constexpr inline double kRegularRepetitionRatio = 0.75;
+constexpr inline double kRegularRepetitionRatio = 0.9;
 template <typename AccessStrategy, typename RegularTable, typename RepetitionTable>
 class TranspositionTableImpl {
  public:
@@ -60,19 +60,43 @@ class TranspositionTableImpl {
   TranspositionTableImpl& operator=(TranspositionTableImpl&&) noexcept = delete;
   ~TranspositionTableImpl() = default;
 
-  /// `hash_size_mb >= 1`。通常TTと千日手テーブルの合計が `hash_size_mb` MB を超えないよう配分し、内容を消去する。
+  /// `hash_size_mb >= 1`。通常TTと千日手表の合計が `hash_size_mb` MB を超えないよう配分し、内容を消去する。
   void Resize(std::uint64_t hash_size_mb) {
-    const auto new_bytes = hash_size_mb * 1024 * 1024;
-    const auto regular_bytes = static_cast<std::uint64_t>(static_cast<double>(new_bytes) * kRegularRepetitionRatio);
-    const auto rep_bytes = new_bytes - regular_bytes;
-
-    regular_table_.Resize(static_cast<std::size_t>(regular_bytes));
-    repetition_table_.Resize(static_cast<std::size_t>(rep_bytes));
+    const auto [regular_bytes, repetition_bytes] = SplitHash(hash_size_mb);
+    regular_table_.Resize(regular_bytes);
+    repetition_table_.Resize(repetition_bytes);
     pv_integrity_failed_.store(false, std::memory_order_release);
     memo_definition_proofs_.store(false, std::memory_order_release);
   }
 
-  /// 前回の全探索thread停止後に呼ぶ。千日手テーブルは epoch で論理無効化するが、
+  /// 保存した表を読む前に、各表を保存時の件数にする。配分は違ってよいが、`hash_size_mb` が今と違えば false を返す。
+  bool ResizeToRestore(std::uint64_t regular_entries, std::uint64_t repetition_entries) {
+    if (regular_entries == regular_table_.Capacity() && repetition_entries == repetition_table_.Capacity()) {
+      return true;
+    }
+    const std::uint64_t hash_size_mb = HashSizeMb(regular_table_.Capacity(), repetition_table_.Capacity());
+    const std::uint64_t max_bytes = hash_size_mb * kMegaByte;
+    if (regular_entries > max_bytes / RegularTable::kSizePerEntry ||
+        repetition_entries > max_bytes / RepetitionTable::kSizePerEntry ||
+        HashSizeMb(regular_entries, repetition_entries) != hash_size_mb) {
+      return false;
+    }
+    regular_table_.Resize(regular_entries * RegularTable::kSizePerEntry);
+    repetition_table_.Resize(repetition_entries * RepetitionTable::kSizePerEntry);
+    return regular_entries == regular_table_.Capacity() && repetition_entries == repetition_table_.Capacity();
+  }
+
+  /// 復元した表を今の配分と置き場所の規則に合わせる。探索が止まっている状態で、復元の照合の後に呼ぶ。
+  /// 通常TT の entry を保存時の TTスロットに残せたら true を返す。
+  bool AdoptRestoredEntries() {
+    const auto [regular_bytes, repetition_bytes] =
+        SplitHash(HashSizeMb(regular_table_.Capacity(), repetition_table_.Capacity()));
+    const bool kept_in_place = regular_table_.AdoptRestoredEntries(regular_bytes);
+    repetition_table_.AdoptRestoredEntries(repetition_bytes);
+    return kept_in_place;
+  }
+
+  /// 前回の全探索thread停止後に呼ぶ。千日手表は epoch で論理無効化するが、
   /// 通常 TTエントリは削除コストを避けるため残す（全消去は `Clear()`）。
   void NewSearch() {
     // 前回PV担当の履歴破損時だけ、全探索thread停止後の次回開始境界で破棄する。
@@ -92,9 +116,6 @@ class TranspositionTableImpl {
   }
 
   bool WriteUndoActive() const { return tl_entry_undo_log != nullptr; }
-
-  /// GC は全 slot を lock し、区間内では表の数倍の undo 記録を積んでしまうため、閉じた後まで遅らせる。
-  bool RegularGcDeferred() const { return tl_entry_undo_log == &entry_undo_log_; }
 
   void CommitWriteUndo() {
     assert(tl_entry_undo_log == &entry_undo_log_);
@@ -182,11 +203,33 @@ class TranspositionTableImpl {
   void AdvanceProtectionGeneration() { regular_table_.AdvanceProtectionGeneration(); }
 
   /// 子の先頭 cache line だけ先読みする。snapshot 取得、TT 更新、反復判定は行わない。
-  Key PrefetchAfter(const Node& n, Move move) {
+  Key PrefetchAfter(const Node& n, Move move) const {
     const Key board_key = n.BoardKeyAfter(move);
-    auto entry = regular_table_.PointerOf(board_key);
-    ::prefetch(&*entry);
+    regular_table_.Candidates().Prefetch(board_key);
     return board_key;
+  }
+
+  /// 経路によらない答え。
+  struct Facts {
+    bool disproven{false};                    ///< 何手でも詰まない
+    MateLen proven_len{MateLen::Infinite()};  ///< この手数以内に詰む。詰むと分かっていなければ無限
+  };
+  /// 盤面が `board_key`、攻方の持駒が `hand` の局面の答えを、持駒の優劣も使って集める。
+  Facts FindFacts(Key board_key, Hand hand) const {
+    Facts facts;
+    // メモ定義で縮めた証明は、実際に指す手数より短いことがある。
+    const bool actual_proofs = !MemoDefinitionProofsMayRemain();
+    regular_table_.Candidates().WalkSnapshots(board_key, [&](const EntrySnapshot& entry, Entry&) {
+      if (entry.IsProven()) {
+        if (actual_proofs && hand_is_equal_or_superior(hand, entry.GetHand())) {
+          facts.proven_len = std::min(facts.proven_len, MateLen{entry.ProvenLen()});
+        }
+      } else if (entry.IsDisproven() && hand_is_equal_or_superior(entry.GetHand(), hand)) {
+        facts.disproven = true;
+      }
+      return !facts.disproven;
+    });
+    return facts;
   }
 
   /// 見つからないときだけ計算コストの高い `eval_func` で初期値を計算する。
@@ -260,25 +303,13 @@ class TranspositionTableImpl {
   bool ClearPvChainComplete(const Node& n, Hand hand, MateLen len, PieceCount unused) {
     const Context context = BuildContext(n);
     bool cleared = false;
-    auto itr = context.range_begin;
-    for (std::size_t scanned = 0; scanned < itr.RangeSize(); ++scanned, ++itr) {
-      const auto header = itr->LoadHeader();
-      if (header.IsNull()) {
-        break;
-      }
-      if (!header.IsFor(context.board_key)) {
-        continue;
-      }
-      const std::lock_guard lock{*itr};
-      if (!itr->IsFor(context.board_key)) {
-        continue;
-      }
-      if (itr->IsProven() && itr->GetHand() == hand && itr->ProvenLen() == len && itr->Unused() == unused &&
-          itr->IsPvChainComplete()) {
-        itr->ClearPvChainComplete();
+    context.candidates.WalkLocked(context.board_key, [&](Entry& entry) {
+      if (entry.IsProven() && entry.GetHand() == hand && entry.ProvenLen() == len && entry.Unused() == unused &&
+          entry.IsPvChainComplete()) {
+        entry.ClearPvChainComplete();
         cleared = true;
       }
-    }
+    });
     return cleared;
   }
 
@@ -287,24 +318,12 @@ class TranspositionTableImpl {
   std::uint32_t InvalidateProven(const Node& n) {
     const Context context = BuildContext(n);
     std::uint32_t removed = 0;
-    auto itr = context.range_begin;
-    for (std::size_t scanned = 0; scanned < itr.RangeSize(); ++scanned, ++itr) {
-      const auto header = itr->LoadHeader();
-      if (header.IsNull()) {
-        break;
-      }
-      if (!header.IsFor(context.board_key)) {
-        continue;
-      }
-      const std::lock_guard lock{*itr};
-      if (!itr->IsFor(context.board_key)) {
-        continue;
-      }
-      if (itr->IsProven() && hand_is_equal_or_superior(context.hand, itr->GetHand())) {
-        itr->InvalidateBoardKey();
+    context.candidates.WalkLocked(context.board_key, [&](Entry& entry) {
+      if (entry.IsProven() && hand_is_equal_or_superior(context.hand, entry.GetHand())) {
+        entry.InvalidateBoardKey();
         ++removed;
       }
-    }
+    });
     return removed;
   }
 
@@ -313,25 +332,16 @@ class TranspositionTableImpl {
   template <typename Callback>
   void ForEachEntry(const Node& n, Callback&& callback) {  // NOLINT(cppcoreguidelines-missing-std-forward)
     const Context context = BuildContext(n);
-    auto itr = context.range_begin;
-    for (std::size_t scanned = 0; scanned < itr.RangeSize(); ++scanned, ++itr) {
-      EntrySnapshot entry;
-      const auto probe_result = itr->ProbeSnapshot(context.board_key, entry);
-      if (probe_result == Entry::ProbeResult::kNull) {
-        break;
-      }
-      if (probe_result == Entry::ProbeResult::kKeyMismatch) {
-        continue;
-      }
+    std::size_t scanned = 0;
+    context.candidates.WalkSnapshots(context.board_key, [&](const EntrySnapshot& entry, Entry&) {
       if constexpr (std::is_same_v<std::invoke_result_t<Callback&, const Context&, const EntrySnapshot&, std::size_t>,
                                    bool>) {
-        if (!callback(context, entry, scanned)) {
-          break;
-        }
+        return callback(context, entry, scanned++);
       } else {
-        callback(context, entry, scanned);
+        callback(context, entry, scanned++);
+        return true;
       }
-    }
+    });
   }
 
   /// 有限専有探索用。board不一致/nullを含む全physical slotを予算へ計上する。
@@ -345,25 +355,20 @@ class TranspositionTableImpl {
   template <typename Consume, typename Callback, typename Observer>
   bool ForEachEntryBudgeted(const Node& n, Consume&& consume, Callback&& callback, Observer&& observer) {
     const Context context = BuildContext(n);
-    auto itr = context.range_begin;
-    for (std::size_t scanned = 0; scanned < itr.RangeSize(); ++scanned, ++itr) {
-      if (!consume()) {
+    bool within_budget = true;
+    std::size_t scanned = 0;
+    context.candidates.WalkSlots(context.board_key, [&](Entry& slot) {
+      within_budget = consume();
+      if (!within_budget) {
         return false;
       }
-      observer(&*itr);
+      observer(&slot);
       EntrySnapshot entry;
-      const auto probe_result = itr->ProbeSnapshot(context.board_key, entry);
-      if (probe_result == Entry::ProbeResult::kNull) {
-        return true;
-      }
-      if (probe_result == Entry::ProbeResult::kKeyMismatch) {
-        continue;
-      }
-      if (!callback(context, entry, scanned)) {
-        return true;
-      }
-    }
-    return true;
+      const auto probed = slot.ProbeSnapshot(context.board_key, entry);
+      return probed == Entry::ProbeResult::kHit ? callback(context, entry, scanned++)
+                                                : probed != Entry::ProbeResult::kNull;
+    });
+    return within_budget;
   }
 
   /// 不変TTの完全読取だけを再利用する。lookup/実snapshot評価/physical readを予算へ課金する。
@@ -444,25 +449,16 @@ class TranspositionTableImpl {
                          Move move,
                          Callback&& callback) {  // NOLINT(cppcoreguidelines-missing-std-forward)
     const Context context = BuildChildContext(n, move);
-    auto itr = context.range_begin;
-    for (std::size_t scanned = 0; scanned < itr.RangeSize(); ++scanned, ++itr) {
-      EntrySnapshot entry;
-      const auto probe_result = itr->ProbeSnapshot(context.board_key, entry);
-      if (probe_result == Entry::ProbeResult::kNull) {
-        break;
-      }
-      if (probe_result == Entry::ProbeResult::kKeyMismatch) {
-        continue;
-      }
+    std::size_t scanned = 0;
+    context.candidates.WalkSnapshots(context.board_key, [&](const EntrySnapshot& entry, Entry&) {
       if constexpr (std::is_same_v<std::invoke_result_t<Callback&, const Context&, const EntrySnapshot&, std::size_t>,
                                    bool>) {
-        if (!callback(context, entry, scanned)) {
-          break;
-        }
+        return callback(context, entry, scanned++);
       } else {
-        callback(context, entry, scanned);
+        callback(context, entry, scanned++);
+        return true;
       }
-    }
+    });
   }
 
   void StoreAfter(const Node& n, Move move, const SearchResult& result) {
@@ -480,34 +476,37 @@ class TranspositionTableImpl {
   double CalculateHashRate() const {
     const auto regular_hash_rate = regular_table_.CalculateHashRate();
     const auto rep_hash_rate = repetition_table_.CalculateHashRate();
-    // 通常TT : 千日手テーブル = kRegularRepetitionRatio : 1 - kRegularRepetitionRatio
+    // 通常TT : 千日手表 = kRegularRepetitionRatio : 1 - kRegularRepetitionRatio
     return kRegularRepetitionRatio * regular_hash_rate + (1 - kRegularRepetitionRatio) * rep_hash_rate;
   }
 
-  /// 千日手テーブルは都度 GC しているため何もしない。`RegularGcDeferred()` の間は何もせず 0 件の結果を返す。
-  auto CollectGarbage(double gc_removal_ratio, Color or_color) {
-    return CollectRegularGarbage(gc_removal_ratio, or_color);
-  }
+  void SetKeepProven(bool keep) { regular_table_.SetKeepProven(keep); }
 
-  /// `keep_proven` が true なら proven final をできるだけ残す（`RegularTable::CollectGarbage`）。
-  auto CollectGarbage(double gc_removal_ratio,
-                      Color or_color,
-                      bool keep_proven,
-                      const std::function<void()>& progress = {}) {
-    return CollectRegularGarbage(gc_removal_ratio, or_color, keep_proven, std::cref(progress));
-  }
+  /// 手数つきの不詰を覚える表を付ける。nullptr で外す。ほかの thread がこの TT を使わない間だけ呼ぶ。
+  void SetLengthBounds(LengthBoundTable* bounds) { length_bounds_ = bounds; }
 
   auto& GetRegularTable() { return regular_table_; }
   auto& GetRepetitionTable() { return repetition_table_; }
 
  private:
-  template <typename... Args>
-  auto CollectRegularGarbage(Args... args) {
-    using Stats = decltype(regular_table_.CollectGarbage(args...));
-    if (RegularGcDeferred()) {
-      return Stats();
-    }
-    return regular_table_.CollectGarbage(args...);
+  static constexpr std::uint64_t kMegaByte = std::uint64_t{1024} * 1024;
+
+  struct HashBytes {
+    std::size_t regular;
+    std::size_t repetition;
+  };
+
+  static HashBytes SplitHash(std::uint64_t hash_size_mb) {
+    const auto bytes = hash_size_mb * kMegaByte;
+    const auto regular_bytes = static_cast<std::uint64_t>(static_cast<double>(bytes) * kRegularRepetitionRatio);
+    return {static_cast<std::size_t>(regular_bytes), static_cast<std::size_t>(bytes - regular_bytes)};
+  }
+
+  /// `Resize()` に渡した MB 数を件数から戻す。各表は件数をバケットの倍数へ切り捨てるので、合計を切り上げる。
+  static std::uint64_t HashSizeMb(std::uint64_t regular_entries, std::uint64_t repetition_entries) {
+    const auto bytes =
+        regular_entries * RegularTable::kSizePerEntry + repetition_entries * RepetitionTable::kSizePerEntry;
+    return (bytes + kMegaByte - 1) / kMegaByte;
   }
 
   Context BuildContext(const Node& n) {
@@ -522,7 +521,9 @@ class TranspositionTableImpl {
             depth,
             &n.Pos(),
             regular_table_.CurrentProtectionGeneration(),
-            regular_table_.PointerOf(board_key)};
+            regular_table_.Candidates(),
+            n.OrColor(),
+            length_bounds_};
   }
 
   Context BuildChildContext(const Node& n, Move move) {
@@ -539,7 +540,9 @@ class TranspositionTableImpl {
             depth,
             nullptr,
             regular_table_.CurrentProtectionGeneration(),
-            regular_table_.PointerOf(board_key)};
+            regular_table_.Candidates(),
+            n.OrColor(),
+            length_bounds_};
   }
 
   void ReleaseWriteUndo() {
@@ -553,6 +556,7 @@ class TranspositionTableImpl {
 
   std::atomic_bool pv_integrity_failed_{false};
   std::atomic_bool memo_definition_proofs_{false};
+  LengthBoundTable* length_bounds_{nullptr};  ///< 非所有
 };
 }  // namespace detail
 

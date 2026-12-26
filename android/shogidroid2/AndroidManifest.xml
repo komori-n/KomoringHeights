@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- @PACKAGE@ は script/build_shogidroid2_apk.py が置き換える。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="@PACKAGE@">
+
+    <!-- extractNativeLibs: ShogiDroid2 は nativeLibraryDir の lib*.so を実行するので、展開させる。 -->
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name">
+        <activity
+            android:name="io.github.komori_n.komoringheights.oex.InfoActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- ShogiDroid2 はこの action を持つ activity を queryIntentActivities で探す。 -->
+            <intent-filter>
+                <action android:name="intent.shogi.provider.ENGINE" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

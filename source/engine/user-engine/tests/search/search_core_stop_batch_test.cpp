@@ -21,13 +21,12 @@ class StopBatchRig {
   explicit StopBatchRig(std::uint64_t node_limit)
       : monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                  &stop_,
-                 /*tt_capacity=*/1,
                  /*pv_interval_ms=*/1000,
                  kTimeLimitMs,
                  node_limit,
                  /*num_threads=*/1,
                  [this] { return now_; }},
-        core_{monitor_, tt_, root_moves_, 0, false, false, 1, false} {
+        core_{monitor_, tt_, root_moves_, 0, false, 1, false} {
     tt_.Resize(1);
   }
 

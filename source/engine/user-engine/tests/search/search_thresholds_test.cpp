@@ -78,8 +78,4 @@ TEST(SearchThresholdsTest, NextThresholds_SaturatesWithLargeThreadId) {
   EXPECT_EQ(next.thpn, kInfinitePnDn);
   EXPECT_EQ(next.thdn, kInfinitePnDn);
 }
-
-TEST(SearchThresholdsTest, GcRemovalRatioValue) {
-  EXPECT_DOUBLE_EQ(kGcRemovalRatio, 0.4);
-}
 }  // namespace komori::search

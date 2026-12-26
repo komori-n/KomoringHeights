@@ -443,6 +443,8 @@ struct ResolveMateStageState {
   NarrowDefenseFailureLog tie_probe_failures;
   // 千日手候補つき OR の主ループが node 上限で失敗した局面(盤面と OR 側持駒)。経路には依存させない。
   std::set<std::pair<Key, std::uint64_t>> repetition_or_failures;
+  // 千日手候補つき OR の主ループで候補を kPvProbeLimit 以上読んでも詰まなかった局面。構築の間は消さない。
+  std::set<std::pair<Key, std::uint64_t>> exhausted_repetition_ors;
   // ResolveMateOr の葉評価 probe が node 上限で打ち切られた手(OR の盤面、OR 側持駒、手)と、そのときの値。
   // 構築の間は消さず、同じ手は1回だけ probe する。経路には依存させない。
   std::map<std::tuple<Key, std::uint64_t, Move>, LookupEntry> leaf_probe_cutoffs;
@@ -456,6 +458,8 @@ struct ResolveMateStageState {
   // 祖先が経路に無ければ詰むことがある。千日手は詰み側に不利にしか働かないので、祖先がそろえば同じ失敗になる。
   std::map<std::tuple<Key, std::uint64_t, MateLen, bool, bool>, std::vector<std::vector<RepetitionAncestor>>>
       resolve_failures;
+  // 枠切れした組み直しをやり直す間だけ true。常に立てると、ほかの局面と共有する証明が縮まず、長手数の手順が伸びる。
+  bool budget_retry{false};
   // ResolveMate 1 回の中で千日手候補つき OR が使った node 数。上限は kPvLargeStageLimit。
   std::uint64_t repetition_or_stage_nodes{0};
   // 短い詰みを探した OR(盤面と OR 側持駒)。同じ局面では手順構築の間に1回だけ探す。

@@ -163,20 +163,46 @@ common_sources=(
   srcs/dummy_engine.cpp
 )
 
-"$compiler" \
-  -std=c++17 -fno-exceptions -O2 -MMD -MP -fpermissive \
-  -DUNICODE -DNO_EXCEPTIONS -DTARGET_CPU=\""$target_cpu"\" -DUSER_ENGINE \
-  -g -w -pthread \
-  "${extra_cppflags[@]}" \
-  -I../../../third-party/saturation_arithmetic \
-  -Isrcs \
-  -isystem ../.. \
-  -Itests \
-  -I. \
-  -o "$out" \
-  "$probe_src" \
-  "${common_sources[@]}" \
-  "${extra_ldflags[@]}" \
-  -lpthread
+# 翻訳単位ごとに compile するのは、並列に流し、ccache で worktree をまたいで再利用するため（まとめて渡すと ccache を通らない）。
+compile=("$compiler")
+if command -v ccache >/dev/null && [[ "$(basename "$(readlink -f "$(command -v "$compiler")")")" != ccache ]]; then
+  compile=(ccache "$compiler")
+fi
+cppflags=(
+  -std=c++17 -fno-exceptions -O2 -fpermissive
+  -DUNICODE -DNO_EXCEPTIONS -DTARGET_CPU=\""$target_cpu"\" -DUSER_ENGINE
+  -g -w -pthread
+  "${extra_cppflags[@]}"
+  -I../../../third-party/saturation_arithmetic
+  -Isrcs
+  -isystem ../..
+  -Itests
+  -I.
+)
+
+objdir="$(mktemp -d)"
+trap 'rm -rf "$objdir"' EXIT
+jobs="$(getconf _NPROCESSORS_ONLN)"
+if [[ "${MAX_JOBS:-}" =~ ^[1-9][0-9]*$ ]] && ((MAX_JOBS < jobs)); then
+  jobs="$MAX_JOBS"
+fi
+pids=()
+objects=()
+failed=0
+for src in "$probe_src" "${common_sources[@]}"; do
+  object="$objdir/${#objects[@]}.o"
+  objects+=("$object")
+  while (($(jobs -rp | wc -l) >= jobs)); do
+    wait -n || failed=1
+  done
+  "${compile[@]}" "${cppflags[@]}" -c "$src" -o "$object" &
+  pids+=("$!")
+done
+for pid in "${pids[@]}"; do
+  wait "$pid" || failed=1
+done
+((failed == 0)) || exit 1
+
+"$compiler" "${cppflags[@]}" -o "$out" "${objects[@]}" "${extra_ldflags[@]}" -lpthread
 
 echo "$out"

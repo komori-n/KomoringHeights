@@ -67,15 +67,20 @@ bool RefineStage::HasReachedRefinementGoal(const PvValidator& validator,
                                            std::optional<MovesFromRoot>& last_successful_pv,
                                            std::optional<NodeValue>& selected_root_update) {
   const auto& refinement_max_len = core_.OptionalPvRefinementMaxLen();
-  if (!refinement_max_len || !selected_root_update || selected_root_update->effective_unused != 0 ||
-      !last_successful_pv || last_successful_pv->size() > static_cast<std::size_t>(refinement_max_len->Len()) ||
-      !validator || core_.ShouldStop() || !validator(*last_successful_pv) ||
-      !ValidatePvSuffix(n, *last_successful_pv, nullptr)) {
+  return refinement_max_len && IsRefinementGoalPv(validator, n, last_successful_pv, selected_root_update,
+                                                  static_cast<std::size_t>(refinement_max_len->Len()));
+}
+
+bool RefineStage::IsRefinementGoalPv(const PvValidator& validator,
+                                     Node& n,
+                                     const std::optional<MovesFromRoot>& pv,
+                                     const std::optional<NodeValue>& update,
+                                     std::size_t max_len) {
+  if (!update || update->effective_unused != 0 || !pv || pv->size() > max_len || !validator || core_.ShouldStop() ||
+      !validator(*pv) || !ValidatePvSuffix(n, *pv, nullptr)) {
     return false;
   }
-  const auto undo = RollForwardScoped(
-      n,
-      Span<const Move>{last_successful_pv->empty() ? nullptr : &(*last_successful_pv)[0], last_successful_pv->size()});
+  const auto undo = RollForwardScoped(n, Span<const Move>{pv->empty() ? nullptr : &(*pv)[0], pv->size()});
   return n.GetNodeType() == NodeType::kAndNode && n.Pos().in_check() && n.Pos().is_mated() && Count(n.OrHand()) == 0;
 }
 

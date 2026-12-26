@@ -327,6 +327,85 @@ TEST_F(LocalExpansionTest, MergeFinalSkipsUnknownMove) {
   EXPECT_FALSE(lhs.GetView().GetResult(0).IsFinal());
 }
 
+class LocalExpansionLazyOpenTest : public testing::Test {
+ protected:
+  LocalExpansionLazyOpenTest() { tt_.Resize(16); }
+
+  LocalExpansion Expand() {
+    return {ExactLenTag{},    Span<ExtMove>{moves_.data(), moves_.size()}, tt_, *node_, VisitState::kRevisited,
+            MateLen::MaxLen()};
+  }
+  void UpdatePromotion(LocalExpansion& expansion, PnDn pn) {
+    const auto i = expansion.GetView().GetOrderIndex(promoted_);
+    ASSERT_TRUE(i.has_value());
+    expansion.Update(&tt_, *node_, *i, tt::SearchResult::MakeUnknown(pn, kPnDnUnit));
+  }
+
+  const Move promoted_ = make_move_promote(SQ_73, SQ_72, B_PAWN);
+  const Move unpromoted_ = make_move(SQ_73, SQ_72, B_PAWN);
+  ::TestNode node_{"4k4/9/2P6/9/9/9/9/9/4K4 b - 1", NodeType::kOrNode};
+  tt::TranspositionTable tt_;
+  std::array<ExtMove, 2> moves_{{{promoted_, 0}, {unpromoted_, 0}}};
+};
+
+TEST_F(LocalExpansionLazyOpenTest, OpensNonPromotionWithCostAtThreshold) {
+  const EdgeCostScope main_search;
+  const PnDn threshold = detail::kNonPromotionOpenPn;
+  {
+    LocalExpansion expansion = Expand();
+    UpdatePromotion(expansion, threshold - 1);
+    EXPECT_FALSE(expansion.GetView().GetOrderIndex(unpromoted_).has_value());
+
+    UpdatePromotion(expansion, threshold);
+    const auto i = expansion.GetView().GetOrderIndex(unpromoted_);
+    ASSERT_TRUE(i.has_value());
+    EXPECT_GE(expansion.EdgeCostAt(*i), threshold);
+    EXPECT_GT(expansion.GetView().GetResult(*i).Pn(), threshold);
+
+    // 読んだ後の値にもコストを足し、TT には足さない値を書く。
+    expansion.Update(&tt_, *node_, *i, tt::SearchResult::MakeUnknown(3 * kPnDnUnit, kPnDnUnit));
+    const auto searched = expansion.GetResult(unpromoted_);
+    ASSERT_TRUE(searched.has_value());
+    EXPECT_GE(searched->Pn(), 3 * kPnDnUnit + threshold);
+  }
+  EXPECT_EQ(tt_.RetrieveAfter<LookupMode::kExactLen>(*node_, unpromoted_).result.Pn(), 3 * kPnDnUnit);
+
+  // 展開し直しても、TT にある成の pn から同じ手を同じコストで公開する。
+  LocalExpansion reexpanded = Expand();
+  const auto i = reexpanded.GetView().GetOrderIndex(unpromoted_);
+  ASSERT_TRUE(i.has_value());
+  EXPECT_GE(reexpanded.EdgeCostAt(*i), threshold);
+  EXPECT_GE(reexpanded.GetView().GetResult(*i).Pn(), 3 * kPnDnUnit + threshold);
+}
+
+TEST_F(LocalExpansionLazyOpenTest, SettledPromotionOpensNonPromotionWithoutCost) {
+  const EdgeCostScope main_search;
+  LocalExpansion expansion = Expand();
+  expansion.Update(nullptr, *node_, 0, tt::SearchResult::MakeDisproven(HAND_ZERO));
+  const auto i = expansion.GetView().GetOrderIndex(unpromoted_);
+  ASSERT_TRUE(i.has_value());
+  EXPECT_LT(expansion.EdgeCostAt(*i), detail::kNonPromotionOpenPn);
+}
+
+TEST_F(LocalExpansionLazyOpenTest, KeepsNonPromotionClosedOutsideMainSearch) {
+  LocalExpansion expansion = Expand();
+  UpdatePromotion(expansion, 100 * kPnDnUnit);
+  EXPECT_FALSE(expansion.GetView().GetOrderIndex(unpromoted_).has_value());
+}
+
+TEST_F(LocalExpansionLazyOpenTest, KeepsEvasionsClosedUntilPredecessorIsFinal) {
+  const EdgeCostScope main_search;
+  TestNode node{"4k4/9/9/9/9/9/9/9/4K4 w pg 1", NodeType::kAndNode};
+  std::array<ExtMove, 2> moves{{
+      {make_move_drop(PAWN, SQ_53, WHITE), 0},
+      {make_move_drop(GOLD, SQ_53, WHITE), 0},
+  }};
+  const Span<ExtMove> move_span{moves.data(), moves.size()};
+  LocalExpansion expansion{ExactLenTag{}, move_span, tt_, *node, VisitState::kRevisited, MateLen::MaxLen()};
+  expansion.Update(nullptr, *node, 0, tt::SearchResult::MakeUnknown(kPnDnUnit, 1000 * kPnDnUnit));
+  EXPECT_FALSE(expansion.GetView().GetOrderIndex(moves[1].move).has_value());
+}
+
 TEST(LocalExpansionMergeFinalTest, DoesNotMergeFinalMoveInactiveOnlyOnLhs) {
   TestNode node{"4k4/9/2P6/9/9/9/9/9/4K4 b - 1", NodeType::kOrNode};
   tt::TranspositionTable tt;

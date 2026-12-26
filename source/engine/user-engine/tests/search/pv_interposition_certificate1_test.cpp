@@ -1265,8 +1265,8 @@ TEST_F(PvInterpositionCertificateTest, PositiveBaselineKeepsLongInvalidResponses
   TestNode n{"8k/6+P2/8p/9/9/9/9/9/R8 b Prb 1", NodeType::kOrNode};
   nodes_ = 0;
   n.Pos().set_nodes(&nodes_);
-  SearchMonitor bounded{Span<std::atomic_uint64_t*>{counters_}, &stop_, 1, 1000, 200, 50000, 1};
-  auto solving = std::make_unique<SearchCore>(bounded, tt_, moves_, 0, false, false, 1, false);
+  SearchMonitor bounded{Span<std::atomic_uint64_t*>{counters_}, &stop_, 1000, 200, 50000, 1};
+  auto solving = std::make_unique<SearchCore>(bounded, tt_, moves_, 0, false, 1, false);
   solving->PushExpansion(*n, VisitState::kFirstVisit, MateLen{15}, ExactLenTag{});
   const auto searched = solving->IterativeDeepeningSearch(*n, {});
   solving->PopExpansion();

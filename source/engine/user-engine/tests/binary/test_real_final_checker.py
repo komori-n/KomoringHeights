@@ -1,7 +1,7 @@
 """実binary（pv_mate1_scan）を使う最終PV検査のテスト。
 
 通常の `make test` には含めず、`make test-binary` で実行する。binaryが無いときは skip せず失敗する。
-build は `script/build_pv_mate1_scan.sh` で行う。KH_FINAL_PV_CHECKER で別のbinaryを指定できる。
+`make test-binary` が build してから実行する。KH_FINAL_PV_CHECKER で別のbinaryを指定できる。
 """
 
 import os
@@ -57,6 +57,18 @@ class RealFinalCheckerTest(unittest.TestCase):
                     REAL_FINAL_CHECKER, template.format(hand), moves, history=[], report_unused=True
                 )
                 self.assertEqual(result, {"pass": True, "reason": None, "terminal": "strict", "unused": unused})
+
+    def test_real_checker_rejects_moves_not_in_legal_list(self):
+        command = [str(REAL_FINAL_CHECKER), "--sfen", "9/5G2k/7R1/9/5B3/9/9/9/9 b N 1", "--moves"]
+        for mode in ([], ["--probe-current"], ["--verify-pv"]):
+            for move in ("resign", "win", "0000", "1a1a"):
+                with self.subTest(mode=mode, move=move):
+                    result = subprocess.run(command + [move] + mode, capture_output=True, check=False)
+                    self.assertEqual(result.returncode, 3)
+        for mode in ([], ["--probe-current"]):
+            with self.subTest(mode=mode):
+                result = subprocess.run(command + ["2c2b+"] + mode, capture_output=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_real_history_final_and_repetition_rejection(self):
         sfen = "k8/9/3+R5/9/9/9/8+B/9/9 b Rb4g4s4n4l18p 1"

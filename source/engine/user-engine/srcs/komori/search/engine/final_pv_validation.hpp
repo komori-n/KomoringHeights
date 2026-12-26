@@ -8,15 +8,7 @@
 
 namespace komori::diagnostic {
 
-enum class FinalPvTerminal {
-  kInvalid,
-  kStrict,
-  kImmediate,
-  kDescendingLongEffect,
-  kActualCaptureTree,
-  kInvalidMoveInterposition,
-  kReturnRule
-};
+enum class FinalPvTerminal { kInvalid, kStrict, kImmediate, kDescendingLongEffect, kActualCaptureTree, kReturnRule };
 
 /// 形の判定に当たらない終端を返却則の solver で読む上限(読みの回数)。
 inline constexpr std::uint64_t kFinalPvReturnRuleReads = 200'000;
@@ -45,8 +37,8 @@ inline bool IsReturnRuleTerminal(Node& node,
   if (node.GetNodeType() != NodeType::kAndNode || !node.Pos().in_check()) {
     return false;
   }
-  search::RetSqOracle oracle{search::memo_exact::ExactSolver{
-      reads, search::memo_exact::ExactSolver::Clock::time_point::max(), search::memo_exact::Rule::kRetSq}};
+  search::RetSqOracle oracle{
+      search::memo_exact::ExactSolver{reads, search::memo_exact::ExactSolver::Clock::time_point::max()}};
   oracle.Solver().SetStopCheck([&](std::uint64_t) { return !consume || !consume(); });
   const auto answer = oracle.Within(node, 0);
   return answer.IsMate() && !answer.budget_out;
@@ -70,9 +62,6 @@ inline FinalPvTerminal VerifyFinalPv(Node& node,
   }
   if (search::IsStrictPvTerminal(node, line)) {
     return step() ? FinalPvTerminal::kStrict : FinalPvTerminal::kInvalid;
-  }
-  if (search::HasInvalidMoveInterpositionTerminal(node, line)) {
-    return step() ? FinalPvTerminal::kInvalidMoveInterposition : FinalPvTerminal::kInvalid;
   }
   search::PvCaptureTerminalStatus status;
   if (!allow_certified) {

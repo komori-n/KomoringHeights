@@ -115,6 +115,12 @@ void RefineStage::RefinePvConstruction(ConstructPvFrame& f,
       }
       break;
     }
+    if (f.request.enough_len != 0 && last_successful_pv && last_successful_pv->size() <= f.request.enough_len &&
+        (!f.request.enough_len_needs_goal ||
+         IsRefinementGoalPv(validator, n, last_successful_pv, selected_root_update, f.request.enough_len))) {
+      exit_reason = PvExitReason::kRefinementGoal;
+      break;
+    }
     const bool iteration_start_had_witness = static_cast<bool>(selected_root_result);
     const auto iteration_start_len =
         last_successful_pv ? last_successful_pv->size() : std::numeric_limits<std::size_t>::max();

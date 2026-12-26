@@ -201,7 +201,7 @@ TEST_F(PvWorkBudgetTest, ReplayIgnoresCapturedClockButKeepsNodeLimitAndStop) {
   std::atomic_uint64_t nodes{100};
   std::atomic_bool stop{false};
   NodeCounters counters{&nodes};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters}, &stop, 1, 0, 1, 102, 1, [&] { return now; }};
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters}, &stop, 0, 1, 102, 1, [&] { return now; }};
   now = 10000;
   ASSERT_TRUE(monitor.ShouldStop(0, true));
   ASSERT_NE(monitor.StopReason() & kTimeLimit, 0U);
@@ -215,7 +215,7 @@ TEST_F(PvWorkBudgetTest, ReplayIgnoresCapturedClockButKeepsNodeLimitAndStop) {
   EXPECT_NE(monitor.StopReason() & kNodeLimit, 0U);
 
   nodes = 0;
-  SearchMonitor stopped{Span<std::atomic_uint64_t*>{counters}, &stop, 1, 0, 1, 102, 1, [&] { return now; }};
+  SearchMonitor stopped{Span<std::atomic_uint64_t*>{counters}, &stop, 0, 1, 102, 1, [&] { return now; }};
   stopped.SetReplayWorkOnly(true);
   stop = true;
   EXPECT_TRUE(stopped.ShouldStop(0));

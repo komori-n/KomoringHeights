@@ -111,12 +111,10 @@ struct PvInterpositionCandidateEvidence {
   std::optional<int> distance;
   bool defender_effect{};
   bool cross_point{};
-  bool valid_move_interposition{};
   std::optional<PvVirtualCaptureEvidence> virtual_capture;
   // 形だけの無効合の捕獲直後native H/R。actual_childの選択辺に依存しない除外上界だけに使う。
   std::optional<PvVirtualCaptureEvidence> far_capture;
   bool invalid{};
-  bool invalid_drop{};
   bool removed{};
 };
 
@@ -130,6 +128,8 @@ struct PvInterpositionBatchEvidence {
   Move baseline_move{MOVE_NONE};
   PvNodePtr<const PvProofCertificateNode> baseline_proof;
   MateLen valid_len{MateLen::Zero()};
+  // 返却則の基準Mがここまで達するとみなした手数。合成したRを返却則の読みで確かめられたときだけ上げる。
+  MateLen accepted_baseline{MateLen::Zero()};
   MateLen rule_upper{MateLen::Zero()};
   bool PvMemoryReady() const {
     return sfen.AdoptCurrent() && moves_from_start.AdoptCurrent() && candidates.AdoptCurrent();
@@ -340,7 +340,6 @@ inline void ObserveInterpositionGeometry(const Node& n, PvInterpositionCandidate
     row.defender_effect =
         HasUnpinnedDefenderEffectTo(n, to_sq(row.move), is_drop(row.move) ? SQ_NB : from_sq(row.move));
     row.cross_point = MayNeedCrossPointCheck(n, to_sq(row.move));
-    row.valid_move_interposition = !is_drop(row.move) && IsValidMoveInterposition(n, row.move);
   }
 }
 
@@ -435,8 +434,7 @@ inline bool IsFixedPvInterpositionSupport(const PvInterpositionCandidateEvidence
   const bool needs_virtual = NeedsInterpositionVirtualProof(row);
   const bool static_invalid =
       is_drop(row.move) && row.distance && *row.distance >= 2 && !row.defender_effect && !needs_virtual;
-  return !row.distance || (!is_drop(row.move) && row.valid_move_interposition) ||
-         (is_drop(row.move) && !needs_virtual && !static_invalid);
+  return !is_drop(row.move) || !row.distance || (!needs_virtual && !static_invalid);
 }
 
 /// 輸送予算は、現在のqueryを阻害しない独立Bの個別比較だけに配る。未取得VはBへ使わない。
@@ -480,6 +478,35 @@ inline std::vector<std::size_t> PlanPvFixedBaselineAcquisitionRows(const PvInter
   return selected;
 }
 
+/// この打合を返却則で無駄合とするのに、基準Mが達していなければならない手数。
+/// 仮想比較を要する打合は r(s) <= M、形だけの無効合(空中の合)は捕獲後の手数 <= M が条件である。
+inline MateLen RequiredInterpositionBaseline(const PvInterpositionCandidateEvidence& row) {
+  if (NeedsInterpositionVirtualProof(row)) {
+    return row.virtual_capture ? row.virtual_capture->comparison_upper : MateLen::MaxLen();
+  }
+  const auto capture_upper = FixedCaptureInterpositionBranchUpper(row);
+  return capture_upper ? *capture_upper - 2 : MateLen::MaxLen();
+}
+
+/// 除外に使ってよい基準M。valid_len はMの上界なので使えない。
+/// 打合以外の応手があれば、その後に攻方の1手が要るので、読まなくても2手以上である。
+inline MateLen UsableInterpositionBaseline(const PvInterpositionBatchEvidence& batch) {
+  const bool has_non_drop =
+      std::any_of(batch.candidates.begin(), batch.candidates.end(), [](const auto& row) { return !is_drop(row.move); });
+  return std::max(batch.accepted_baseline, has_non_drop ? MateLen{2} : MateLen::Zero());
+}
+
+/// 無効合を valid_len だけで除けるか。Mの上界しか見ないので、除外には UsableInterpositionBaseline の条件も要る。
+inline bool IsRemovableUnderLooseBaseline(const PvInterpositionCandidateEvidence& row, MateLen valid_len) {
+  const auto capture_upper = FixedCaptureInterpositionBranchUpper(row);
+  return row.invalid && capture_upper && *capture_upper <= valid_len + kRedundantInterpositionLengthSlack &&
+         RequiredInterpositionBaseline(row) <= valid_len;
+}
+
+/// 玉方の局面 n の返却則の値が cap 手以下と読み切れるか。TTも証明書も使わない。
+/// falseは「確かめられない」で、cap を超えることの証明ではない。
+bool ConfirmsReturnRuleUpper(Node& n, MateLen cap);
+
 /// 部分比較のBは仮想比較に依存しない完成応手だけに固定する。支持応手は必ず保持する。
 inline void ComposeFixedBaselineInterpositionBatch(PvInterpositionBatchEvidence& batch) {
   batch.valid_len = MateLen::Zero();
@@ -489,9 +516,8 @@ inline void ComposeFixedBaselineInterpositionBatch(PvInterpositionBatchEvidence&
     const bool needs_virtual = NeedsInterpositionVirtualProof(row);
     const bool static_invalid =
         is_drop(row.move) && row.distance && *row.distance >= 2 && !row.defender_effect && !needs_virtual;
-    row.invalid_drop = static_invalid || (needs_virtual && row.virtual_capture &&
-                                          row.virtual_capture->comparison_upper <= row.child_rule_upper + 1);
-    row.invalid = row.invalid_drop;  // 移動合駒の相互分類はこの契約に取り込まない。
+    row.invalid = static_invalid || (needs_virtual && row.virtual_capture &&
+                                     row.virtual_capture->comparison_upper <= row.child_rule_upper + 1);
     if (IsFixedPvInterpositionSupport(row) && row.child_rule_upper + 1 > batch.valid_len) {
       batch.valid_len = row.child_rule_upper + 1;
       batch.baseline_move = row.move;
@@ -499,10 +525,10 @@ inline void ComposeFixedBaselineInterpositionBatch(PvInterpositionBatchEvidence&
     }
   }
   batch.rule_upper = MateLen::Zero();
+  const MateLen baseline = UsableInterpositionBaseline(batch);
   for (auto& row : batch.candidates) {
-    const auto capture_upper = FixedCaptureInterpositionBranchUpper(row);
-    row.removed = batch.valid_len != MateLen::Zero() && row.invalid_drop && capture_upper &&
-                  *capture_upper <= batch.valid_len + kRedundantInterpositionLengthSlack;
+    row.removed = batch.valid_len != MateLen::Zero() && IsRemovableUnderLooseBaseline(row, batch.valid_len) &&
+                  RequiredInterpositionBaseline(row) <= baseline;
     if (!row.removed) {
       batch.rule_upper = std::max(batch.rule_upper, row.child_rule_upper + 1);
     }
@@ -510,27 +536,22 @@ inline void ComposeFixedBaselineInterpositionBatch(PvInterpositionBatchEvidence&
 }
 
 /// recorderの提案と、再検証済み値からの再計算に共通する規則。TTは参照しない。
+/// 返却則が無駄合にするのは打合だけなので、移動合は残し、基準にも数える。
 inline void ComposeInterpositionBatch(PvInterpositionBatchEvidence& batch) {
   if (batch.rule_version == 2) {
     ComposeFixedBaselineInterpositionBatch(batch);
     return;
   }
-  bool has_other_valid_response = false;
   for (auto& row : batch.candidates) {
     row.invalid = is_drop(row.move) && row.distance &&
                   ((*row.distance >= 2 && !row.defender_effect && !NeedsInterpositionVirtualProof(row)) ||
                    (NeedsInterpositionVirtualProof(row) && row.virtual_capture &&
                     row.virtual_capture->comparison_upper <= row.child_rule_upper + 1));
-    row.invalid_drop = row.invalid;
-    has_other_valid_response = has_other_valid_response || !row.distance || (is_drop(row.move) && !row.invalid);
   }
   batch.valid_len = MateLen::Zero();
   batch.baseline_move = MOVE_NONE;
   batch.baseline_proof.reset();
   for (auto& row : batch.candidates) {
-    if (!has_other_valid_response && row.distance && !is_drop(row.move) && !row.valid_move_interposition) {
-      row.invalid = true;
-    }
     if (!row.invalid && row.child_rule_upper + 1 > batch.valid_len) {
       batch.valid_len = row.child_rule_upper + 1;
       batch.baseline_move = row.move;
@@ -538,13 +559,45 @@ inline void ComposeInterpositionBatch(PvInterpositionBatchEvidence& batch) {
     }
   }
   batch.rule_upper = MateLen::Zero();
+  const MateLen baseline = UsableInterpositionBaseline(batch);
   for (auto& row : batch.candidates) {
-    const auto capture_upper = FixedCaptureInterpositionBranchUpper(row);
-    row.removed =
-        row.invalid && capture_upper && *capture_upper <= batch.valid_len + kRedundantInterpositionLengthSlack;
+    row.removed = IsRemovableUnderLooseBaseline(row, batch.valid_len) && RequiredInterpositionBaseline(row) <= baseline;
     if (!row.removed) {
       batch.rule_upper = std::max(batch.rule_upper, row.child_rule_upper + 1);
     }
+  }
+}
+
+/// accepted を基準Mとみなして合成し直す。読まずに認められる除外だけの上界より短くなるなら、confirm でRを確かめる。
+/// 確かめられなければ false を返し、batch は accepted で合成したまま残る。
+template <typename Confirm>
+inline bool ComposeWithAcceptedBaseline(PvInterpositionBatchEvidence& batch, MateLen accepted, const Confirm& confirm) {
+  batch.accepted_baseline = MateLen::Zero();
+  ComposeInterpositionBatch(batch);
+  if (accepted == MateLen::Zero()) {
+    return true;
+  }
+  const MateLen settled_upper = batch.rule_upper;
+  batch.accepted_baseline = accepted;
+  ComposeInterpositionBatch(batch);
+  return batch.rule_upper >= settled_upper || confirm(batch.rule_upper);
+}
+
+/// 確かめられる範囲で最も多くの無効合を除いて合成する。
+template <typename Confirm>
+inline void ComposeConfirmedInterpositionBatch(PvInterpositionBatchEvidence& batch, const Confirm& confirm) {
+  ComposeInterpositionBatch(batch);
+  std::vector<MateLen> baselines;
+  for (const auto& row : batch.candidates) {
+    if (IsRemovableUnderLooseBaseline(row, batch.valid_len)) {
+      baselines.push_back(RequiredInterpositionBaseline(row));
+    }
+  }
+  std::sort(baselines.begin(), baselines.end(), [](MateLen lhs, MateLen rhs) { return lhs > rhs; });
+  baselines.erase(std::unique(baselines.begin(), baselines.end()), baselines.end());
+  if (std::none_of(baselines.begin(), baselines.end(),
+                   [&](MateLen accepted) { return ComposeWithAcceptedBaseline(batch, accepted, confirm); })) {
+    ComposeWithAcceptedBaseline(batch, MateLen::Zero(), confirm);
   }
 }
 
@@ -560,8 +613,7 @@ inline PvRuleSupportPlan PlanIncompletePvRuleBatch(const PvInterpositionBatchEvi
     if (missing) {
       plan.missing.push_back(i);
     }
-    const bool fixed_valid = !row.distance || (is_drop(row.move) && !missing && !row.invalid_drop) ||
-                             (!is_drop(row.move) && row.valid_move_interposition);
+    const bool fixed_valid = !is_drop(row.move) || !row.distance || (!missing && !row.invalid);
     if (fixed_valid) {
       plan.fixed_baseline = std::max(plan.fixed_baseline, c);
     }
@@ -591,9 +643,7 @@ inline PvRuleSupportPlan PlanIncompletePvRuleBatch(const PvInterpositionBatchEvi
       return plan;
     }
     const bool missing = NeedsInterpositionVirtualProof(row) && !row.virtual_capture;
-    const bool unsettled_move =
-        !is_drop(row.move) && row.distance && !row.valid_move_interposition && plan.fixed_baseline == MateLen::Zero();
-    if (!row.invalid && !missing && !unsettled_move) {
+    if (!row.invalid && !missing) {
       plan.reason = "retained_high_support";
       return plan;
     }
@@ -1405,7 +1455,9 @@ inline bool detail::InterpositionProofReplay<Consume>::CompleteRule(
       row.child_rule_proof = children[i];
       row.child_rule_upper = children[i]->rule_upper;
     }
-    ComposeInterpositionBatch(*batch);  // 欠落Vを含むB/Rは選択用の未信頼提案だけ。
+    // 欠落Vを含むB/Rは選択用の未信頼提案だけなので、ここでは基準Mを確かめない。
+    batch->accepted_baseline = MateLen::MaxLen();
+    ComposeInterpositionBatch(*batch);
     std::optional<PvRuleSupportPlan> selected_plan;
     const MateLen before_baseline = batch->valid_len;
     MateLen all_upper{MateLen::Zero()};
@@ -1458,10 +1510,11 @@ inline bool detail::InterpositionProofReplay<Consume>::CompleteRule(
     if (!complete) {
       batch->rule_version = 2;
     }
+    const auto confirm = [&](MateLen upper) { return Checkpoint() && ConfirmsReturnRuleUpper(n_, upper); };
     if (far_capture_provider_) {
       // 形だけの無効合でCがBを超え、既存の捕獲上界で除外できない行だけ、捕獲直後のnative H/Rを取得する。
       // 除外しても残る行のC以下ではRが下がらないので、Cの大きい順に取得し、失敗した行のCも残る側へ加える。
-      ComposeInterpositionBatch(*batch);
+      ComposeConfirmedInterpositionBatch(*batch, confirm);
       const MateLen b = batch->valid_len;
       MateLen kept = MateLen::Zero();
       std::vector<std::size_t> order;
@@ -1492,7 +1545,7 @@ inline bool detail::InterpositionProofReplay<Consume>::CompleteRule(
         }
       }
     }
-    ComposeInterpositionBatch(*batch);  // C/VのsnapshotからBと全除外フラグを作り直す。
+    ComposeConfirmedInterpositionBatch(*batch, confirm);  // C/VのsnapshotからBと全除外フラグを作り直す。
     const bool certified = complete || std::any_of(batch->candidates.begin(), batch->candidates.end(),
                                                    [](const auto& row) { return row.removed; });
     if (!Checkpoint()) {
@@ -1539,7 +1592,7 @@ inline bool detail::InterpositionProofReplay<Consume>::CompleteRule(
       return Fail("rule_projection");
     }
     if (result->batch && result->batch->candidates[i].removed) {
-      invalid_drop_removed = invalid_drop_removed || result->batch->candidates[i].invalid_drop;
+      invalid_drop_removed = true;
       continue;
     }
     retained.emplace_back(actual->Children()[i].first, *children[i]->projection);
@@ -1721,7 +1774,7 @@ inline std::optional<PvInterpositionBatchVerification> detail::InterpositionProo
       return std::nullopt;
     }
     if (row.distance != recorded.distance || row.defender_effect != recorded.defender_effect ||
-        row.cross_point != recorded.cross_point || row.valid_move_interposition != recorded.valid_move_interposition) {
+        row.cross_point != recorded.cross_point) {
       return reject("geometry");
     }
     if (detail::NeedsInterpositionVirtualProof(row) && !recorded.virtual_capture && evidence.rule_version == 1) {
@@ -1788,7 +1841,12 @@ inline std::optional<PvInterpositionBatchVerification> detail::InterpositionProo
   if (!replay.Checkpoint()) {
     return std::nullopt;
   }
-  detail::ComposeInterpositionBatch(checked);
+  // 基準Mの主張はそのまま信用せず、同じRを読み直す。
+  if (!detail::ComposeWithAcceptedBaseline(checked, evidence.accepted_baseline, [&](MateLen upper) {
+        return replay.Checkpoint() && detail::ConfirmsReturnRuleUpper(n, upper);
+      })) {
+    return reject("unconfirmed_rule_upper");
+  }
   if (checked.valid_len != evidence.valid_len || checked.rule_upper != evidence.rule_upper ||
       checked.baseline_move != evidence.baseline_move || checked.baseline_proof != evidence.baseline_proof) {
     return reject("comparison_upper");
@@ -1800,8 +1858,7 @@ inline std::optional<PvInterpositionBatchVerification> detail::InterpositionProo
     }
     const auto& expected = checked.candidates[i];
     const auto& recorded = evidence.candidates[i];
-    if (expected.invalid != recorded.invalid || expected.invalid_drop != recorded.invalid_drop ||
-        expected.removed != recorded.removed) {
+    if (expected.invalid != recorded.invalid || expected.removed != recorded.removed) {
       return reject("comparison_flags");
     }
     removed += expected.removed;
@@ -1817,7 +1874,7 @@ inline std::optional<PvInterpositionBatchVerification> detail::InterpositionProo
       return std::nullopt;
     }
     if (checked.candidates[i].removed) {
-      invalid_drop_removed = invalid_drop_removed || checked.candidates[i].invalid_drop;
+      invalid_drop_removed = true;
     } else if (projections[i]) {
       retained.emplace_back(checked.candidates[i].move, *projections[i]);
     } else {

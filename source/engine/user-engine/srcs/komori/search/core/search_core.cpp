@@ -49,6 +49,8 @@ namespace komori::search {
 namespace {
 /// 他スレッドが探索中の最善手を避けて次善手へ切り替えてよい Phi 差の上限（実験で kPnDnUnit が最良）
 constexpr PnDn kBusySwitchSlack = kPnDnUnit;
+/// 修復の手順があるとき、初回の `ResolveMate` に使わせず、その手順の組み直しとたどり直しに残す総枠の node 数。
+constexpr std::uint64_t kRepairWalkReserveNodes = 16000000;
 /// 診断出力だけに使う。1回の ProbeAnd がこの nodes 以上を使ったら trace に出す。
 }  // namespace
 
@@ -86,12 +88,10 @@ SearchCore::SearchCore(SearchMonitor& monitor,
                        RootMoves& root_moves,
                        std::uint32_t thread_id,
                        bool is_main_thread,
-                       bool is_gc_thread,
                        std::uint32_t pv_construction_iteration,
                        bool enable_pv_redundant_interposition)
     : PvCorePort{monitor, tt, root_moves, thread_id, enable_pv_redundant_interposition},
       is_main_thread_{is_main_thread},
-      is_gc_thread_{is_gc_thread},
       pv_construction_iteration_{pv_construction_iteration} {}
 
 bool SearchCore::FilterRootRedundantInterpositions(Node& n) {
@@ -150,7 +150,7 @@ bool SearchCore::FilterRootRedundantInterpositions(Node& n) {
   tt_.MarkMemoDefinitionProofs();
   // 仮想捕獲で有効合とした打合も返却則で判定する。
   session.retsq_judge_virtual_valid_drops = true;
-  interposition_.ProbeCaptureDependentDrops(n, candidates, /*on_pv=*/true, session);
+  interposition_.ProbeCaptureDependentDrops(n, candidates, session);
   interposition_.ClassifyAndResponses(n, candidates, session);
 
   for (const ResolveCandidate& candidate : candidates) {
@@ -318,8 +318,34 @@ std::optional<tt::SearchResult> SearchCore::SearchWithinNodes(Node& n,
   const bool old_explore_to_len = explore_to_len_;
   explore_to_len_ = explore_to_len;
   const auto restore_explore_to_len = Defer([&] { explore_to_len_ = old_explore_to_len; });
+  // 根の手を除外した探索など、ほかの探索の結果を混ぜないよう、表はこの探索の間だけ付ける。
+  if (explore_to_len && len < MateLen::MaxLen()) {
+    tt_.SetLengthBounds(PrepareLengthBounds(node_limit));
+  }
+  const auto detach_length_bounds = Defer([&] { tt_.SetLengthBounds(nullptr); });
   const ScopedExpansion scope{*this, n, VisitState::kFirstVisit, len, ExactLenTag{}};
   return IterativeDeepeningSearch(n, {}, len);
+}
+
+tt::LengthBoundTable* SearchCore::PrepareLengthBounds(std::uint64_t node_limit) {
+  // 細かい探索では、表を使っても時間は変わらない。node が減った分だけ構築の予算の使い道が変わり、手順が変わる。
+  if (!use_length_bounds_ || node_limit <= kPvSmallProbeLimit) {
+    return nullptr;
+  }
+  if (length_bounds_) {
+    if (!keep_length_bounds_) {
+      length_bounds_->NewGeneration();
+    }
+    return length_bounds_.get();
+  }
+  // 入らないのに予約を試みると、予算が尽きた扱いになり、手順構築が止まる。
+  const auto budget = SharedPvMemoryBudget();
+  if (!budget || !budget->CanReserve(tt::LengthBoundTable::kBytes)) {
+    return nullptr;
+  }
+  const PvMemoryBudgetScope charge_to{budget, 0};
+  length_bounds_ = MakePvMemoryOwned<tt::LengthBoundTable>(tt::LengthBoundTable::kBytes);
+  return length_bounds_.get();
 }
 
 std::uint64_t SearchCore::RemainingPvWork() const {
@@ -345,7 +371,7 @@ bool SearchCore::ShouldStop() {
   const bool shared_stopped = check_shared && ShouldStopShared();
   if (ordinary_stop_) {
     // 詰み探索ではPV専用のthread_localとoptional_*を読まない。成立条件は `IsOrdinaryStopState()` を参照。
-    return shared_stopped || private_gc_pressure_stop_ || UndoGcStopped();
+    return shared_stopped;
   }
   return ShouldStopLocal(shared_stopped);
 }
@@ -370,13 +396,13 @@ bool SearchCore::TryShouldNotStopBatch(std::uint64_t count) {
 
 bool SearchCore::ShouldStopShared() {
   // 共有停止: 外部stop・時間・node上限・解発見・PV整合性失敗。全スレッドで共有する monitor が判定する。
-  return PvAborted() || (ordinary_stop_ ? monitor_.ShouldStopOrdinary(thread_id_) : monitor_.ShouldStop(thread_id_));
+  return ordinary_stop_ ? monitor_.ShouldStopOrdinary(thread_id_) : monitor_.ShouldStop(thread_id_);
 }
 
 bool SearchCore::IsOrdinaryStopState() const {
   return !PvWorkBudget::Active() && !PvWorkBudget::TotalActive() && !PvMemoryBudget::Current() &&
-         !PvWorkBudget::ExtraShorten::Active() && !private_gc_pressure_stop_ && !pv_node_end_ &&
-         !completed_pv_node_end_ && !completed_pv_shorten_active_;
+         !PvWorkBudget::ExtraShorten::Active() && !pv_node_end_ && !completed_pv_node_end_ &&
+         !completed_pv_shorten_active_;
 }
 
 namespace {
@@ -404,10 +430,9 @@ std::shared_ptr<PvMemoryBudget> SearchCore::SharedPvMemoryBudget() {
 }
 
 bool SearchCore::ShouldStopLocal(bool shared_stopped) {
-  // 局所停止: PV予算系（private GC圧・追加短縮枠・容量・全体node上限・作業予算・node上限）。この SearchCore
+  // 局所停止: PV予算系（追加短縮枠・容量・全体node上限・作業予算・node上限）。この SearchCore
   // だけに効く。
-  if (private_gc_pressure_stop_ || UndoGcStopped() || (undo_byte_end_ && TtWriteUndoPeakBytes() > *undo_byte_end_) ||
-      PvAborted()) {
+  if (undo_byte_end_ && TtWriteUndoPeakBytes() > *undo_byte_end_) {
     return true;
   }
   if (PvWorkBudget::ExtraShorten::Active() && PvWorkBudget::ExtraShorten::Stopped(monitor_.NodeCount())) {
@@ -500,6 +525,8 @@ void SearchCore::ReportPvConstructionStage(const char* name,
         << " resolve_mate_and_witness_skipped_descents=" << session.stats.and_witness_skipped_descents
         << " resolve_mate_complete_chain_selection_rejections=" << session.stats.complete_chain_selection_rejections
         << " resolve_mate_complete_chain_local_repair_failures=" << session.stats.complete_chain_local_repair_failures
+        << " resolve_mate_complete_chain_reconstruct_attempts=" << session.stats.complete_chain_reconstruct_attempts
+        << " resolve_mate_complete_chain_reconstruct_hits=" << session.stats.complete_chain_reconstruct_hits
         << " resolve_mate_tt_witness_read_calls=" << session.stats.tt_witness_read_calls
         << " resolve_mate_tt_witness_materializations=" << session.stats.tt_witness_materializations
         << " shorten_search_calls=" << session.stats.shorten_search_calls
@@ -536,8 +563,9 @@ void SearchCore::TickBlockingProgress() {
   monitor_.TickBlockingProgress(thread_id_);
 }
 
-memo_exact::ExactSolver SearchCore::MakeMemoExactSolver(std::uint64_t read_limit, memo_exact::Rule rule) {
-  memo_exact::ExactSolver solver{read_limit, memo_exact::ExactSolver::Clock::time_point::max(), rule};
+memo_exact::ExactSolver SearchCore::MakeMemoExactSolver(std::uint64_t read_limit) {
+  memo_exact::ExactSolver solver{read_limit / construction_read_divisor_,
+                                 memo_exact::ExactSolver::Clock::time_point::max()};
   solver.SetProgress([this] { monitor_.TickPvProgress(thread_id_); });
   solver.SetStopCheck([this](std::uint64_t reads) {
     return ShouldStopShared() || PvWorkBudget::TotalExhausted(PvWorkBudget::End(TotalPvNodes(), reads));
@@ -644,6 +672,11 @@ std::optional<MateResolution> SearchCore::RunInitialResolveMate(Node& n,
                                                                 TimePoint& stage_start_time,
                                                                 std::uint64_t& stage_start_nodes) {
   const MateLen max_len = request.max_len;
+  // 修復の手順があれば、初回が失敗してもそれを使える。枠を使い切る前に諦めて、構築が長くなるのを抑える。
+  std::optional<PvWorkBudget::TotalReserveScope> repair_walk_reserve;
+  if (request.repair_walk_pv != nullptr) {
+    repair_walk_reserve.emplace(kRepairWalkReserveNodes);
+  }
   // 初回は既存の証明だけで最初の手順を構築する。
   session.probe_thpn_max = 0;
   session.initial_resolve = true;
@@ -684,7 +717,7 @@ void SearchCore::SeedFallbackPv(Node& n,
                                 std::optional<MovesFromRoot>& last_successful_pv,
                                 std::optional<NodeValue>& selected_root_update,
                                 std::optional<NodeValue>& root_update) {
-  const bool from_repair_walk = &seed == request.repair_walk_pv;
+  const bool from_repair_walk = &seed != request.fallback_pv;
   last_successful_pv = seed;
   if (bool* const seeded = from_repair_walk ? outputs.repair_walk_pv_seeded : outputs.fallback_pv_seeded) {
     *seeded = true;
@@ -926,12 +959,19 @@ std::optional<MovesFromRoot> SearchCore::ConstructPv(Node& n,
       seed_pv = request.fallback_pv;
     }
   }
+  std::optional<MovesFromRoot> rewalked_pv;
   if (seed_pv && work_scope.Owner()) {
-    if (auto seed_result = resolve_.ResolveSeedLineWitness(n, *seed_pv, session)) {
+    auto seed_result = resolve_.ResolveSeedLineWitness(n, *seed_pv, session);
+    if (seed_result) {
       root_result = std::move(seed_result);
       root_update = root_result->update;
       initial_witness = true;
       seed_pv = nullptr;
+    } else if (seed_pv == request.repair_walk_pv && request.rewalk_repair_pv) {
+      rewalked_pv = request.rewalk_repair_pv();
+      if (usable_seed(&*rewalked_pv)) {
+        seed_pv = &*rewalked_pv;
+      }
     }
   }
   const bool use_fallback_pv = seed_pv != nullptr;
@@ -1275,14 +1315,6 @@ tt::SearchResult SearchCore::SearchImplCore(Node& n,
     UpdateRootAndReport(n, root_index, pv_update_mode);
   }
 
-  // 手順構築は全workerの合流後にmainだけで進み、GC担当workerは止まっている。mainがGCを引き継がないと、
-  // 小さいTTが満杯になり、線形探索の走査が伸びて作業枠より先に実時間を使い切る。
-  if (is_gc_thread_ || (pv_construction_active && is_main_thread_)) {
-    MaybeCollectGarbage(n);
-    // 専有TTのGC圧迫だけが局所状態として停止に変わる。共有monitorは次の判定で観測する。
-    stopped = private_gc_pressure_stop_;
-  }
-
   if (budget_policy.ShouldStop() || stopped_now()) {
     return AccumulateForSearchImpl(local_expansion, n, len, pv_construction_active);
   }
@@ -1463,66 +1495,6 @@ std::optional<RootMoveIndex> SearchCore::FindRootMoveIndex(const Node& n) const 
     return std::nullopt;
   }
   return root_moves_.GetIndex(n.MovesFromStart().front());
-}
-
-void SearchCore::BeginTtWriteUndo() {
-  if (undo_gc_stop_) {
-    MaybeCollectGarbage(undo_gc_or_color_);
-  }
-  tt_.BeginWriteUndo();
-}
-
-void SearchCore::MaybeCollectGarbage(const Node& n) {
-  MaybeCollectGarbage(n.OrColor());
-}
-
-void SearchCore::MaybeCollectGarbage(Color or_color) {
-  // 取消しの区間の中のGCは全slotを記録し、rollbackでGCごと戻る。区間ではGCせず、要る量に達したら
-  // `UndoGcStopped()` で区間の探索を止める。区間を閉じた後の最初の呼出しで、確認の時期を待たずにGCする。
-  const bool deferred = tt_.RegularGcDeferred();
-  if (deferred && undo_gc_stop_) {
-    return;
-  }
-  const bool forced = !deferred && std::exchange(undo_gc_stop_, false);
-  const auto gc_progress = [this] { TickBlockingProgress(); };
-  if (private_gc_next_nodes_) {
-    const auto nodes = monitor_.NodeCount();
-    if ((nodes < *private_gc_next_nodes_ && !forced) || private_gc_pressure_stop_) {
-      return;
-    }
-    // 強制確認は区間のrollbackで使用率が戻っていても、GC停止した試行を同じ状態で繰り返さないためGCする。
-    if (!forced && tt_.GetRegularTable().CalculateHashRate() < kExecuteGcHashRate) {
-      const auto capacity = tt_.GetRegularTable().Capacity();
-      private_gc_next_nodes_ = PvWorkBudget::End(nodes, std::max<std::uint64_t>(1, capacity / 8));
-      return;
-    }
-    if (deferred) {
-      undo_gc_stop_ = true;
-      undo_gc_or_color_ = or_color;
-      return;
-    }
-    const auto capacity = tt_.GetRegularTable().Capacity();
-    private_gc_next_nodes_ = PvWorkBudget::End(nodes, std::max<std::uint64_t>(1, capacity / 8));
-    const auto stats = tt_.CollectGarbage(kGcRemovalRatio, or_color, /*keep_proven=*/false, gc_progress);
-    ++private_gc_count_;
-    // 保護済みfinal等で回収できない表を、全slot走査で使い続けない。
-    private_gc_pressure_stop_ = stats.IsUnderPressure(capacity);
-    return;
-  }
-  if (forced || monitor_.ShouldCheckHashfull()) {
-    const double hash_rate = tt_.CalculateHashRate();
-
-    if (deferred && hash_rate >= kExecuteGcHashRate) {
-      // 確認の時期を進めない。区間の外の最初の呼出しは `forced` でGCする。
-      undo_gc_stop_ = true;
-      undo_gc_or_color_ = or_color;
-      return;
-    }
-    if (forced || hash_rate >= kExecuteGcHashRate) {
-      tt_.CollectGarbage(kGcRemovalRatio, or_color, keep_proven_on_gc_, gc_progress);
-    }
-    monitor_.ResetNextHashfullCheck();
-  }
 }
 
 tt::SearchResult SearchCore::SearchIsolatedProbe(Node& n,

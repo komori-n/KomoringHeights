@@ -30,6 +30,7 @@
 #include "komori/search/monitor/search_monitor_defs.hpp"
 #include "komori/search/params/engine_option.hpp"
 #include "komori/search/params/evaluation_parameters.hpp"
+#include "komori/search/pv/budget/proof_limits.hpp"
 #include "komori/search/pv/certificate/proof_certificate_reader.hpp"
 #include "komori/search/pv/fail_safe_pv.hpp"
 #include "komori/search/pv/length_first_poc.hpp"
@@ -253,6 +254,8 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
     option.enable_pv_certified_repair = usi_option->enable_pv_certified_repair;
     option.pv_iteration_extend_max = usi_option->pv_iteration_extend_max;
     option.tca_reset_min_depth = usi_option->tca_reset_min_depth;
+    option.enable_root_retsq_line = usi_option->enable_root_retsq_line;
+    option.enable_improvement_proof_without_read = usi_option->enable_improvement_proof_without_read;
     option.diag = usi_option->diag;
   }
   PnDn pndn_factor = 1;
@@ -378,10 +381,10 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
     return false;
   }
   const auto pre_digest_started = PvFixture::NowMs();
-  const auto restored_digest = PvFixture::Digest(*engine, root, nullptr, PvFixture::MaxBytes(file_version));
+  const auto restored_digest = PvFixture::RestoredDigest(*engine, root);
   const auto pre_digest_ms = PvFixture::NowMs() - pre_digest_started;
   // 探索量欄を廃止する前の fixture は旧探索量を含む digest を持つため、読んだ byte 列の digest と照合する。
-  // 復元の忠実さは、探索量欄を除いた読込み値と復元後の再書込み値の digest で確認する。
+  // 復元の忠実さは、表の記録は `Table()` の中で、残りの欄はここで、探索量欄を除いて確認する。
   if (read_digest != expected_digest || restored_digest != read_canonical_digest) {
     *error = "restored state digest mismatch";
     return false;
@@ -397,9 +400,19 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
   if (pndn_factor != 1) {
     PvFixture::ScaleUnknownPnDn(engine->tt_, engine->root_moves_, engine->search_cores_.front(), pndn_factor);
   }
+  const bool kept_in_place = engine->tt_.AdoptRestoredEntries();
+  if (const char* spill_flags = DiagnosticText(option.diag.pv_fixture_spill_flags)) {
+    if (!kept_in_place) {
+      *error = "spill flags need the entry layout of this build";
+      return false;
+    }
+    if (!PvFixture::RestoreSpillState(spill_flags, engine->tt_.GetRegularTable(), error)) {
+      return false;
+    }
+  }
   std::istringstream monitor_input{monitor_state};
   FixtureIo restore{nullptr, &monitor_input};
-  PvFixture::Monitor(restore, *engine->monitor_, file_version, engine->tt_.GetRegularTable().Capacity());
+  PvFixture::Monitor(restore, *engine->monitor_, file_version);
   if (!restore.Good() || restore.Size() != monitor_state.size()) {
     *error = "invalid monitor state: " +
              (restore.Good() ? "trailing bytes at byte " + std::to_string(restore.Size()) : restore.Failure());
@@ -413,10 +426,15 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
     *error = "post-final fixture stopped or inconsistent clock";
     return false;
   }
-  // digest照合後だけ、捕捉時の古い時計を停止条件から外す。復元node/GC状態は維持する。
+  // digest照合後だけ、捕捉時の古い時計を停止条件から外す。復元nodeは維持する。
   engine->monitor_->SetReplayWorkOnly(true);
-  // 保存ThreadsとGCしきい値は維持し、実行するfrontだけへGC担当を引き継ぐ。
-  engine->search_cores_.front().EnableSingleThreadReplayGc();
+  const int proof_plies = static_cast<int>(length + depth);
+  // 根の frame は、構築の前に短い証明を探しても、最初の証明のまま残る。
+  const auto root_view = engine->search_cores_.front().GetTopExpansion().GetView();
+  const int first_proof_plies = mate_final && !root_view.Empty() && root_view.GetResult(0).Pn() == 0
+                                    ? static_cast<int>(root_view.GetResult(0).GetProvenData().len.Len()) + 1
+                                    : proof_plies;
+  engine->AdaptConstructionToProof(first_proof_plies);
   position.set_nodes(&counts[0]);
   const auto loaded = PvFixture::NowMs();
   const auto validator = [&root](const MovesFromRoot& pv) { return ValidatePvSuffix(root, pv, nullptr); };
@@ -424,8 +442,8 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
   const auto pv_started = PvFixture::NowMs();
   std::optional<MovesFromRoot> suffix;
   const auto is_valid_fail_safe = [&root](const MovesFromRoot& pv) { return IsStrictValidPv(root, pv); };
-  // 通常の探索と同じく、手順構築の間は GC が証明をできるだけ残す。
-  engine->search_cores_.front().SetKeepProvenOnGc(true);
+  // 通常の探索と同じく、手順構築の間は証明をできるだけ残す。
+  engine->tt_.SetKeepProven(true);
   PvWorkBudget::TotalScope total_budget_scope{engine->search_cores_.front().TotalPvNodes(),
                                               engine->search_cores_.front().PvTotalNodeLimit()};
   PvConstructionFlow flow{MateLen{static_cast<std::uint32_t>(length)}, validator};
@@ -435,6 +453,18 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
                                               option.node_limit == std::numeric_limits<std::uint64_t>::max();
   flow.request.completed_pv_work_cap = normal_go_final;
   flow.request.shared_completed_node_end = final_continuation ? &engine->completed_pv_node_end_ : nullptr;
+  if (mate_final) {
+    if (proof_plies < first_proof_plies) {
+      engine->search_cores_.front().MarkPrePvProofShortened();
+    }
+    // 根の返却則の読みで最短が決まれば、go mate は構築しない。再生では読まずに、決まらなかったものとする。
+    engine->search_cores_.front().SetFirstRootReadUndecided(option.enable_root_retsq_line);
+    // 読みが決まらない根では、go mate は最初の証明が長くなければ、構築の前に短い証明を探し終えている。
+    if (option.enable_root_retsq_line && first_proof_plies < kLongProofMinPlies) {
+      engine->proof_searched_root_move_ = move;
+    }
+    flow.ReserveForRootImprovement();
+  }
   engine->PreparePvConstruction(engine->search_cores_.front(), root, flow, is_valid_fail_safe, true);
   const bool final_root_supported = detail::CanContinueFinalRootMove(engine->root_moves_, move);
   // 通常の探索と同じく、採用した完成 PV を info の pv へ出す。
@@ -448,6 +478,12 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
     };
   }
   suffix = ConstructPvInFlow(engine->search_cores_.front(), root, flow);
+  if (mate_final) {
+    flow.root_improvement_reserve.reset();
+    if (suffix && flow.refinement_settled) {
+      engine->pv_settled_moves_.insert(move);
+    }
+  }
   const auto& fail_safe_before_construction = flow.fail_safe_before_construction;
   if (fail_safe_before_construction && suffix) {
     // 初回構築が失敗して fallback の手順を改善段へ渡したかは、ConstructPv の診断行
@@ -480,7 +516,7 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
       }
     }
   }
-  engine->search_cores_.front().SetKeepProvenOnGc(false);
+  engine->tt_.SetKeepProven(false);
   const auto finished = PvFixture::NowMs();
   if (diagnostics) {
     // 通常reporterの抑制設定とは独立した、再生終了後だけの観測値。
@@ -528,7 +564,9 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
     const auto view = frame.GetView();
     const auto child_index = view.GetOrderIndex(move);
     const auto root_index = engine->root_moves_.GetIndex(move);
-    if (!child_index || !root_index || !final_root_supported || view.GetResult(*child_index).Pn() != 0 ||
+    // go mate が別の根の手から見つけた短い証明は、根の frame に無い。
+    const bool proven_in_frame = mate_final || (child_index && view.GetResult(*child_index).Pn() == 0);
+    if (!child_index || !root_index || !final_root_supported || !proven_in_frame ||
         root.GetNodeType() != NodeType::kOrNode || !root.HasReceiptSupportedHistory() ||
         !root.MovesFromStart().empty() || engine->monitor_->ShouldStop(0, true)) {
       *error = "final continuation unsupported root state";
@@ -543,12 +581,16 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
         tt::SearchResult::MakeProven(child_hand, MateLen{static_cast<std::uint32_t>(suffix->size())}, 0);
     engine->searched_moves_.insert(move);
     engine->root_moves_[*root_index].UpdateResult(updated);
-    frame.Update(&engine->tt_, root, *child_index, updated);
+    if (detail::ShouldStoreRootChildResult(mate_final, false)) {
+      frame.Update(&engine->tt_, root, *child_index, updated);
+    }
     engine->root_moves_[*root_index].Freeze(ToView(initial), updated);
     engine->best_move_ = ExtMove{move, 0};
     engine->best_child_result_ = updated;
     engine->reporter_->SetBestResult(updated, false, move);
-    {
+    engine->pv_quality_ = engine->search_cores_.front().LastPvQuality();
+    const bool skips_improvement = engine->SkipsRootPvImprovement();
+    if (!skips_improvement) {
       // go mate の通常探索と同じく、根の短縮で通常goの完成PV作業上限を使わない。値は再生後に戻す。
       const auto old_mate = Search::Limits.mate;
       const auto restore_mate = Defer{[old_mate] { Search::Limits.mate = old_mate; }};
@@ -557,9 +599,10 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
       }
       engine->ImproveRootPv(root, 0);
     }
+    engine->ShortenByReadback(root, 0);
     const auto selected = engine->root_moves_.GetIndex(engine->best_move_.move);
-    if (!selected || !engine->root_pv_improvement_started_ || engine->monitor_->ShouldStop(0, true) ||
-        !root.HasReceiptSupportedHistory()) {
+    if (!selected || !(skips_improvement || engine->root_pv_improvement_started_) ||
+        engine->monitor_->ShouldStop(0, true) || !root.HasReceiptSupportedHistory()) {
       *error = "final continuation root improvement incomplete or stopped";
       return false;
     }
@@ -650,14 +693,14 @@ bool KomoringHeights::LoadTerminalFixture(const std::string& path, std::string* 
   diagnostic::PvFixture::TerminalInfo info;
   fixture_post_state_.reset();
   fixture_post_capture_attempted_ = false;
-  tt_loaded_from_fixture_ = false;
   if (!diagnostic::PvFixture::LoadTerminal(path, tt_, &info, message)) {
     return false;
   }
-  tt_loaded_from_fixture_ = true;
   // tt_stateが保存時のroot候補を表示できるよう、探索開始時と同じ記録へ戻す。
   root_moves_ = info.root_moves;
   fixture_root_.sfen = info.root_sfen;
+  tt_prior_nodes_ = info.nodes;
+  restored_nodes_ = info.nodes;
   *message = "ending=" + info.ending + " hash_mb=" + std::to_string(info.hash_mb) +
              " threads=" + std::to_string(info.threads) + " pv_interval=" + std::to_string(info.pv_interval_ms) +
              " nodes=" + std::to_string(info.nodes) + " elapsed_ms=" + std::to_string(info.elapsed_ms) +

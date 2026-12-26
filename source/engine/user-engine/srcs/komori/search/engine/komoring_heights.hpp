@@ -3,14 +3,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <unordered_set>
 #include <utility>
 
 #include <search.h>
 
+#include "komori/search/construct/port/proof_cycle_repair.hpp"
 #include "komori/search/core/search_core.hpp"
 #include "komori/search/engine/final_pv_validation.hpp"
 #include "komori/search/engine/search_coordinator.hpp"
@@ -25,6 +28,8 @@
 
 namespace komori::search {
 namespace detail {
+class RootDfpnRead;
+
 /// `Search::Limits` から探索時間上限を計算する。
 TimePoint CalcSearchTimeLimit(const Search::LimitsType& limits);
 
@@ -103,6 +108,9 @@ class KomoringHeights {
 
   void Search(Position& pos, std::uint32_t thread_id);
 
+  /// 根の局面の `Node` を作る。全スレッドの根の候補手を揃えるため、根の `Node` はここで作ること。
+  std::unique_ptr<Node> MakeSearchRootNode(Position& pos) const;
+
   /// 保存した固定状態から手順構築だけを実行する。外部stopは保存時計と独立して保持する。
   /// usi_optionのPV設定（pv_length_first/pv_certified_repair/diag_*）は保存形式に含めず、
   /// 再生時の値を使う。nullptrなら既定値。
@@ -155,12 +163,17 @@ class KomoringHeights {
   void SearchMainThread(Node& n, std::uint32_t thread_id);
 
   bool RunMultiPvIteration(Node& n, std::uint32_t thread_id);
+  /// `proof_plies` 手の根の証明の手数と重さを、手順構築を行う core へ伝える。
+  void AdaptConstructionToProof(int proof_plies);
 
   /// `PvMode=Fast` 用。短縮をせず、TTの証明済み結果をたどった手順を作る。検証に失敗すれば `std::nullopt`。
   std::optional<MovesFromRoot> ConstructFastPv(Node& n, std::uint32_t thread_id, MateLen len, TimePoint* elapsed_ms);
 
   /// 完成済みの PV を保持しながら OR 根の別の初手も改善対象とする。
   void ImproveRootPv(Node& n, std::uint32_t thread_id);
+  /// 短い証明を探し終えた根の手で、構築が作業枠に切られずに終わったか。このときの改善は手数を縮めずに、構築より長い
+  /// 時間を使う。枠で切れた構築の手順は、改善が縮めることがある。
+  bool SkipsRootPvImprovement() const;
   /// 通常の探索と保存状態の再生が共有する手順構築の流れの状態。`request` と `outputs` はこの中の値を指すので、
   /// 作った場所から動かさない。
   struct PvConstructionFlow {
@@ -178,10 +191,16 @@ class KomoringHeights {
                         fail_safe_before_construction->end());
     }
 
+    /// 根の手の子の構築の後に根の PV の改善(`ImproveRootPv`)が続くことを要求へ書き、改善に使う総枠を取り置く。
+    /// 根の証明を修復する前に呼び、改善を始める前に `root_improvement_reserve` を空にする。
+    void ReserveForRootImprovement();
+
     PvConstructionRequest request;
     PvConstructionOutputs outputs;
-    /// `ConstructPv` 中の GC で TT の証明が消えても使えるよう、構築の前に作って検証した fallback の手順。
+    std::optional<PvWorkBudget::TotalReserveScope> root_improvement_reserve;
+    /// `ConstructPv` 中に TT の証明が追い出されても使えるよう、構築の前に作って検証した fallback の手順。
     std::optional<MovesFromRoot> fail_safe_before_construction;
+    std::optional<LazyProofWalker> repair_walker;
     std::optional<MovesFromRoot> repair_walk_pv;
     PieceCount unused{};
     bool fallback_pv_seeded{false};
@@ -210,12 +229,15 @@ class KomoringHeights {
                                                     MovesFromRoot& shown_pv);
 
   /// 最初のroot証明の後、手順構築の前に、`initial_len` より短い子の証明を `node_budget`(最小 1 万)の node 数で探す。
-  /// root の手の変更も許す。返却則の読みが尽きていれば、その下界の手数から探す。見つかれば最短の子の手と結果を返す。
-  std::optional<std::pair<ExtMove, tt::SearchResult>> SearchShorterRootProof(Node& n,
-                                                                             std::uint32_t thread_id,
-                                                                             LocalExpansion& local_expansion,
-                                                                             MateLen initial_len,
-                                                                             std::uint64_t node_budget);
+  /// root の手の変更も許す。見つかる限り 2 手ずつ縮め、最短の子の手と結果を返す。根の返却則の読みが尽きていれば、
+  /// その下界より短い証明は探さない。`deadline` を過ぎたら、そこまでに見つけた証明を返す。
+  std::optional<std::pair<ExtMove, tt::SearchResult>> SearchShorterRootProof(
+      Node& n,
+      std::uint32_t thread_id,
+      LocalExpansion& local_expansion,
+      MateLen initial_len,
+      std::uint64_t node_budget,
+      std::chrono::steady_clock::time_point deadline);
 
   /// 根の手 `move` の子の構築が譲った後、`n` を根へ戻し、構築した子の手順 `constructed_child_len` より短い
   /// 子の証明を探して TT に残す。根の PV の改善の前の探索の代わりになる。
@@ -229,20 +251,26 @@ class KomoringHeights {
   /// 構築し直したら true。
   bool RebuildFromShorterRootProof(Node& n, std::uint32_t thread_id);
 
-  /// 根 OR を返却則で `max_len` 手以内まで読み、読み切れた最短手順が検査を通れば根の手の手順として採る。採ったら true。
-  bool AdoptRootRetSqLine(Node& n, std::uint32_t thread_id, int max_len);
-  bool AdoptRootMoveRetSqLine(Node& n, Move move, int floor, std::uint32_t thread_id);
-  bool CanReadRootRetSqLine(Node& n) const;
-  /// 根の手 `move` の構築と並行に、返却則の読みを sub thread で行う。読み切った手順が検査を通ればその時点で構築を
-  /// 止めてその手順を採り、通らなければ構築の手順を採る。読みを始められなければ何もせず false。
-  bool ConstructWithRootRetSqLine(Node& n,
-                                  ExtMove move,
-                                  tt::SearchResult result,
-                                  LocalExpansion& local_expansion,
-                                  std::uint32_t thread_id,
-                                  int max_len);
+  /// `proof_len` 手の証明がある根を `deadline` まで返却則で読み、最短と決まった手順が検査を通れば、根の手の手順として
+  /// 採る。採ったら true。長い証明は深さ優先で、ほかは df-pn で読む。df-pn で決まらなければ、続きを読めるように
+  /// `dfpn` を残す。
+  bool AdoptRootRetSqLine(Node& n,
+                          std::uint32_t thread_id,
+                          int proof_len,
+                          std::chrono::steady_clock::time_point deadline,
+                          std::optional<detail::RootDfpnRead>& dfpn);
+  /// 玉方の根の応手を指した後の `n` で、構築した応手の最長より短い詰みを返却則で読む。読み切れて検査を通った
+  /// 手順を返す。短い詰みが無いと読み切れたら `no_shorter` に true を書く。
+  std::optional<MovesFromRoot> ReadShorterReplyRetSqLine(Node& n,
+                                                         std::uint32_t thread_id,
+                                                         MateLen proven_len,
+                                                         bool* no_shorter);
   /// 検査済みの `line` を根の手の手順として確定し、`exit` を構築の出口として報告する。
   void FreezeRootLine(Node& n, const MovesFromRoot& line, const char* exit);
+  /// 検査済みの `line` を最善の根の手の手順にする。
+  void ShowRootLine(Node& n, const MovesFromRoot& line);
+  /// 構築を終えた長い手順を返却則で読み戻し、短くできれば替える。
+  void ShortenByReadback(Node& n, std::uint32_t thread_id);
 
   void HandleFinalizedChild(Node& n,
                             ExtMove ext_move,
@@ -283,7 +311,6 @@ class KomoringHeights {
   bool pre_pv_capture_attempted_{false};
   bool pre_pv_capture_saved_{false};
   std::string fixture_terminal_ending_;  ///< 最終出力の分類。空なら未出力
-  bool tt_loaded_from_fixture_{false};   ///< v6 fixtureから復元した直後か
   struct PostPvCaptureState {
     Move root_move{MOVE_NONE};
     MateLen max_len{};
@@ -316,15 +343,20 @@ class KomoringHeights {
   std::uint32_t proven_root_move_count_{};
   std::optional<tt::SearchResult> best_child_result_;
   ExtMove best_move_{MOVE_NONE, 0};
+  std::optional<MateLen> longest_constructed_reply_;  ///< 玉方の根で、構築した応手の子の手数の最大
   bool pv_clock_ignored_{false};
   std::optional<PvWorkBudget::TotalScope> pv_total_budget_scope_;
+  std::uint64_t tt_prior_nodes_{0};  ///< TT を空にしてから、前回までの探索で使った node 数
+  std::uint64_t restored_nodes_{0};  ///< 保存した TT を復元した直後の探索なら、その TT を作った探索の node 数
   bool root_move_filter_completed_{false};
   bool pre_pv_proof_attempted_{false};
   std::optional<std::uint64_t> deferred_pre_pv_proof_nodes_;  ///< 構築の前の探索を省いた最初の証明の node 数
   bool yield_proof_searched_{false};                          ///< 構築が譲った後に、根の PV の改善の前の探索を済ませた
   bool root_retsq_line_attempted_{false};
-  std::optional<int> root_retsq_floor_;   ///< 返却則の読みが尽きたときの最短手数の下界
-  Move root_retsq_line_move_{MOVE_NONE};  ///< 返却則の読みで手順を確定した根の手
+  int root_proof_plies_{0};                   ///< 根の最初の証明の手数
+  std::optional<int> root_retsq_floor_;       ///< 返却則の読みが尽きたときの最短手数の下界
+  Move root_retsq_line_move_{MOVE_NONE};      ///< 返却則の読みで手順を確定した根の手
+  Move proof_searched_root_move_{MOVE_NONE};  ///< 短い証明を探し終えて選んだ根の手
 };
 }  // namespace komori::search
 

@@ -37,7 +37,6 @@ struct ResolveCandidate {
   LookupEntry lookup;
   ResolveMateMoveOrderKey move_order_key;
   bool invalid_interposition{false};
-  bool invalid_drop{false};
   bool witness_missing{false};
   PvNodePtr<const PvWitnessNode> witness;
   bool has_witness{false};
@@ -55,15 +54,15 @@ struct ResolveCandidate {
   /// 返却則の規則4の区別。空中の合は玉の隣の残る打合の手数 A も基準に入れて除く。
   bool adjacent_drop{false};
   bool air_drop{false};
-  /// 返却則で無駄合でないと読み切れた無効合(L > M かつ r(s) > M。空中の合は L > M + 2 と A <= M も)。除かず、
-  /// M にも数えない。
+  /// 返却則で無駄合でないと読み切れた無効合(L > M かつ r(s) > M。空中の合は、同じ升で取って駒を持ったまま M 手以内に
+  /// 詰まないことと A <= M も)。除かず、M にも数えない。
   bool retsq_kept_drop{false};
   /// T1合流判定で、取った局面が玉方の元の応手手順へ合流すると確かめられた合駒。
   bool merge_interposition{false};
   /// probe の未決着や予算切れで調べ残した候補。`resolved` は立てない。
   bool alternatives_incomplete{false};
-  /// 祖先の AND の値に足りる手数で短縮を止めた候補。最短とは限らないので `resolved` は立てない。
-  bool shorten_stopped_by_ancestor_limit{false};
+  /// 祖先の AND の値に足りる手数で短縮か解決を止めた候補。最短とは限らないので `resolved` は立てない。
+  bool stopped_by_ancestor_limit{false};
   /// OR局面の自局面の証明に保存された pv_move で、指した後のANDの証明がTTに無い。同じ手数の候補の中で先に試す。
   bool own_pv_move{false};
 };
@@ -89,6 +88,9 @@ struct ResolveStats {
   std::uint64_t and_witness_skipped_descents{};
   std::uint64_t complete_chain_selection_rejections{};
   std::uint64_t complete_chain_local_repair_failures{};
+  /// 完成鎖の局所修復で、子の結果から親を組み直す近道を試した回数と、親を組み直せた回数。
+  std::uint64_t complete_chain_reconstruct_attempts{};
+  std::uint64_t complete_chain_reconstruct_hits{};
   std::uint64_t tt_witness_read_calls{};
   std::uint64_t tt_witness_materializations{};
   std::uint64_t shorten_search_calls{};

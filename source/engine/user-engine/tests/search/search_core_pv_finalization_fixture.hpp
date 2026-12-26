@@ -28,6 +28,7 @@
 #include "komori/search/pv/certificate/interposition_certificate.hpp"
 #include "komori/search/pv/certificate/proof_certificate_reader.hpp"
 #include "komori/search/pv/certificate/selection_compare.hpp"
+#include "komori/search/pv/certificate/virtual_proof_ledger.hpp"
 #include "komori/search/pv/repair/defense_audit.hpp"
 #include "komori/search/pv/resolve/guided_or_schedule.hpp"
 #include "komori/search/pv/rule/validation.hpp"
@@ -67,13 +68,12 @@ class SearchCorePvFinalizationTest : public testing::Test {
     std::atomic_bool stop{user_stop};
     SearchMonitor monitor{Span<std::atomic_uint64_t*>{counters},
                           &stop,
-                          1,
                           0,
                           5000,
                           user_stop ? std::numeric_limits<std::uint64_t>::max() : 0,
                           1};
     monitor.SetReplayWorkOnly(true);
-    auto core = std::make_unique<SearchCore>(monitor, tt_, moves_, 0, true, false, 1, true);
+    auto core = std::make_unique<SearchCore>(monitor, tt_, moves_, 0, true, 1, true);
     PvWorkBudget::Scope scope{0};
     scope.Settings().Default(PvLimit::kPvNodes, 0);
     EXPECT_TRUE(core->ShouldStop());
@@ -81,7 +81,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
   }
   void CheckPostAdoptionExtraShortenIsLocalToTheShortenPhase() {
     PvWorkBudget::Scope work{monitor_.NodeCount()};
-    auto private_core = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, true);
+    auto private_core = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, true);
     PvWorkBudget::ExtraShorten post_adoption_extra_shorten;
     ASSERT_TRUE(post_adoption_extra_shorten.Arm(1));
     {
@@ -116,10 +116,8 @@ class SearchCorePvFinalizationTest : public testing::Test {
         EXPECT_NE(monitor_.StopReason() & kThreadsStop, 0U);
       } else if (scenario == 1) {
         core_->pv_node_end_ = monitor_.NodeCount();
-      } else if (scenario == 2) {
-        work.Settings().Default(PvLimit::kPvNodes, 2);
       } else {
-        core_->private_gc_pressure_stop_ = true;
+        work.Settings().Default(PvLimit::kPvNodes, 2);
       }
       EXPECT_TRUE(core_->ShouldStop());
       EXPECT_FALSE(PvWorkBudget::ExtraShorten::Stopped(monitor_.NodeCount()));
@@ -188,6 +186,32 @@ class SearchCorePvFinalizationTest : public testing::Test {
     EXPECT_EQ(post_adoption_extra_shorten.Spent(), monitor_.NodeCount() - start_nodes);
     EXPECT_FALSE(core_->ShouldStop());
   }
+  /// 仮想証明の台帳に項目が入る局面を新しい状態で修復し、consume の呼出し回数を返す。
+  std::uint64_t CountProbeConsumption(bool diag_output) {
+    tt_.Clear();
+    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, true, 4, true);
+    TestNode n{"9/9/5B3/9/9/9/+N1S6/9/1k7 b Rrb4g3s3n4l18p 1", NodeType::kOrNode};
+    n.Pos().set_nodes(&nodes_);
+    LocalExpansion expansion{ExactLenTag{}, {}, tt_, *n, VisitState::kRevisited, MateLen::MaxLen()};
+    EngineOption option{};
+    option.diag.debug_output = diag_output;
+    FinalizationTestOutput output;
+    SearchInfoReporter reporter{
+        output, monitor_, tt_, expansion, option, moves_, ScoreMaker{option.score_calculation, n->GetNodeType()}};
+    core_->SetReporter(&reporter);
+    const auto restore_reporter = Defer([&] { core_->SetReporter(nullptr); });
+    CertifiedRepairProbeContext request;
+    request.max_len = MateLen{5};
+    request.hash_mb = 16;
+    request.node_limit = 5000;
+    request.unseeded_node_limit = 5000;
+    request.certificate_node_limit = 16384;
+    std::uint64_t calls = 0;
+    const auto probe = core_->certified_.ProbeCertifiedRepair(*n, request, [&] { return ++calls < 100000; });
+    EXPECT_TRUE(probe.rule_certificate) << probe.certificate_reason;
+    EXPECT_TRUE(core_->virtual_proof_ledger_ && !core_->virtual_proof_ledger_->requests.empty());
+    return calls;
+  }
   void CheckReachedPostAdoptionExtraShortenRejectsNewProbeAndKeepsPrivateTable() {
     TestNode n{"3pkp3/3p1p3/5G3/9/4r3R/9/9/9/4K4 b g 1", NodeType::kOrNode};
     const auto before = n.Pos().sfen();
@@ -220,135 +244,6 @@ class SearchCorePvFinalizationTest : public testing::Test {
     EXPECT_STREQ(probe.search_reason, "post_adoption_extra_shorten");
     EXPECT_EQ(n.Pos().sfen(), before);
     EXPECT_TRUE(phase.Finish(monitor_.NodeCount()));
-  }
-  enum class SharedGcRole : std::uint8_t { kOrdinaryWorker, kReplayFront, kMainSearch, kMainPvConstruction };
-  void CheckSharedReplayGcRole(bool replay_role) {
-    CheckSharedGcRole(replay_role ? SharedGcRole::kReplayFront : SharedGcRole::kOrdinaryWorker);
-  }
-  void CheckSharedGcRole(SharedGcRole role) {
-    TestNode n{"8k/6+P2/8p/9/9/9/9/9/R8 b r 1", NodeType::kOrNode};
-    n.Pos().set_nodes(&nodes_);
-    auto& table = tt_.GetRegularTable();
-    table.Resize(32 * 16);
-    auto entry = table.PointerOf(0);
-    std::vector<Key> seeds;
-    for (unsigned i = 0; i < 12; ++i, ++entry) {
-      const Key key = (static_cast<Key>(i) << 32) | (static_cast<Key>(i) << 28);
-      seeds.push_back(key);
-      entry->Init(key, HAND_ZERO, 0);
-      entry->UpdateUnknown(0, 1, 1);
-    }
-    ASSERT_EQ(table.Capacity(), 16U);
-    ASSERT_EQ(table.CalculateHashRate(), 0.75);
-    const auto before_sfen = n.Pos().sfen();
-    const bool main_role = role == SharedGcRole::kMainSearch || role == SharedGcRole::kMainPvConstruction;
-    auto role_core = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, main_role, false, 1, true);
-    role_core->PushExpansion(*n, VisitState::kFirstVisit, MateLen{31}, ExactLenTag{});
-    // 保存された通常GCのskipだけを次回dueの直前へ進める。private GCは使わない。
-    for (unsigned i = 1; i < detail::HashfullCheckSkipRatio(1); ++i) {
-      ASSERT_FALSE(monitor_.ShouldCheckHashfull());
-    }
-    if (role == SharedGcRole::kReplayFront) {
-      role_core->EnableSingleThreadReplayGc();
-    }
-    tt::SearchResult result = tt::SearchResult::MakeFirstVisit(1, 1);
-    if (main_role) {
-      // 全workerの合流後にmainだけが進める手順構築では、GC担当workerの代わりに通常TTを回収する。
-      // 同じ呼び出しでsessionだけを外した詰み探索では回収しない。
-      PvConstructionSession session{*role_core};
-      const std::function<bool()> step = kAlwaysTrue;
-      IsolatedProbeBudget budget{step};
-      result = role_core->SearchImplCore(*n, SearchThresholds{1, 1}, MateLen{31}, budget, nullptr, std::nullopt,
-                                         SearchCore::PvUpdateMode::kIncremental,
-                                         role == SharedGcRole::kMainPvConstruction ? &session : nullptr);
-    } else {
-      result = role_core->SearchImpl(*n, SearchThresholds{1, 1}, MateLen{31});
-    }
-    role_core->PopExpansion();
-    unsigned remaining = 0;
-    entry = table.PointerOf(0);
-    for (unsigned i = 0; i < 16; ++i, ++entry) {
-      const auto snapshot = entry->LoadSnapshot();
-      remaining += !snapshot.IsNull() && std::find(seeds.begin(), seeds.end(), snapshot.BoardKey()) != seeds.end();
-    }
-    if (role == SharedGcRole::kReplayFront || role == SharedGcRole::kMainPvConstruction) {
-      EXPECT_LT(remaining, seeds.size());
-    } else {
-      EXPECT_EQ(remaining, seeds.size());
-    }
-    EXPECT_EQ(role_core->private_gc_count_, 0U);
-    EXPECT_FALSE(role_core->private_gc_next_nodes_);
-    EXPECT_EQ(n.Pos().sfen(), before_sfen);
-    EXPECT_EQ(monitor_.StopReason(), 0U);
-    EXPECT_FALSE(stop_.load());
-    static_cast<void>(result);
-  }
-  void CheckReplayGcRoleKeepsMonitorSchedule() {
-    SearchMonitor replay_monitor{Span<std::atomic_uint64_t*>{counters_},
-                                 &stop_,
-                                 128,
-                                 1000,
-                                 5000,
-                                 std::numeric_limits<std::uint64_t>::max(),
-                                 1,
-                                 [this] { return now_; }};
-    SearchMonitor mirror{Span<std::atomic_uint64_t*>{counters_},
-                         &stop_,
-                         128,
-                         1000,
-                         5000,
-                         std::numeric_limits<std::uint64_t>::max(),
-                         1,
-                         [this] { return now_; }};
-    auto role_core = std::make_unique<SearchCore>(replay_monitor, tt_, moves_, 0, true, false, 1, true);
-    // 保存時点のskip位相と非ゼロのnodeしきい値を引き継ぐことを検証する。
-    for (unsigned i = 0; i < 17; ++i) {
-      ASSERT_FALSE(replay_monitor.ShouldCheckHashfull());
-      ASSERT_FALSE(mirror.ShouldCheckHashfull());
-    }
-    nodes_.store(12345);
-    const auto before_nodes = replay_monitor.NodeCount();
-    const auto before_time = replay_monitor.RemainingMs(0);
-    role_core->EnableSingleThreadReplayGc();
-    EXPECT_EQ(replay_monitor.NodeCount(), before_nodes);
-    EXPECT_EQ(replay_monitor.RemainingMs(0), before_time);
-    // 切替のない同条件monitorと次回以降のcheck周期を比較する。
-    for (unsigned i = 0; i < 2 * detail::HashfullCheckSkipRatio(1); ++i) {
-      EXPECT_EQ(replay_monitor.ShouldCheckHashfull(), mirror.ShouldCheckHashfull());
-    }
-    EXPECT_EQ(replay_monitor.StopReason(), mirror.StopReason());
-  }
-  void CheckPrivateGc(bool pressure) {
-    TestNode n{"8k/6+P2/8p/9/9/9/9/9/R8 b r 1", NodeType::kOrNode};
-    auto& table = tt_.GetRegularTable();
-    table.Resize(32 * 16);
-    ASSERT_EQ(table.Capacity(), 16U);
-    auto entry = table.PointerOf(0);
-    for (unsigned i = 0; i < 12; ++i, ++entry) {
-      const Key key = (static_cast<Key>(i) << 32) | (static_cast<Key>(i) << 28);
-      entry->Init(key, HAND_ZERO, 0);
-      if (pressure) {
-        entry->UpdateProven(MateLen{7}, 0, MOVE_NONE, true, table.CurrentProtectionGeneration());
-      } else {
-        entry->UpdateUnknown(0, 1, 1);
-      }
-    }
-    const auto reason = monitor_.StopReason();
-    core_->private_gc_next_nodes_ = monitor_.NodeCount();
-    core_->MaybeCollectGarbage(*n);
-    EXPECT_EQ(core_->private_gc_count_, 1U);
-    EXPECT_EQ(core_->private_gc_pressure_stop_, pressure);
-    EXPECT_EQ(monitor_.StopReason(), reason);
-    if (pressure) {
-      EXPECT_TRUE(core_->ShouldStop());
-      EXPECT_FALSE(monitor_.ShouldStop(0, true));
-    } else {
-      EXPECT_LT(table.CalculateHashRate(), 0.75);
-      const auto next = *core_->private_gc_next_nodes_;
-      EXPECT_GT(next, monitor_.NodeCount());
-      core_->MaybeCollectGarbage(*n);
-      EXPECT_EQ(core_->private_gc_count_, 1U);
-    }
   }
   void CheckMissingShortGuideRecovery(std::uint32_t cap,
                                       std::uint64_t read_limit,
@@ -389,7 +284,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     core_->SetPvDiagnostics(diag);
     TestNode n{"3pkp3/3p1p3/5G3/8R/9/9/9/9/4K4 b Pg 1", NodeType::kOrNode};
     n.Pos().set_nodes(&nodes_);
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
     solver->SetPvDiagnostics(diag);
     solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{15}, ExactLenTag{});
     const auto searched = solver->IterativeDeepeningSearch(*n, {});
@@ -488,7 +383,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     core_->SetPvDiagnostics(diag);
     TestNode n{"9/9/3p1pp2/3pk1p2/3p1pp2/6G2/5NN2/4r3R/4K4 b gsln 1", NodeType::kOrNode};
     n.Pos().set_nodes(&nodes_);
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
     solver->SetPvDiagnostics(diag);
     solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{15}, ExactLenTag{});
     const auto searched = solver->IterativeDeepeningSearch(*n, {});
@@ -596,7 +491,6 @@ class SearchCorePvFinalizationTest : public testing::Test {
   SearchCorePvFinalizationTest()
       : monitor_{Span<std::atomic_uint64_t*>{counters_},
                  &stop_,
-                 1,
                  1000,
                  5000,
                  std::numeric_limits<std::uint64_t>::max(),
@@ -612,7 +506,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
                    return now_;
                  }} {
     tt_.Resize(16);
-    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, true, false, 4, true);
+    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, true, 4, true);
   }
 
   bool ReadPvWitnessThroughCandidate(Node& n, ResolveCandidate& candidate, PvConstructionSession& session) {
@@ -710,7 +604,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
                NodeType::kOrNode};
     if (scenario == 1) {
       // 子に2節点より長いHがある実局面を通常solverで作る。metadataは変更しない。
-      auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+      auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
       solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{31}, ExactLenTag{});
       const auto solved = solver->IterativeDeepeningSearch(*n, {});
       solver->PopExpansion();
@@ -1148,7 +1042,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     const MovesFromRoot before_history{saved.begin(), saved.end()};
     const Move king = USI::to_move(n.Pos(), "4b3a");
     const Move selected_defense = USI::to_move(n.Pos(), "4b4a");
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, true);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, true);
     solver->SetPvDiagnostics(diag);
     const auto guide = [&](const Node& node) -> std::optional<Move> {
       auto& mutable_node = const_cast<Node&>(node);
@@ -1243,7 +1137,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     FinalizationTestOutput output;
     SearchInfoReporter reporter{
         output, monitor_, tt_, expansion, option, moves_, ScoreMaker{option.score_calculation, n.GetNodeType()}};
-    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, true, false, 2, true);
+    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, true, 2, true);
     core_->SetPvDiagnostics(diag);
     core_->SetReporter(&reporter);
     bool injected = false, proposed = false, scheduled = false, child_certified = false;
@@ -1418,7 +1312,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     // 実solverと全AND readerが返したHをそのまま保持する。証明metadataは変更しない。
     TestNode n{"8k/6+P2/8p/9/9/9/9/9/R8 b rb 1", NodeType::kOrNode};
     n.Pos().set_nodes(&nodes_);
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
     solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{31}, ExactLenTag{});
     const auto solved = solver->IterativeDeepeningSearch(*n, {});
     solver->PopExpansion();
@@ -1488,7 +1382,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
   void CheckCompletedDefenseRecompare() {
     TestNode n{"8k/6+P2/8p/9/9/9/9/9/R8 b rb 1", NodeType::kOrNode};
     n.Pos().set_nodes(&nodes_);
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
     solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{31}, ExactLenTag{});
     const auto searched = solver->IterativeDeepeningSearch(*n, {});
     solver->PopExpansion();
@@ -1603,7 +1497,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     position.set_nodes(&nodes_);
     Node root{position, NodeType::kOrNode};
     Node* n = &root;
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
     solver->SetPvDiagnostics(diag);
     solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{31}, ExactLenTag{});
     const auto searched = solver->IterativeDeepeningSearch(*n, {});
@@ -1647,7 +1541,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     EXPECT_FALSE(
         ReadBoundedPvProofCertificate(*n, short_edge->second->Update().len + 1, only_short_guide, kAlwaysTrue));
     EXPECT_EQ(n->GetDepth(), 1U);
-    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 4, false);
+    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 4, false);
     core_->SetPvDiagnostics(diag);
     LocalExpansion expansion{ExactLenTag{}, {}, tt_, *n, VisitState::kRevisited, MateLen::MaxLen()};
     EngineOption option{};
@@ -1754,7 +1648,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
   void RunFinalization(Interruption interruption) {
     TestNode n{"8k/6+P2/8p/9/9/9/9/9/R8 b Prb 1", NodeType::kOrNode};
     n.Pos().set_nodes(&nodes_);
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
     solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{15}, ExactLenTag{});
     const auto searched = solver->IterativeDeepeningSearch(*n, {});
     solver->PopExpansion();
@@ -1874,7 +1768,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
   void RunOrdinaryWitnessFinalization(Interruption interruption, bool spare_piece = false) {
     TestNode n{spare_piece ? "8k/6+P2/8p/9/9/9/9/9/R8 b Prb 1" : "8k/6+P2/8p/9/9/9/9/9/R8 b rb 1", NodeType::kOrNode};
     n.Pos().set_nodes(&nodes_);
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
     solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{15}, ExactLenTag{});
     const auto searched = solver->IterativeDeepeningSearch(*n, {});
     solver->PopExpansion();
@@ -2034,7 +1928,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
                                                    bool post_adoption_extra_shorten_stop = false) {
     TestNode n{"8k/6+P2/8p/9/9/9/9/9/R8 b rb 1", NodeType::kOrNode};
     n.Pos().set_nodes(&nodes_);
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
     solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{31}, ExactLenTag{});
     const auto searched = solver->IterativeDeepeningSearch(*n, {});
     solver->PopExpansion();
@@ -2067,7 +1961,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
     FinalizationTestOutput output;
     SearchInfoReporter reporter{
         output, monitor_, tt_, expansion, option, moves_, ScoreMaker{option.score_calculation, n->GetNodeType()}};
-    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, true, false, 4, false);
+    core_ = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, true, 4, false);
     core_->SetReporter(&reporter);
     bool deferred = false, yielded = false, reached_next_stage = false;
     unsigned validations = 0;
@@ -2230,7 +2124,7 @@ class SearchCorePvFinalizationTest : public testing::Test {
   void CheckContinuationKeepsCompletedFallback(std::uint64_t prior_search_ms) {
     TestNode n{"8k/6+P2/8p/9/9/9/9/9/R8 b Pr 1", NodeType::kOrNode};
     n.Pos().set_nodes(&nodes_);
-    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, false, 1, false);
+    auto solver = std::make_unique<SearchCore>(monitor_, tt_, moves_, 0, false, 1, false);
     solver->PushExpansion(*n, VisitState::kFirstVisit, MateLen{15}, ExactLenTag{});
     const auto searched = solver->IterativeDeepeningSearch(*n, {});
     solver->PopExpansion();

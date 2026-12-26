@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <vector>
@@ -19,12 +20,11 @@ class SettledRootMoveTest : public testing::Test {
   SettledRootMoveTest()
       : monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                  &stop_,
-                 /*tt_capacity=*/1,
                  /*pv_interval_ms=*/1000,
                  /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(),
                  /*num_threads=*/1},
-        core_{monitor_, tt_, root_moves_, 0, false, false, 1, false} {
+        core_{monitor_, tt_, root_moves_, 0, false, 1, false} {
     tt_.Resize(16);
   }
 
@@ -102,10 +102,10 @@ TEST_F(SettledRootMoveTest, ExitKeepsIterationReasonWhenPvNodeBudgetIsHit) {
   ::TestNode n{kMateInNine, NodeType::kOrNode};
   const auto len = ProveAndStore(n);
   const auto validator = [&n](const MovesFromRoot& pv) { return ValidatePvSuffix(*n, pv, nullptr); };
-  // 予算を倍々に増やすと、最終化の段で終わる構築と、予算に当たったまま検証済みの手順を採用する構築が現れる。
+  // 予算を 1/8 ずつ増やすと、最終化の段で終わる構築と、予算に当たったまま検証済みの手順を採用する構築が現れる。
   bool finalization_without_stop = false;
   bool budget_hit_with_line = false;
-  for (std::uint64_t budget = 1; budget <= (1U << 16); budget *= 2) {
+  for (std::uint64_t budget = 1; budget <= (1U << 16); budget += std::max<std::uint64_t>(1, budget / 8)) {
     PvWorkBudget::Scope work{monitor_.NodeCount()};
     work.Settings().Default(PvLimit::kPvNodes, budget);
     const auto pv = core_.ConstructPv(*n, PvConstructionRequest{len, validator});

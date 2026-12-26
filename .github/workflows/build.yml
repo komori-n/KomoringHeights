@@ -103,9 +103,40 @@ jobs:
           extra=()
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then extra=(-x "PGO=use PGO_PROFILE=../pgo/kh.profdata"); fi
           os=linux
-          if [ "$RUNNER_OS" = "macOS" ]; then os=mac; fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            os=mac
+            # 指定しないと Intel 版の最低対応版が runner の OS の版になる。
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+          fi
           ./main/script/build.sh -e USER_ENGINE -c ${{ matrix.compiler }} -t normal -a ${{ matrix.arch }} -o "$os" "${extra[@]}"
         shell: bash
+
+      - name: Check macOS minimum version
+        if: startsWith(matrix.os, 'macos-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin=main/build/mac/KomoringHeights/KomoringHeights-mac-${{ matrix.arch }}
+          minos="$(otool -l "$bin" | awk '$1 == "minos" { print $2 }')"
+          echo "$bin: minos=$minos"
+          if [ "$minos" != "11.0" ]; then
+            echo "::error::$bin: minimum macOS version is '$minos', expected 11.0"
+            exit 1
+          fi
+
+      # Linux・macOS で生成した実行ファイルを起動し、usi・isready・短い詰将棋・quit を通す。
+      # macos-15 の runner は Apple M1 であり、M2(-mcpu=apple-m2) の命令を実行できない恐れがあるため外す。
+      - name: Smoke test (Linux/macOS)
+        if: ${{ !startsWith(matrix.os, 'windows-') && !(startsWith(matrix.os, 'macos-') && matrix.arch == 'M2') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            bin="main/build/mac/KomoringHeights/KomoringHeights-mac-${{ matrix.arch }}"
+          else
+            bin="main/build/linux/KomoringHeights/KomoringHeights-linux-${{ matrix.arch }}"
+          fi
+          python3 main/source/engine/user-engine/script/check_usi_smoke.py --verbose "$bin"
 
       - name: Set up MSYS2
         if: startsWith(matrix.os, 'windows-')
@@ -148,6 +179,23 @@ jobs:
               echo "::error::$exe depends on MSYS2/CLANG64 DLLs"
               exit 1
             fi
+          done
+
+      # Windows で生成した exe を起動し、usi・isready・短い詰将棋・quit を通す。
+      # 現行 matrix の AVX2・SSE42 はいずれも windows-2025 (x86_64) runner で実行できる。
+      - name: Smoke test (Windows)
+        if: startsWith(matrix.os, 'windows-')
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          exes=(main/build/windows/USER/*.exe)
+          if [ "${#exes[@]}" -eq 0 ]; then
+            echo "::error::no Windows exe found under main/build/windows/USER/"
+            exit 1
+          fi
+          for exe in "${exes[@]}"; do
+            python3 main/source/engine/user-engine/script/check_usi_smoke.py --verbose "$exe"
           done
 
       # releaseの資産名はファイル名のみで決まるため、バイナリと将棋所用の日本語訳(*_ja.txt)だけを平坦に集める。
@@ -243,3 +291,69 @@ jobs:
         with:
           name: build-android-arm64-v8a
           path: dist
+
+  # ShogiDroid2 向けの APK。Android は未署名の APK を入れられないので、release の資産には入れない。
+  # そのため artifact 名は、release.yml が集める build-* にしない。署名は手元で script/sign_shogidroid2_apk.py が行う。
+  shogidroid2-apk:
+    needs: pgo-profile
+    if: ${{ !cancelled() && needs.pgo-profile.result != 'failure' }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+          path: main
+
+      - name: Download PGO profile
+        if: ${{ github.ref_type == 'tag' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: pgo-profile
+          path: main/pgo
+
+      - name: Set up NDK
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779  # v1.6.0
+        with:
+          ndk-version: r30
+
+      - name: Set up Java
+        run: sudo apt-get update && sudo apt-get install -y openjdk-21-jdk-headless
+
+      # runner に入っている SDK は版が変わるので使わない。build_shogidroid2_apk.py の版とそろえる。
+      - name: Set up Android SDK
+        run: |
+          base=https://dl.google.com/android/repository
+          sdk="$RUNNER_TEMP/android-sdk"
+          work="$RUNNER_TEMP/android-sdk-zip"
+          mkdir -p "$sdk/build-tools" "$sdk/platforms" "$work"
+          cd "$work"
+          curl -fsSL --retry 3 -o build-tools.zip "$base/build-tools_r36_linux.zip"
+          curl -fsSL --retry 3 -o platform.zip "$base/platform-36_r02.zip"
+          sha256sum -c - <<'SUMS'
+          5d9ac77fb6ff43d9da518a337b4fcf8f9097113df531d99ccefe80ef7ce8250b  build-tools.zip
+          37607369a28c5b640b3a7998868d45898ebcb777565a0e85f9acf36f29631d2e  platform.zip
+          SUMS
+          unzip -q build-tools.zip -d build-tools
+          unzip -q platform.zip -d platform
+          mv build-tools/android-16 "$sdk/build-tools/36.0.0"
+          mv platform/android-36 "$sdk/platforms/android-36"
+        shell: bash
+
+      # runner の ANDROID_NDK_HOME は別の版の NDK を指すので、setup-ndk が PATH に置いた物を --ndk で渡す。
+      - name: Build unsigned APK
+        run: |
+          export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+          export PATH="$JAVA_HOME/bin:$PATH"
+          extra=()
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then extra=(--pgo-profile main/pgo/kh.profdata); fi
+          python3 main/script/build_shogidroid2_apk.py --abi arm64-v8a --out dist \
+            --ndk "$(dirname "$(command -v ndk-build)")" --sdk "$RUNNER_TEMP/android-sdk" "${extra[@]}"
+        shell: bash
+
+      - name: Upload unsigned APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: shogidroid2-unsigned-apk
+          path: dist
+          if-no-files-found: error

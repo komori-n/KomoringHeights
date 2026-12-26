@@ -125,6 +125,12 @@ repos:
     verbose: true
     language: system
     types_or: [c, c++]
+  - id: check-gtest-name-length
+    name: check gtest name length
+    entry: python3 source/engine/user-engine/script/check_gtest_name_length.py
+    language: system
+    files: '^source/engine/user-engine/(tests/.*\.cpp|lint-baseline\.json|script/check_gtest_name_length\.py)$'
+    pass_filenames: false
   - id: check-lint-baseline
     name: check lint baseline
     entry: python3 source/engine/user-engine/script/check_lint_baseline.py --staged --warn-only

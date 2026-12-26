@@ -18,7 +18,7 @@ TEST(SearchInfoReporterTest, MultiPvKeepsFinalizedAndProvisionalMateScoresSepara
     std::atomic_uint64_t nodes{0};
     NodeCounters counts{&nodes};
     std::atomic_bool stop{false};
-    SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 1, 0, std::numeric_limits<TimePoint>::max(),
+    SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 0, std::numeric_limits<TimePoint>::max(),
                           std::numeric_limits<std::uint64_t>::max(), 1};
     tt::TranspositionTable tt;
     tt.Resize(1);
@@ -122,7 +122,7 @@ TEST(SearchInfoReporterTest, DefenseBoundRequiresProofForEveryRootMove) {
   std::atomic_uint64_t nodes{0};
   NodeCounters counts{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 1, 0, std::numeric_limits<TimePoint>::max(),
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 0, std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(), 1};
   tt::TranspositionTable tt;
   tt.Resize(1);
@@ -270,7 +270,7 @@ TEST(SearchInfoReporterTest, EqualScoreProgressPvStartsWithBestMove) {
   std::atomic_uint64_t nodes{0};
   NodeCounters counts{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 1, 0, std::numeric_limits<TimePoint>::max(),
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 0, std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(), 1};
   tt::TranspositionTable tt;
   tt.Resize(1);
@@ -321,7 +321,7 @@ TEST(SearchInfoReporterTest, InfoPvDoesNotContainNone) {
   std::atomic_uint64_t nodes{0};
   NodeCounters counts{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 1, 0, std::numeric_limits<TimePoint>::max(),
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 0, std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(), 1};
   tt::TranspositionTable tt;
   tt.Resize(1);
@@ -362,7 +362,7 @@ TEST(SearchInfoReporterTest, ManyDefenseCandidatesRespectProofAndDepthLimits) {
   std::atomic_uint64_t nodes{0};
   NodeCounters counts{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 1, 0, std::numeric_limits<TimePoint>::max(),
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 0, std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(), 1};
   tt::TranspositionTable tt;
   tt.Resize(1);
@@ -416,7 +416,7 @@ TEST(SearchInfoReporterTest, PvOutputKeepsHashSnapshot) {
   std::atomic_uint64_t nodes{0};
   NodeCounters counts{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 1, 0, std::numeric_limits<TimePoint>::max(),
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 0, std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(), 1};
   tt::TranspositionTable tt;
   tt.Resize(1);
@@ -448,7 +448,7 @@ TEST(SearchInfoReporterTest, PvOutputKeepsHashSnapshot) {
     reporter.OutputResult(NodeState{}, {});
     EXPECT_EQ(output.writes, 3U);
     EXPECT_DOUBLE_EQ(output.hashfull, 0.375);
-    // GC等で既に計算したsnapshotはPV中でも表示へ反映できる。
+    // 既に計算したsnapshotはPV中でも表示へ反映できる。
     reporter.UpdateHashRate(0.625);
     {
       PvWorkBudget::Scope nested{0};
@@ -465,7 +465,7 @@ TEST(SearchInfoReporterTest, StreamVisibilityFollowsDiagnosticOutput) {
   std::atomic_uint64_t nodes{0};
   NodeCounters counts{&nodes};
   std::atomic_bool stop{false};
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 1, 0, std::numeric_limits<TimePoint>::max(),
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{counts},       &stop, 0, std::numeric_limits<TimePoint>::max(),
                         std::numeric_limits<std::uint64_t>::max(), 1};
   tt::TranspositionTable tt;
   tt.Resize(1);

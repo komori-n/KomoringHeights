@@ -1,7 +1,9 @@
 #include "komori/search/engine/pv_fixture.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 
@@ -128,7 +130,7 @@ tt::Context LongProvenContext(tt::TranspositionTable& table) {
                      1492,
                      nullptr,
                      tt::kInitialProtectionGeneration,
-                     table.GetRegularTable().PointerOf(kLongProvenKey)};
+                     table.GetRegularTable().Candidates()};
 }
 void StoreLongProven(tt::TranspositionTable& table, MateLen len) {
   tt::AccessStrategy::Store(LongProvenContext(table), tt::SearchResult::MakeProven(HAND_ZERO, len, 0),
@@ -184,6 +186,165 @@ TEST(PvFixtureIoTest, TableRoundTripsRepetitionEntryAtDepthLimit) {
   EXPECT_EQ(restored.GetRepetitionTable().Contains(kPathKey), std::optional<Depth>{kRepetitionStartDepthLimit});
   EXPECT_EQ(PvFixture::TableDigest(restored, PvFixture::kExtendedMaxBytes),
             PvFixture::TableDigest(table, PvFixture::kExtendedMaxBytes));
+}
+namespace {
+/// 通常TT と千日手表を 75%/25% に分けていた版の、USI_Hash 1 での件数。
+constexpr std::size_t kOldRegularCapacity = 24576;
+constexpr std::size_t kOldRepetitionCapacity = 16384;
+constexpr std::size_t kOldPathKeys = 2500;
+Key OldPathKey(std::size_t i) {
+  return static_cast<Key>((i + 1) * 0x9e37'79b9'7f4a'7c15ULL);
+}
+/// 旧版の配分と置き場所の規則で埋めた表にする。
+void FillTableOfOldSplit(tt::TranspositionTable& table) {
+  table.Resize(1);
+  EXPECT_TRUE(table.ResizeToRestore(kOldRegularCapacity, kOldRepetitionCapacity));
+  StoreLongProven(table, MateLen{9});
+  std::vector<tt::RepetitionTable::TableEntry> entries(kOldRepetitionCapacity);
+  constexpr std::size_t kPerGeneration = kOldRepetitionCapacity / 20;
+  for (std::size_t i = 0; i < kOldPathKeys; ++i) {
+    std::size_t slot = ((OldPathKey(i) & 0xffff'ffffULL) * kOldRepetitionCapacity) >> 32;
+    while (entries[slot].key != Key{0}) {
+      slot = (slot + 1) % kOldRepetitionCapacity;
+    }
+    entries[slot] = {OldPathKey(i), static_cast<Depth>(i % 1000),
+                     static_cast<tt::RepetitionTable::Generation>(i / kPerGeneration), 1};
+  }
+  auto& repetition = table.GetRepetitionTable();
+  repetition.WriteEntries(0, entries.data(), entries.size());
+  repetition.Restore({1, kOldPathKeys / kPerGeneration, kOldPathKeys,
+                      (kOldPathKeys / kPerGeneration + 1) * kPerGeneration, kPerGeneration});
+}
+std::string SaveTableOfOldSplit() {
+  tt::TranspositionTable table;
+  FillTableOfOldSplit(table);
+  std::ostringstream output;
+  FixtureIo writer{&output, nullptr, PvFixture::kExtendedMaxBytes};
+  PvFixture::Table(writer, table);
+  EXPECT_TRUE(writer.Good()) << writer.Failure();
+  return output.str();
+}
+void WriteTerminalFile(const std::string& path, const std::string& payload) {
+  std::ostringstream discarded;
+  FixtureIo checksum{&discarded};
+  for (const char ch : payload) {
+    checksum.Integer(static_cast<unsigned char>(ch), 1);
+  }
+  std::ofstream output{path, std::ios::binary};
+  FixtureIo header{&output};
+  header.Integer(0x3156525053484bULL);
+  header.Integer(PvFixture::kTerminalVersion, 4);
+  header.Integer(payload.size());
+  header.Integer(checksum.Hash());
+  output << payload;
+  ASSERT_TRUE(output.good());
+}
+}  // namespace
+// 保存時の配分のまま読んで照合し、その後で今の配分へ入れ直す。
+TEST(PvFixtureIoTest, TableOfOldSplitIsVerifiedAndMovedToNewSplit) {
+  auto payload = SaveTableOfOldSplit();
+  // 廃止した GC の時期の欄（epoch と世代の 4 byte、挿入数と更新時期の 16 byte の後）には、旧版の値が入っている。
+  constexpr std::size_t kNextGcOffset = 17 + 31 * kOldRegularCapacity + 4 + 16;
+  ASSERT_GT(payload.size(), kNextGcOffset + 2);
+  payload[kNextGcOffset] = 6;
+  // 廃止した探索量の欄（各 entry の 4 byte 目から）も同じ。
+  for (std::size_t i = 0; i < kOldRegularCapacity; ++i) {
+    payload[17 + 31 * i + 4] = 5;
+  }
+
+  tt::TranspositionTable restored;
+  restored.Resize(1);
+  const auto regular_capacity = restored.GetRegularTable().Capacity();
+  const auto repetition_capacity = restored.GetRepetitionTable().Capacity();
+  ASSERT_NE(regular_capacity, kOldRegularCapacity);
+  std::istringstream input{payload};
+  FixtureIo reader{nullptr, &input, PvFixture::kExtendedMaxBytes};
+  PvFixture::Table(reader, restored);
+  ASSERT_TRUE(reader.Good()) << reader.Failure();
+  EXPECT_EQ(reader.Size(), payload.size());
+  tt::TranspositionTable saved;
+  FillTableOfOldSplit(saved);
+  EXPECT_EQ(PvFixture::TableDigest(restored, PvFixture::kExtendedMaxBytes),
+            PvFixture::TableDigest(saved, PvFixture::kExtendedMaxBytes));
+
+  restored.AdoptRestoredEntries();
+  EXPECT_EQ(restored.GetRegularTable().Capacity(), regular_capacity);
+  EXPECT_EQ(restored.GetRepetitionTable().Capacity(), repetition_capacity);
+  for (std::size_t i = 0; i < kOldPathKeys; ++i) {
+    ASSERT_EQ(restored.GetRepetitionTable().Contains(OldPathKey(i)), static_cast<Depth>(i % 1000)) << i;
+  }
+  const auto retrieved = tt::AccessStrategy::Retrieve<LookupMode::kRelaxed>(
+      LongProvenContext(restored), [](Key) { return std::optional<Depth>{}; },
+      [] { return std::pair<PnDn, PnDn>{1, 1}; });
+  EXPECT_EQ(retrieved.result.Pn(), 0U);
+}
+// 読み終えたときも途中で失敗したときも、表は今の配分の大きさへ戻る。
+TEST(PvFixtureIoTest, LoadTerminalOfOldSplitLeavesTableInNewSplit) {
+  std::string payload;
+  {
+    tt::TranspositionTable table;
+    FillTableOfOldSplit(table);
+    PvFixture::TerminalInfo info;
+    info.ending = "timeout";
+    info.hash_mb = 1;
+    std::ostringstream output;
+    FixtureIo writer{&output, nullptr, PvFixture::kExtendedMaxBytes};
+    PvFixture::Terminal(writer, info, table, std::string(64, 'a'));
+    ASSERT_TRUE(writer.Good()) << writer.Failure();
+    payload = output.str();
+  }
+  tt::TranspositionTable product;
+  product.Resize(1);
+  const std::string path = testing::TempDir() + "kh_pv_fixture_old_split";
+  for (const bool valid : {true, false}) {
+    WriteTerminalFile(path, valid ? payload : payload + '\0');
+    tt::TranspositionTable restored;
+    restored.Resize(1);
+    PvFixture::TerminalInfo info;
+    std::string error;
+    EXPECT_EQ(PvFixture::LoadTerminal(path, restored, &info, &error), valid) << error;
+    EXPECT_EQ(error.find("trailing bytes after payload") != std::string::npos, !valid) << error;
+    EXPECT_EQ(restored.GetRegularTable().Capacity(), product.GetRegularTable().Capacity());
+    EXPECT_EQ(restored.GetRepetitionTable().Capacity(), product.GetRepetitionTable().Capacity());
+    EXPECT_EQ(restored.GetRepetitionTable().Contains(OldPathKey(0)), valid ? std::optional<Depth>{0} : std::nullopt);
+  }
+  std::remove(path.c_str());
+}
+// あふれフラグのファイルは、バケットの数と長さが合うものだけを受け付ける。
+TEST(PvFixtureIoTest, SpillFlagsFileMustMatchTableSize) {
+  tt::TranspositionTable table;
+  table.Resize(1);
+  auto& regular = table.GetRegularTable();
+  const std::size_t bytes = 4 + regular.Capacity() / tt::kBucketWays * 2;
+  const std::string path = testing::TempDir() + "kh_pv_fixture_spill_flags";
+  for (const std::size_t size : {bytes - 1, bytes, bytes + 1}) {
+    std::ofstream{path, std::ios::binary} << std::string(size, '\1');
+    std::string error;
+    EXPECT_EQ(PvFixture::RestoreSpillState(path, regular, &error), size == bytes) << size;
+    EXPECT_EQ(error.empty(), size == bytes) << error;
+  }
+  std::remove(path.c_str());
+  std::string error;
+  EXPECT_FALSE(PvFixture::RestoreSpillState(path, regular, &error));
+}
+TEST(PvFixtureIoTest, TableRejectsOtherHashSizeWithoutResizing) {
+  const auto payload = SaveTableOfOldSplit();
+  tt::TranspositionTable restored;
+  restored.Resize(2);
+  const auto regular_capacity = restored.GetRegularTable().Capacity();
+  std::istringstream input{payload};
+  FixtureIo reader{nullptr, &input, PvFixture::kExtendedMaxBytes};
+  PvFixture::Table(reader, restored);
+  EXPECT_FALSE(reader.Good());
+  EXPECT_NE(reader.Failure().find("table size must match USI_Hash"), std::string::npos) << reader.Failure();
+  EXPECT_EQ(restored.GetRegularTable().Capacity(), regular_capacity);
+
+  // 壊れた件数は、掛け算があふれる値でも拒否する。
+  for (const std::uint64_t entries : {std::uint64_t{1} << 59, std::uint64_t{1} << 60, ~std::uint64_t{0}}) {
+    EXPECT_FALSE(restored.ResizeToRestore(entries, kOldRepetitionCapacity));
+    EXPECT_FALSE(restored.ResizeToRestore(kOldRegularCapacity, entries));
+  }
+  EXPECT_EQ(restored.GetRegularTable().Capacity(), regular_capacity);
 }
 TEST(PvFixtureIoTest, TableRejectionNamesEntryIndexAndFields) {
   tt::TranspositionTable table;
@@ -372,50 +533,36 @@ TEST(PvFixtureIoTest, LegacyRetryBoolFieldsAreReadAndWrittenAsFalseWithoutChangi
   EXPECT_EQ(restored.threads, 4U);
 }
 
-TEST(PvFixtureIoTest, LegacyMonitorIntervalRequiresMatchingCapacityAndPreservesSavedValue) {
+// 全表 GC の確認時期の欄は、値によらず読み捨てる。書き出すときは 0 にする。
+TEST(PvFixtureIoTest, MonitorIgnoresSavedGcSchedule) {
   std::atomic_uint64_t count{0};
   search::NodeCounters nodes{&count};
   std::atomic_bool stop{false};
   const auto now = [] { return std::uint64_t{1000}; };
+  // elapsed/stop elapsed/reason/move limit/countと１threadのalarmの後に、8+4+4+8 byte で並ぶ。
+  constexpr std::size_t kOffset = 32 + 28;
+  constexpr std::size_t kSize = 24;
   for (const auto version : {1U, 3U, 4U}) {
-    SearchMonitor original{Span<std::atomic_uint64_t*>{nodes}, &stop, 1024, 0, 100000, 0, 1, now};
+    SCOPED_TRACE(version);
+    SearchMonitor original{Span<std::atomic_uint64_t*>{nodes}, &stop, 0, 100000, 0, 1, now};
     std::ostringstream output;
     FixtureIo writer{&output};
     PvFixture::Monitor(writer, original, version);
     ASSERT_TRUE(writer.Good());
-    // elapsed/stop elapsed/reason/move limit/countと１threadのalarmの後に確認周期がある。
-    constexpr std::size_t interval_offset = 32 + 28;
-    const auto replace = [](std::string& bytes, std::size_t offset, std::uint64_t value, std::size_t width) {
-      for (std::size_t i = 0; i < width; ++i) {
-        bytes[offset + i] = static_cast<char>(value >> (8 * i));
-      }
-    };
-    for (int scenario = 0; scenario < 6; ++scenario) {
-      SCOPED_TRACE(version);
-      SCOPED_TRACE(scenario);
-      auto bytes = output.str();
-      if (scenario != 0) {
-        replace(bytes, interval_offset, scenario == 4 ? 511 : 512, 8);
-      }
-      if (scenario == 5) {
-        replace(bytes, interval_offset + 8, 257, 4);
-      }
-      SearchMonitor restored{Span<std::atomic_uint64_t*>{nodes}, &stop, 1024, 0, 100000, 0, 1, now};
-      std::istringstream input{bytes};
-      FixtureIo reader{nullptr, &input};
-      const auto capacity = scenario == 2 ? 0 : scenario == 3 ? 2048 : 1024;
-      PvFixture::Monitor(reader, restored, version, capacity);
-      EXPECT_EQ(reader.Good(), scenario < 2);
-      if (scenario >= 2) {
-        continue;
-      }
-      std::ostringstream saved;
-      FixtureIo saved_writer{&saved};
-      PvFixture::Monitor(saved_writer, restored, version);
-      ASSERT_TRUE(saved_writer.Good());
-      EXPECT_EQ(saved.str().substr(interval_offset, 8), bytes.substr(interval_offset, 8));
-      EXPECT_EQ(restored.StopReason(), original.StopReason());
-    }
+    EXPECT_EQ(output.str().substr(kOffset, kSize), std::string(kSize, '\0'));
+
+    auto bytes = output.str();
+    bytes.replace(kOffset, kSize, kSize, '\x5a');
+    SearchMonitor restored{Span<std::atomic_uint64_t*>{nodes}, &stop, 0, 100000, 0, 1, now};
+    std::istringstream input{bytes};
+    FixtureIo reader{nullptr, &input};
+    PvFixture::Monitor(reader, restored, version);
+    EXPECT_TRUE(reader.Good()) << reader.Failure();
+    std::ostringstream saved;
+    FixtureIo saved_writer{&saved};
+    PvFixture::Monitor(saved_writer, restored, version);
+    // 手前の alarm の残り時間は実時計で進むので比べない。
+    EXPECT_EQ(saved.str().substr(kOffset), output.str().substr(kOffset));
   }
 }
 
@@ -424,7 +571,7 @@ TEST(PvFixtureIoTest, ProgressMonitorPreservesWrappedNpsAndPrinterState) {
   std::atomic_bool stop{false};
   search::NodeCounters nodes{&count};
   std::uint64_t now = 1000;
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{nodes}, &stop, 1024, 1000, 100000, 0, 1, [&] { return now; }};
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{nodes}, &stop, 1000, 100000, 0, 1, [&] { return now; }};
   // 16枠をwrapさせ、累積平均と直近窓NPSが異なる履歴を作る。
   for (std::uint64_t i = 1; i <= 20; ++i) {
     now += 1000;
@@ -442,7 +589,7 @@ TEST(PvFixtureIoTest, ProgressMonitorPreservesWrappedNpsAndPrinterState) {
   EXPECT_FALSE(old_writer.Good());
   PvFixture::Monitor(writer, monitor, 3);
   ASSERT_TRUE(writer.Good());
-  SearchMonitor restored{Span<std::atomic_uint64_t*>{nodes}, &stop, 1024, 1000, 100000, 0, 1};
+  SearchMonitor restored{Span<std::atomic_uint64_t*>{nodes}, &stop, 1000, 100000, 0, 1};
   std::istringstream input{output.str()};
   FixtureIo reader{nullptr, &input};
   PvFixture::Monitor(reader, restored, 3);
@@ -455,11 +602,59 @@ TEST(PvFixtureIoTest, ProgressMonitorPreservesWrappedNpsAndPrinterState) {
   for (unsigned tick = 0; tick < 2048; ++tick) {
     EXPECT_FALSE(restored.ShouldPrint());
   }
-  SearchMonitor disabled{Span<std::atomic_uint64_t*>{nodes}, &stop, 1024, 0, 100000, 0, 1};
+  SearchMonitor disabled{Span<std::atomic_uint64_t*>{nodes}, &stop, 0, 100000, 0, 1};
   std::istringstream mismatched{output.str()};
   FixtureIo mismatch{nullptr, &mismatched};
   PvFixture::Monitor(mismatch, disabled, 3);
   EXPECT_FALSE(mismatch.Good());
+}
+
+// 返却則の読みの途中で表示しても、読みの node 数を戻した後の状態を保存できる。今の node 数より大きい履歴を持つ
+// 壊れたデータは、読み込みで拒否する。
+TEST(PvFixtureIoTest, MonitorKeepsHistoryWithinNodesAfterRollback) {
+  std::atomic_uint64_t count{0};
+  std::atomic_bool stop{false};
+  search::NodeCounters nodes{&count};
+  std::uint64_t now = 1000;
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{nodes}, &stop, 1000, 100000, 0, 1, [&] { return now; }};
+  const auto print_at = [&](std::uint64_t node_count) {
+    now += 1000;
+    count.store(node_count);
+    bool printed = false;
+    for (unsigned tick = 0; tick < 2048; ++tick) {
+      printed = monitor.ShouldPrint() || printed;
+    }
+    return printed;
+  };
+  ASSERT_TRUE(print_at(700));
+  ASSERT_TRUE(print_at(5000));
+  count.fetch_sub(4000);
+  monitor.AddRolledBack(4000);
+  ASSERT_EQ(monitor.NodeCount(), 1000U);
+
+  for (const auto version : {2U, 3U, 4U, 5U}) {
+    SCOPED_TRACE(version);
+    std::ostringstream output;
+    FixtureIo writer{&output};
+    PvFixture::Monitor(writer, monitor, version);
+    ASSERT_TRUE(writer.Good()) << writer.Failure();
+    const auto read = [&](std::uint64_t node_count) {
+      count.store(node_count);
+      SearchMonitor restored{Span<std::atomic_uint64_t*>{nodes}, &stop, 1000, 100000, 0, 1};
+      std::istringstream input{output.str()};
+      FixtureIo reader{nullptr, &input};
+      PvFixture::Monitor(reader, restored, version);
+      return std::pair{restored.ToSnapshot().counter, reader.Failure()};
+    };
+    const auto [corrupt, failure] = read(999);
+    EXPECT_NE(failure.find("count_value <= current_count"), std::string::npos) << failure;
+    EXPECT_EQ(corrupt.hist_idx, 0U);
+    const auto [restored, no_failure] = read(1000);
+    EXPECT_EQ(no_failure, "");
+    EXPECT_EQ(restored.hist_idx, 2U);
+    EXPECT_EQ(restored.hist_count[0], 700U);
+    EXPECT_EQ(restored.hist_count[1], 1000U);
+  }
 }
 
 TEST(PvFixtureIoTest, VersionTwoSupportsEmptyHistoryAndDisabledPrinter) {
@@ -468,12 +663,12 @@ TEST(PvFixtureIoTest, VersionTwoSupportsEmptyHistoryAndDisabledPrinter) {
   search::NodeCounters nodes{&count};
   // 初期化されていない共通Timeに依存せず、空履歴の保存契約だけを検証する。
   const auto now = [] { return std::uint64_t{1000}; };
-  SearchMonitor monitor{Span<std::atomic_uint64_t*>{nodes}, &stop, 1024, 0, 100000, 0, 1, now};
+  SearchMonitor monitor{Span<std::atomic_uint64_t*>{nodes}, &stop, 0, 100000, 0, 1, now};
   std::ostringstream output;
   FixtureIo writer{&output};
   PvFixture::Monitor(writer, monitor, 2);
   ASSERT_TRUE(writer.Good());
-  SearchMonitor restored{Span<std::atomic_uint64_t*>{nodes}, &stop, 1024, 0, 100000, 0, 1, now};
+  SearchMonitor restored{Span<std::atomic_uint64_t*>{nodes}, &stop, 0, 100000, 0, 1, now};
   std::istringstream input{output.str()};
   FixtureIo reader{nullptr, &input};
   PvFixture::Monitor(reader, restored, 2);

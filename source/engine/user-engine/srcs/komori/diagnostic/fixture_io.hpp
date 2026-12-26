@@ -5,6 +5,7 @@
 #include <istream>
 #include <ostream>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace komori::diagnostic {
@@ -22,21 +23,26 @@ class FixtureIo {
   /// 最初の失敗だけを Failure() へ記録し、以後の失敗状態を保持する。
   void Require(bool condition, const char* what = "unlabeled check") {
     if (good_ && !condition) {
-      Fail(what);
+      Fail(what, size_);
     }
   }
   /// 最初の失敗時だけ detail() で値を整形して理由へ足す（成功時は呼ばない）。
   template <typename Detail>
   void RequireWith(bool condition, const char* what, Detail&& detail) {
+    RequireAt(size_, condition, what, std::forward<Detail>(detail));
+  }
+  /// 失敗の位置を position とする `RequireWith()`。`Records()` の後で記録を 1 件ずつ検査するときに使う。
+  template <typename Detail>
+  void RequireAt(std::uint64_t position, bool condition, const char* what, Detail&& detail) {
     if (good_ && !condition) {
-      Fail(std::string{what} + " (" + std::forward<Detail>(detail)() + ")");
+      Fail(std::string{what} + " (" + std::forward<Detail>(detail)() + ")", position);
     }
   }
   const std::string& Failure() const { return failure_; }
   std::uint64_t Size() const { return size_; }
   std::uint64_t Hash() const { return hash_; }
-  /// Integer() の canonical_mask で絞った byte 列の FNV-1a 値。
-  /// 旧版の無視欄を除いた再書込み状態との照合に使い、書込み・hash 計算では Hash() と一致する。
+  /// Integer() の canonical_mask で絞った byte 列の FNV-1a 値。Records() の分は含まない。
+  /// 旧版の無視欄を除いた再書込み状態との照合に使い、書込み・hash 計算で Records() を使わなければ Hash() と一致する。
   std::uint64_t CanonicalHash() const { return canonical_hash_; }
   /// Hash() と CanonicalHash() だけを初期値へ戻す（Size() と失敗状態は保つ）。
   void BeginSection() {
@@ -73,6 +79,33 @@ class FixtureIo {
     size_ += width;
     return result;
   }
+  /// 整数だけを詰めて並べた型 T の記録を count 件処理する。byte 列と Hash() は、欄ごとに Integer() を呼ぶ場合と同じ。
+  /// CanonicalHash() には含めないので、読んだ値は caller が照合する。失敗すると、読取り先の値は不定になる。
+  // 再生は 2 GB の表を何度も走査するので、stream の読み書きと hash の計算を記録ごとに分けない。
+  template <typename T>
+  void Records(T* records, std::size_t count) {
+    static_assert(std::is_trivially_copyable_v<T> && alignof(T) == 1);
+    const std::size_t size = count * sizeof(T);
+    RequireWith(size_ <= limit_ && size <= limit_ - size_, "payload limit",
+                [&] { return "width=" + std::to_string(size) + " limit=" + std::to_string(limit_); });
+    if (good_ && input_) {
+      input_->read(reinterpret_cast<char*>(records), static_cast<std::streamsize>(size));
+      Require(input_->gcount() == static_cast<std::streamsize>(size), "unexpected end of input");
+    } else if (good_ && output_) {
+      output_->write(reinterpret_cast<const char*>(records), static_cast<std::streamsize>(size));
+      Require(static_cast<bool>(*output_), "output stream write failed");
+    }
+    if (!good_) {
+      return;
+    }
+    const auto* const bytes = reinterpret_cast<const unsigned char*>(records);
+    auto hash = hash_;
+    for (std::size_t i = 0; i < size; ++i) {
+      hash = (hash ^ bytes[i]) * kHashPrime;
+    }
+    hash_ = hash;
+    size_ += size;
+  }
   bool Boolean(bool value) {
     const auto result = Integer(value, 1);
     RequireWith(result <= 1, "boolean byte must be 0 or 1", [&] { return "value=" + std::to_string(result); });
@@ -105,9 +138,9 @@ class FixtureIo {
  private:
   std::ostream* output_;
   std::istream* input_;
-  void Fail(std::string what) {
+  void Fail(std::string what, std::uint64_t position) {
     good_ = false;
-    failure_ = std::move(what) + " at byte " + std::to_string(size_);
+    failure_ = std::move(what) + " at byte " + std::to_string(position);
   }
 
   std::uint64_t limit_;

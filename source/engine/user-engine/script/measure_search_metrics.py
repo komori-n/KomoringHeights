@@ -37,6 +37,7 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
+from job_limit import cap_jobs
 from tooling_paths import REPO_ROOT, USER_ENGINE_ROOT
 
 ROOT = REPO_ROOT
@@ -624,7 +625,7 @@ def render_targets(targets: dict, base: dict | None, cur: dict) -> tuple[str, in
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, help="出力ディレクトリ(--check-baseline / --update-baseline 時は省略可)")
-    parser.add_argument("--jobs", type=int, default=4, help="clang-tidy / clang-query の並列数")
+    parser.add_argument("--jobs", type=int, default=cap_jobs(4), help="clang-tidy / clang-query の並列数")
     parser.add_argument("--top", type=int, default=40, help="上位の表に載せる件数")
     parser.add_argument("--compare", type=Path, help="基準の metrics.json。差を compare.md に書く")
     parser.add_argument("--targets", type=Path, help="目標値の JSON(指標名: 上限)。判定を targets.md に書く")

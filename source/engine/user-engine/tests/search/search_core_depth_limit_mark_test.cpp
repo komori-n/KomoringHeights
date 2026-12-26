@@ -21,12 +21,11 @@ class SearchCoreDepthLimitMarkTest : public testing::Test {
   SearchCoreDepthLimitMarkTest()
       : monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                  &stop_,
-                 /*tt_capacity=*/1,
                  /*pv_interval_ms=*/1000,
                  /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(),
                  /*num_threads=*/1},
-        core_{monitor_, tt_, root_moves_, 0, false, false, 1, false} {
+        core_{monitor_, tt_, root_moves_, 0, false, 1, false} {
     tt_.Resize(16);
   }
 
@@ -92,11 +91,10 @@ TEST(SearchCoreStopBoundaryTest, StopAtChildProofKeepsProvenRoot) {
     tt->Resize(16);
     RootMoves root_moves;
     auto monitor = std::make_unique<SearchMonitor>(Span<std::atomic_uint64_t*>{node_counters}, &stop,
-                                                   /*tt_capacity=*/1,
                                                    /*pv_interval_ms=*/1000,
                                                    /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(), limit,
                                                    /*num_threads=*/1);
-    auto core = std::make_unique<SearchCore>(*monitor, *tt, root_moves, 0, false, false, 1, false);
+    auto core = std::make_unique<SearchCore>(*monitor, *tt, root_moves, 0, false, 1, false);
     Position pos;
     StateInfo state;
     pos.set(kMateInNine, &state, Threads[0]);

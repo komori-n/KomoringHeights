@@ -15,8 +15,10 @@
 #include "komori/common/defer.hpp"
 #include "komori/search/construct/port/proof_state_table.hpp"
 #include "komori/search/construct/port/pv_core_port.hpp"
-#include "komori/search/construct/port/retsq_oracle.hpp"
+#include "komori/search/construct/port/short_mate_reader.hpp"
+#include "komori/search/pv/budget/memory_budget.hpp"
 #include "komori/search/pv/budget/stop_reason.hpp"
+#include "komori/search/pv/budget/work_budget.hpp"
 #include "komori/search/pv/fail_safe_pv.hpp"
 #include "komori/search/pv/rule/validation.hpp"
 #include "komori/shogi/mate_len.hpp"
@@ -25,6 +27,8 @@
 #include "komori/shogi/node.hpp"
 
 namespace komori::search {
+
+class LazyProofWalkerTest;
 
 struct ProofRepairLimits {
   /// `LazyProofWalker` の先読みのメモの件数の合計の上限。1件12 byte で、表の空きを含め約256 MiBに収まる。
@@ -60,10 +64,25 @@ struct ProofRepairLimits {
   std::uint64_t shorten_nodes{1048576};
   /// `Shorten` の node の合計上限。最短の局面では探索が上限まで使って失敗するので、約8局面分とする。
   std::uint64_t shorten_total_nodes{8388608};
-  /// `ShortenTailByMemo` で、手順の OR 1局面にメモ定義の短い詰みがあるかを調べる読みの上限。
-  std::uint64_t memo_tail_reads{4194304};
-  /// `ShortenTailByMemo` の読みの合計上限。
-  std::uint64_t memo_tail_total_reads{16777216};
+  /// 選んだ受けの後に探す短い詰みの手数の上限。
+  std::uint32_t short_mate_len{15};
+  /// 短い詰みを探す、1局面の読みの上限。玉方は見込みの長い受けを選ぶので、短い詰みを見つけられない受けがあると、選び
+  /// 直した先で必ずそれを選ぶ。最短の手順を作るときの上限も兼ねる。
+  std::uint64_t short_mate_reads{65536};
+  /// 線を初めてたどるときの、1局面の読みの上限。最後までたどれた線だけを `short_mate_reads` で調べ直す。
+  std::uint64_t short_mate_quick_reads{4096};
+  /// 短い詰みの読みの合計の上限。長い手順では、最長と確かめる前にこの上限で終わる。dificulu 10 の最も長い手順は、約15M
+  /// 読みで見つかることがある。
+  std::uint64_t short_mate_total_reads{16777216};
+  /// `Rewalk` は、根での見込みのこの割合（%）より短い線を手順にせず、ほかの受けを選び直す。見込みの長い受けに短い
+  /// 詰みが次々に見つかる間は、できる線が本来の手順よりずっと短い。
+  std::uint32_t rewalk_min_percent{75};
+  /// `Rewalk` の前に、`pv_nodes` と `pv_total_nodes` の残りをこの量まで広げる。初回の `ResolveMate` は、枠を使い切って
+  /// 失敗することが多い。短い詰みの読みは、1読みを約4 node として総枠にも数える。余りは続く改善段が使う。
+  std::uint64_t rewalk_nodes{32000000};
+  std::uint64_t rewalk_total_nodes{80000000};
+  /// `Rewalk` のために、手順構築の間も残しておく先読みのメモの上限（byte）。超えたら捨て、`Rewalk` で数え直す。
+  std::uint64_t kept_memo_bytes{128ULL << 20};
 };
 
 /// 証明の修復の結果。診断行に出す。
@@ -76,6 +95,9 @@ struct ProofRepairStats {
   std::uint64_t search_nodes{0};
   std::uint64_t failed_nodes{0};           ///< 有限探索のうち、証明できなかった探索で使ったnode数
   std::uint32_t walk_len{0};               ///< 証明をたどって作った手順の手数。作れなければ0
+  std::uint32_t reselects{0};              ///< 手順にならないと分かった線を捨てて、根から手を選び直した回数
+  std::uint32_t short_mates{0};            ///< 読んで見つけた短い詰みの数
+  std::uint64_t short_mate_reads{0};       ///< 短い詰みを探した読みの数
   std::uint64_t walk_lookahead_states{0};  ///< たどりの先読みで手数を求めた局面の数
   std::string walk_stop;                   ///< 手順を作れなかった理由と、止まるまでの手順。作れれば空
   bool root_sound{false};                  ///< 手順を作れたか
@@ -94,23 +116,22 @@ struct ProofRepairStats {
   std::uint64_t memo_states{0};     ///< 終了時の先読みのメモの件数
   std::uint32_t shortened{0};       ///< `Shorten` が自局面をより短い手数で証明し直せた回数
   std::uint64_t shorten_nodes{0};
-  std::uint32_t memo_tail_shortened{0};  ///< `ShortenTailByMemo` が手順から除いた手数
-  std::uint64_t memo_tail_reads{0};
 };
 
-inline std::string FormatProofRepairStats(const ProofRepairStats& stats) {
+inline std::string FormatProofRepairStats(const char* name, const ProofRepairStats& stats) {
   std::ostringstream os;
-  os << "pv proof repair: mode=lazy walk_len=" << stats.walk_len << " collects=" << stats.states_visited
-     << " unwalkable_or=" << stats.unwalkable_or << " unwalkable_and=" << stats.unwalkable_and
-     << " reproved=" << stats.reproved << " reprove_failed=" << stats.reprove_failed << " relaxed=" << stats.relaxed
+  os << name << ": mode=lazy walk_len=" << stats.walk_len << " reselects=" << stats.reselects
+     << " short_mates=" << stats.short_mates << " short_mate_reads=" << stats.short_mate_reads
+     << " collects=" << stats.states_visited << " unwalkable_or=" << stats.unwalkable_or
+     << " unwalkable_and=" << stats.unwalkable_and << " reproved=" << stats.reproved
+     << " reprove_failed=" << stats.reprove_failed << " relaxed=" << stats.relaxed
      << " invalidated=" << stats.invalidated << " search_nodes=" << stats.search_nodes
      << " failed_nodes=" << stats.failed_nodes << " gave_up=" << stats.gave_up << " truncated=" << stats.truncated
      << " walk_lookahead_states=" << stats.walk_lookahead_states << " memo_states=" << stats.memo_states
      << " memo_limit_hit=" << stats.stops.Has(PvStopReason::kRepairMemo) << " undo_records=" << stats.undo_records
      << " attempt_states=" << stats.attempt_states << " peak_mib=" << (stats.peak_bytes >> 20)
      << " memory_limit_hit=" << stats.stops.Has(PvStopReason::kRepairMemory) << " shortened=" << stats.shortened
-     << " shorten_nodes=" << stats.shorten_nodes << " memo_tail_shortened=" << stats.memo_tail_shortened
-     << " memo_tail_reads=" << stats.memo_tail_reads << " rolled_back=" << stats.rolled_back
+     << " shorten_nodes=" << stats.shorten_nodes << " rolled_back=" << stats.rolled_back
      << " elapsed_ms=" << stats.elapsed_ms;
   if (!stats.walk_stop.empty()) {
     os << " walk_stop=" << stats.walk_stop;
@@ -255,6 +276,8 @@ inline ProofChildren CollectProofChildren(PvCorePort& core, Node& n) {
   return out;
 }
 
+}  // namespace detail
+
 /**
  * 証明 DAG の全体を検証せず、根からたどる局面だけを調べて手順を作る（lazy walk）。
  *
@@ -269,52 +292,73 @@ inline ProofChildren CollectProofChildren(PvCorePort& core, Node& n) {
  * で検証する。TTへの書込みは取消しの区間で行い、手順が作れたときだけ残す。
  * 手順構築全体の node 上限・取消し記録数・メモリの上限に達したら、以後は証明し直さず、TTの証明だけでたどる。
  * 先読みのメモが上限に達したら、以後はメモに書かず、深い先読みを `GreedyWalkLen` で数える。
+ *
+ * 先読みの手数は見込みで、実際より長いことがある。TTの証明は最短とは限らず、短く詰む受けの後に長い証明しか無いことが
+ * ある。先読みのメモは盤面と攻方の持駒だけで引くので、別の経路で数えた手数が、今の経路では千日手になってたどれない
+ * こともある。見込みだけで選ぶと、玉方は短く詰む受けを選び、攻方はその詰みを見逃す。そこで `Rewalk` は、見込みを
+ * 確かめながら根から繰り返したどり、見つけた最も長い手順を返す。
+ *
+ * - 見込みの最も長い受けをたどりながら、受けの後に短い詰みを探し（`ShortMateReader`）、あればその手数で比べ直す
+ * - 今までの最長を超えないか、先をたどれないと分かったら、見込みを直しながら根へ戻ってたどり直す（`ReturnToRoot`）
+ * - 受けが全て短く詰むと分かったら、残りを最短の手順にする（`ShortestTail`）
+ * - 短い詰みは、線の全体を粗く探してから、最後までたどれた線だけを十分に探し直す（`quick_`）
+ * - 根の見込みが今までの最長以下になるか、読みの上限に達したら終わる
  */
 class LazyProofWalker {
  public:
-  LazyProofWalker(PvCorePort& core, Node& n, MateLen len, const ProofRepairLimits& limits, ProofRepairStats* stats)
-      : core_{core}, n_{n}, len_{len}, limits_{limits}, stats_{*stats} {}
+  LazyProofWalker(PvCorePort& core, Node& n, MateLen len, const ProofRepairLimits& limits = {})
+      : core_{core},
+        n_{n},
+        len_{len},
+        limits_{limits},
+        short_mates_{core, {limits.short_mate_quick_reads, limits.short_mate_reads, limits.short_mate_total_reads}} {}
 
-  /// 根（OR、呼出し前後で同状態）から手順を作る。作れないか、外部の停止要求で止まれば nullopt。
+  /// `ConstructPv` の前に、根局面（呼出し前後で同状態）から TT の証明を直しながら手順を作る。作れないか、
+  /// 外部の停止要求で止まれば、TT を呼出し前へ戻して nullopt を返す（fallback が残存証明を使うため）。
+  /// 他 thread が TT へ書き込む区間では呼べない。`Rewalk` も同じ。
   std::optional<MovesFromRoot> Walk() {
-    core_.BeginTtWriteUndo();
-    std::optional<MovesFromRoot> pv;
-    {
-      const auto undo = Defer([&] {
-        for (std::size_t i = 0; i < pv_depth_; ++i) {
-          n_.UndoMove();
-        }
-        pv_depth_ = 0;
-      });
-      pv = WalkFromRoot();
+    const auto started = Clock::now();
+    const PvWorkBudget::TotalScope total_scope{core_.TotalPvNodes(), core_.PvTotalNodeLimit()};
+    std::optional<MovesFromRoot> pv = WalkInUndoRegion();
+    if (memos_.Bytes() > limits_.kept_memo_bytes) {
+      memos_ = Memos{};
     }
-    if (std::string error; pv && !ValidatePvSuffix(n_, *pv, &error)) {
-      stats_.walk_stop = "invalid:" + error;
-      pv.reset();
-    }
-    if (stopped_) {
-      pv.reset();
-      stats_.truncated = true;
-    }
-    stats_.undo_records = core_.TtWriteUndoRecords();
-    stats_.peak_bytes = std::max(stats_.peak_bytes, MemoryBytes());
-    stats_.attempt_states = attempts_.size();
-    stats_.states_visited = collects_;
-    stats_.walk_lookahead_states = walk_len_.Size() + greedy_len_.Size();
-    stats_.memo_states = walk_len_.Size() + greedy_len_.Size() + unwalkable_.Size();
-    stats_.root_sound = pv.has_value();
-    if (pv) {
-      ShortenTailByMemo(*pv);
-      core_.CommitTtWriteUndo();
-    } else {
-      // 取り除いた証明が fallback の手順の材料を失わせるので、全て元へ戻す。
-      core_.RollbackTtWriteUndo();
-      stats_.rolled_back = true;
-    }
+    stats_.elapsed_ms = MillisecondsSince(started);
     return pv;
   }
 
+  /// `Walk` で作った手順 `pv` を、先読みの見込みを確かめながらたどり直した手順。たどり直せなければ `pv`。
+  MovesFromRoot Rewalk(MovesFromRoot pv) {
+    const auto started = Clock::now();
+    PvWorkBudget::EnsureRemaining(core_.Monitor().NodeCount(), limits_.rewalk_nodes);
+    PvWorkBudget::EnsureTotalRemaining(core_.TotalPvNodes(), limits_.rewalk_total_nodes);
+    ShareBytesWithConstruction();
+    stats_ = {};
+    rewalking_ = true;
+    closed_ = false;
+    collects_ = 0;
+    if (auto rewalked = WalkInUndoRegion()) {
+      pv = std::move(*rewalked);
+    }
+    stats_.short_mates = short_mates_.Found();
+    stats_.short_mate_reads = short_mates_.TotalReads();
+    // 続く構築へ領域を空ける。
+    memos_ = Memos{};
+    stats_.walk_len = static_cast<std::uint32_t>(pv.size());
+    stats_.elapsed_ms = MillisecondsSince(started);
+    return pv;
+  }
+
+  /// 最後に呼んだ `Walk` か `Rewalk` の結果。
+  const ProofRepairStats& Stats() const { return stats_; }
+
  private:
+  friend class LazyProofWalkerTest;
+
+  using Clock = std::chrono::steady_clock;
+  using ProofChildren = detail::ProofChildren;
+  using ProofStateTable = detail::ProofStateTable;
+
   /// ORの子の候補と、その後のANDの上限
   struct Candidate {
     Move move{MOVE_NONE};
@@ -323,36 +367,265 @@ class LazyProofWalker {
     MateLen reply_len{MateLen::Zero()};
   };
 
+  /// 先読みのメモ。
+  struct Memos {
+    ProofStateTable walk_len;    ///< `LookaheadLen` が求めた、局面から終局までの手数
+    ProofStateTable greedy_len;  ///< `GreedyWalkLen` が求めた、局面から終局までの手数
+    ProofStateTable unwalkable;  ///< 最後の証明し直しより後に、`LookaheadLen` がたどれないと判定した局面
+
+    std::uint64_t Size() const { return walk_len.Size() + greedy_len.Size() + unwalkable.Size(); }
+    std::uint64_t Bytes() const { return walk_len.Bytes() + greedy_len.Bytes() + unwalkable.Bytes(); }
+    /// それぞれに次の1件を入れるまでに使う領域の最大（byte）。
+    std::uint64_t PeakBytesAfterPut() const {
+      return walk_len.PeakBytesAfterPut() + greedy_len.PeakBytesAfterPut() + unwalkable.PeakBytesAfterPut();
+    }
+  };
+
+  /// 手順の1手。
+  struct Step {
+    Move move{MOVE_NONE};
+    MateLen bound{MateLen::Zero()};  ///< 指した後の局面の上限
+  };
+
+  static std::uint64_t MillisecondsSince(Clock::time_point started) {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count());
+  }
+
+  PvValidationState State() const { return {n_.BoardKey(), n_.OrHand()}; }
+  /// 手順の先の現局面に、親から渡された上限。
+  MateLen PathBound() const { return path_.empty() ? len_ : path_.back().bound; }
+
+  void Advance(const Step& step) {
+    n_.DoMove(step.move);
+    path_.push_back(step);
+  }
+  void Retract() {
+    n_.UndoMove();
+    path_.pop_back();
+  }
+
+  /// 取消しの区間の中で根からたどって検証した手順。作れなければ、TTを戻して nullopt を返す。
+  std::optional<MovesFromRoot> WalkInUndoRegion() {
+    core_.BeginTtWriteUndo();
+    std::optional<MovesFromRoot> pv = rewalking_ ? WalkLongest() : WalkOnce();
+    if (kept_memos_.Size() > 0) {
+      memos_ = std::exchange(kept_memos_, Memos{});
+    }
+    stats_.undo_records = core_.TtWriteUndoRecords();
+    stats_.peak_bytes = std::max(stats_.peak_bytes, MemoryBytes());
+    stats_.attempt_states = attempts_.size();
+    stats_.states_visited = collects_;
+    stats_.walk_lookahead_states = memos_.walk_len.Size() + memos_.greedy_len.Size();
+    stats_.memo_states = memos_.Size();
+    stats_.root_sound = pv.has_value();
+    stats_.truncated |= stopped_;
+    stats_.walk_len = pv ? static_cast<std::uint32_t>(pv->size()) : 0;
+    if (pv) {
+      core_.CommitTtWriteUndo();
+    } else {
+      core_.RollbackTtWriteUndo();
+      stats_.rolled_back = true;
+    }
+    AttemptMap{}.swap(attempts_);
+    return pv;
+  }
+
+  std::optional<MovesFromRoot> WalkOnce() {
+    std::optional<MovesFromRoot> pv;
+    {
+      const auto undo = Defer([this] { UndoPath(); });
+      pv = WalkFromRoot();
+    }
+    if (std::string error; pv && !ValidatePvSuffix(n_, *pv, &error)) {
+      stats_.walk_stop = "invalid:" + error;
+      pv.reset();
+    }
+    if (stopped_) {
+      pv.reset();
+    }
+    return pv;
+  }
+
+  void UndoPath() {
+    while (!path_.empty()) {
+      Retract();
+    }
+  }
+
+  /// 先読みのメモを空にする。最初に空にするメモは `Rewalk` のために取っておく。
+  void ClearMemos() {
+    if (Memos old = std::exchange(memos_, Memos{}); !rewalking_ && kept_memos_.Size() == 0) {
+      kept_memos_ = std::move(old);
+    }
+  }
+
   std::optional<MovesFromRoot> WalkFromRoot() {
-    MovesFromRoot pv;
-    MateLen bound = len_;
-    while (true) {
-      if (pv.size() + 1 >= kMaxDepthFromRoot) {
-        stats_.walk_stop = "depth";
-        return std::nullopt;
-      }
-      std::optional<std::pair<Move, MateLen>> step;
+    while (path_.size() + 1 < kMaxDepthFromRoot) {
       if (n_.GetNodeType() == NodeType::kOrNode) {
         Shorten();
-        step = OrStep(bound, nullptr, /*greedy=*/false);
-      } else {
-        step = LookaheadReply(bound);
-        if (step && step->first == MOVE_NONE) {
-          return pv;
-        }
       }
+      std::optional<std::uint32_t> len;
+      const auto step = PathStep(&len);
       if (!step) {
-        if (!stopped_) {
-          stats_.walk_stop = (n_.GetNodeType() == NodeType::kOrNode ? "or_unwalkable,ply=" : "and_unwalkable,ply=") +
-                             std::to_string(pv.size());
-        }
+        SetUnwalkableStop();
         return std::nullopt;
       }
-      bound = step->second;
-      n_.DoMove(step->first);
-      ++pv_depth_;
-      pv.Push(step->first);
+      if (step->first == MOVE_NONE) {
+        return PathMoves({});
+      }
+      Advance({step->first, step->second});
     }
+    stats_.walk_stop = "depth";
+    return std::nullopt;
+  }
+
+  /// 上限に達するまでに見つけた、最も長い手順を返す。
+  std::optional<MovesFromRoot> WalkLongest() {
+    std::optional<MovesFromRoot> longest;
+    while (auto pv = WalkLonger(longest ? longest->size() : 0)) {
+      longest = std::move(pv);
+    }
+    if (longest) {
+      stats_.walk_stop.clear();
+    }
+    return longest;
+  }
+
+  /// 根から繰り返したどって、`longest` 手より長い手順を作る。無いと分かるか、上限に達したら nullopt を返す。
+  std::optional<MovesFromRoot> WalkLonger(std::size_t longest) {
+    const auto undo = Defer([this] { UndoPath(); });
+    std::size_t expected = 0;  // 今の線の、根での見込みの手数
+    quick_ = true;
+    while (path_.size() + 1 < kMaxDepthFromRoot) {
+      std::optional<std::uint32_t> len;
+      const auto step = PathStep(&len);
+      // 直した見込みを覚えられないと、同じ線を選び続ける。
+      if (stopped_ || memo_full_ || (longest > 0 && RewalkLimitHit())) {
+        return std::nullopt;
+      }
+      if (!step) {
+        if (path_.empty()) {
+          SetUnwalkableStop();
+          return std::nullopt;
+        }
+        ++stats_.reselects;
+        ReturnToRoot(std::nullopt);
+        continue;
+      }
+      const auto tail = step->first == MOVE_NONE ? std::optional{MovesFromRoot{}} : ShortestTail(step->first, *len);
+      if (tail) {
+        // 無駄合を除くと、受けの手数の最長より短いことがある。
+        len = static_cast<std::uint32_t>(tail->size());
+      }
+      const std::size_t total = path_.size() + *len;
+      if (path_.empty()) {
+        if (total <= longest) {
+          return std::nullopt;
+        }
+        expected = total;
+      }
+      if (total <= longest || total * 100 < expected * limits_.rewalk_min_percent) {
+        ++stats_.reselects;
+        ReturnToRoot(len);
+      } else if (!tail) {
+        Advance({step->first, step->second});
+      } else if (quick_) {
+        UndoPath();
+        quick_ = false;
+      } else {
+        MovesFromRoot pv = PathMoves(*tail);
+        ReturnToRoot(len);
+        if (std::string error; !ValidatePvSuffix(n_, pv, &error)) {
+          stats_.walk_stop = "invalid:" + error;
+          return std::nullopt;
+        }
+        return pv;
+      }
+    }
+    stats_.walk_stop = "depth";
+    return std::nullopt;
+  }
+
+  bool RewalkLimitHit() const { return short_mates_.Exhausted() || PvWorkBudget::TotalExhausted(core_.TotalPvNodes()); }
+
+  /// 見込みを直しながら根へ戻る。`len` は現局面の手数で、たどれなければ nullopt。
+  void ReturnToRoot(std::optional<std::uint32_t> len) {
+    quick_ = true;
+    CorrectWalkLen(len);
+    while (!path_.empty()) {
+      Retract();
+      if (n_.GetNodeType() == NodeType::kAndNode) {
+        len.reset();
+        LookaheadReply(PathBound(), &len);
+      } else if (len) {
+        ++*len;
+      } else {
+        memos_.walk_len.Erase(State());
+        len = LookaheadLen(PathBound());
+      }
+      CorrectWalkLen(len);
+    }
+  }
+
+  void CorrectWalkLen(const std::optional<std::uint32_t>& len) {
+    if (len) {
+      Remember(memos_.walk_len, State(), MateLen{*len});
+    } else {
+      memos_.walk_len.Erase(State());
+      Remember(memos_.unwalkable, State(), MateLen::Zero());
+    }
+  }
+
+  void SetUnwalkableStop() {
+    if (!stopped_) {
+      stats_.walk_stop = (n_.GetNodeType() == NodeType::kOrNode ? "or_unwalkable,ply=" : "and_unwalkable,ply=") +
+                         std::to_string(path_.size());
+    }
+  }
+
+  /// 手順に `tail` をつないだ手順。
+  MovesFromRoot PathMoves(const MovesFromRoot& tail) const {
+    MovesFromRoot pv;
+    for (const Step& step : path_) {
+      pv.Push(step.move);
+    }
+    for (const Move move : tail) {
+      pv.Push(move);
+    }
+    return pv;
+  }
+
+  /// 手順の先の現局面で選ぶ手と、その後の上限。`len` には、選んだ手をたどった手数に1を足した値を書く。
+  std::optional<std::pair<Move, MateLen>> PathStep(std::optional<std::uint32_t>* len) {
+    if (n_.GetNodeType() == NodeType::kOrNode) {
+      return OrStep(PathBound(), len, /*greedy=*/false);
+    }
+    auto reply = LookaheadReply(PathBound(), len);
+    while (reply && reply->first != MOVE_NONE && FindShortMateAfter(reply->first, **len - 1)) {
+      reply = LookaheadReply(PathBound(), len);
+    }
+    return reply;
+  }
+
+  /// 現局面（AND）の受け `reply` の後に、見込みの手数 `expected` より2手以上短い詰みを新しく見つけたか。
+  bool FindShortMateAfter(Move reply, std::uint32_t expected) {
+    if (!rewalking_ || expected < 3) {
+      return false;
+    }
+    const auto child = n_.DoMoveScoped(reply);
+    const bool found = short_mates_.Discover(n_, std::min(limits_.short_mate_len, expected - 2), quick_);
+    quick_ |= found;
+    return found;
+  }
+
+  /// 現局面（AND）で最長の受け `reply` も短く詰むなら、`len` 手以内の最短の手順。TTの長い証明をたどる代わりに使う。
+  std::optional<MovesFromRoot> ShortestTail(Move reply, std::uint32_t len) {
+    if (n_.GetNodeType() != NodeType::kAndNode ||
+        !short_mates_.Known({n_.BoardKeyAfter(reply), n_.OrHandAfter(reply)})) {
+      return std::nullopt;
+    }
+    return short_mates_.ShortestLine(n_, len);
   }
 
   /**
@@ -467,7 +740,7 @@ class LazyProofWalker {
       broken.broken = true;
       return broken;
     }
-    return CollectProofChildren(core_, n_, bound);
+    return detail::CollectProofChildren(core_, n_, bound);
   }
 
   /**
@@ -517,11 +790,14 @@ class LazyProofWalker {
   /// 現局面（上限 `bound`）から、ORは `OrStep`、ANDは `LookaheadReply` で終局までたどった手数。たどれなければ
   /// nullopt。メモが上限に達したか深さが上限に達したら、その先は `GreedyWalkLen` で数える。
   std::optional<std::uint32_t> LookaheadLen(MateLen bound) {
-    const PvValidationState state{n_.BoardKey(), n_.OrHand()};
-    if (const auto len = walk_len_.Find(state)) {
+    const PvValidationState state = State();
+    if (const auto len = short_mates_.Known(state)) {
+      return len;
+    }
+    if (const auto len = memos_.walk_len.Find(state)) {
       return len->Len();
     }
-    if (stopped_ || unwalkable_.Find(state)) {
+    if (stopped_ || memos_.unwalkable.Find(state)) {
       return std::nullopt;
     }
     if (memo_full_ || lookahead_depth_ >= kMaxLookaheadDepth) {
@@ -537,20 +813,20 @@ class LazyProofWalker {
       LookaheadReply(bound, &len);
     }
     --lookahead_depth_;
-    // たどれないという判定は、証明し直しで変わるので `unwalkable_` に分けて、証明し直すたびに捨てる。
-    Remember(len ? walk_len_ : unwalkable_, state, MateLen{len.value_or(0)});
+    // たどれないという判定は、証明し直しで変わるので `Memos::unwalkable` に分けて、証明し直すたびに捨てる。
+    Remember(len ? memos_.walk_len : memos_.unwalkable, state, MateLen{len.value_or(0)});
     return len;
   }
 
   /// 現局面（上限 `bound`）から、ORは最初の候補、ANDは上限の最も長い受けを選んで終局までたどった手数。たどれなければ
-  /// nullopt。局面の上限は局面ごとに決まるので、手数を局面ごとに `greedy_len_` へ残して使い回す。
+  /// nullopt。局面の上限は局面ごとに決まるので、手数を局面ごとに `Memos::greedy_len` へ残して使い回す。
   std::optional<std::uint32_t> GreedyWalkLen(MateLen bound) {
     std::vector<PvValidationState> path;
     std::optional<std::uint32_t> tail;
     std::size_t depth = 0;
     while (!stopped_) {
       const PvValidationState state{n_.BoardKey(), n_.OrHand()};
-      if (const auto len = greedy_len_.Find(state)) {
+      if (const auto len = memos_.greedy_len.Find(state)) {
         tail = len->Len();
         break;
       }
@@ -578,7 +854,7 @@ class LazyProofWalker {
     }
     // `path[i]` は、終局かメモにあった局面（`depth` 手先）から `depth - i` 手手前の局面。
     for (std::size_t i = path.size(); i-- > 0;) {
-      Remember(greedy_len_, path[i], MateLen{*tail + static_cast<std::uint32_t>(depth - i)});
+      Remember(memos_.greedy_len, path[i], MateLen{*tail + static_cast<std::uint32_t>(depth - i)});
     }
     return *tail + static_cast<std::uint32_t>(depth);
   }
@@ -605,9 +881,8 @@ class LazyProofWalker {
     if (memo_full_) {
       return;
     }
-    const std::uint64_t states = walk_len_.Size() + greedy_len_.Size() + unwalkable_.Size();
-    if (states >= limits_.max_memo_states ||
-        MemoryBytes() - table.Bytes() + table.PeakBytesAfterPut() > limits_.max_bytes) {
+    if (memos_.Size() >= limits_.max_memo_states ||
+        MemoryBytes() - table.Bytes() + table.PeakBytesAfterPut() > max_bytes_) {
       memo_full_ = true;
       stats_.stops.Set(PvStopReason::kRepairMemo);
       return;
@@ -622,7 +897,7 @@ class LazyProofWalker {
       return false;
     }
     if (stats_.search_nodes >= limits_.total_nodes || core_.TtWriteUndoRecords() >= limits_.max_undo_records ||
-        PvWorkBudget::TotalExhausted(core_.TotalPvNodes()) || core_.UndoGcStopped() || MemoryLimitHit()) {
+        PvWorkBudget::TotalExhausted(core_.TotalPvNodes()) || MemoryLimitHit()) {
       closed_ = true;
       stats_.truncated = true;
       return false;
@@ -663,15 +938,17 @@ class LazyProofWalker {
    * 手順のOR（現局面）の自局面の手数が `shorten_len` 以下なら、2手短い詰みを探し、見つかる限り自局面の証明を
    * 書き換える。主探索が残した証明は最短とは限らず、たどるだけでは長い証明がそのまま手順になる。
    * 先読みの中では行わない。先読みは手順の数十倍の局面を訪れ、node の合計上限を手順の末尾に届く前に使い切る。
+   * 書き換えたら true。
    */
-  void Shorten() {
+  bool Shorten() {
     if (len_ < limits_.shorten_min_root_len) {
-      return;
+      return false;
     }
     const auto own = core_.LookupOwnProvenLen(n_);
     if (!own || *own > limits_.shorten_len) {
-      return;
+      return false;
     }
+    bool shortened = false;
     MateLen bound = *own;
     while (bound >= MateLen{3} && !shorten_closed_ && !stopped_ && CanReprove() &&
            stats_.shorten_nodes < limits_.shorten_total_nodes) {
@@ -687,249 +964,36 @@ class LazyProofWalker {
         // 停止要求は、短縮だけを止める。手順は今の証明でたどれる。
         shorten_closed_ = true;
         core_.RollbackTtWriteUndoTo(mark);
-        return;
+        break;
       }
-      if (proof->Pn() != 0 || proof->GetProvenData().len > target || core_.UndoGcStopped()) {
+      if (proof->Pn() != 0 || proof->GetProvenData().len > target) {
         // 詰まない探索も上限つきの不詰をTTに残し、後の探索や手数の比較を誤らせる。
         core_.RollbackTtWriteUndoTo(mark);
-        return;
+        break;
       }
       core_.StoreTt(n_, *proof);
       // 先読みのメモは書き換える前の証明をたどった手数で、子の手や受けの選択を誤らせる。
-      walk_len_.Clear();
-      greedy_len_.Clear();
-      unwalkable_.Clear();
+      ClearMemos();
       // 探索はTTの不健全な証明も使うので、短い証明がたどれるかを、証明し直さずに確かめる。
       no_reprove_ = true;
       const bool walkable = LookaheadLen(proof->GetProvenData().len).has_value();
       no_reprove_ = false;
       if (!walkable) {
         core_.RollbackTtWriteUndoTo(mark);
-        walk_len_.Clear();
-        greedy_len_.Clear();
-        unwalkable_.Clear();
-        return;
+        ClearMemos();
+        break;
       }
       core_.CommitTtWriteUndoTo(mark);
       ++stats_.shortened;
+      shortened = true;
       bound = proof->GetProvenData().len;
     }
-  }
-
-  /**
-   * 手順の末尾 `shorten_len` 手以内の OR を深い順に調べ、メモ定義で2手以上短い詰みがあれば、最も浅いそのような
-   * 局面から先をメモ定義の手順に替える。`Shorten` の探索は無駄合も手数に数えるので、無駄合の枝を含む短い詰み
-   * (dificulu 12 の 970 手目の局面)を証明できない。替えた末尾は TT の証明を持たないが、後段は手順の検証だけで
-   * PV の候補にする。読みが上限に達したら、それより浅い局面は調べない。
-   */
-  void ShortenTailByMemo(MovesFromRoot& pv) {
-    const std::size_t size = pv.size();
-    if (len_ < limits_.shorten_min_root_len || size < 5) {
-      return;
-    }
-    const std::size_t tail = std::min<std::size_t>(size, limits_.shorten_len.Len());
-    // 手順は詰みで終わるので、OR から残りが奇数手の局面。
-    const std::size_t shallowest = size - tail + (tail + 1) % 2;
-    // 手順はできたので、先読みのメモは要らない。空けた領域を探索器の TT に使う。
-    walk_len_.Clear();
-    greedy_len_.Clear();
-    unwalkable_.Clear();
-    AttemptMap{}.swap(attempts_);
-    std::size_t played = 0;
-    const auto undo = Defer([&] {
-      for (; played > 0; --played) {
-        n_.UndoMove();
-      }
-    });
-    const std::size_t deepest = size - 5;
-    for (; played < deepest; ++played) {
-      n_.DoMove(pv[played]);
-    }
-    // メモ定義の短い詰みがある局面の手数と、その最短手数と初手。
-    struct Start {
-      std::size_t ply;
-      int len;
-      Move move;
-    };
-    std::vector<Start> starts;
-    while (played >= shallowest) {
-      if (MemoTailBudget() == 0) {
-        break;
-      }
-      auto oracle = MakeMemoTailOracle({});
-      // 上限の手数から直接読むより、短い手数から順に読むほうが読みが少ない(dificulu 12 の 970 手目で約半分)。
-      const auto shortest = oracle.Shortest(n_, static_cast<int>(size - played) - 2);
-      const int len = shortest.len;
-      const bool ok = len > 0;
-      stats_.memo_tail_reads += oracle.TotalReads();
-      if (shortest.budget_out) {
-        break;
-      }
-      if (ok && !shortest.cut_off) {
-        // 直前の Shortest が TT に残した結果を引くだけなので、読みはほとんど増えない。
-        if (const Move move = oracle.Within(n_, len).best; move != MOVE_NONE) {
-          starts.push_back({played, len, move});
-        }
-      }
-      if (played < shallowest + 2) {
-        break;
-      }
-      n_.UndoMove();
-      n_.UndoMove();
-      played -= 2;
-    }
-    for (auto it = starts.rbegin(); it != starts.rend(); ++it) {
-      for (; played > it->ply; --played) {
-        n_.UndoMove();
-      }
-      for (; played < it->ply; ++played) {
-        n_.DoMove(pv[played]);
-      }
-      MovesFromRoot line;
-      line.Push(it->move);
-      bool built = false;
-      {
-        const auto scope = n_.DoMoveScoped(it->move);
-        built = AppendMemoLine(it->len - 1, line, {n_.BoardKey()});
-      }
-      if (!built || played + line.size() >= size) {
-        continue;
-      }
-      MovesFromRoot shortened = pv;
-      shortened.clear_after(static_cast<std::uint32_t>(played));
-      for (const Move move : line) {
-        shortened.Push(move);
-      }
-      for (; played > 0; --played) {
-        n_.UndoMove();
-      }
-      if (ValidatePvSuffix(n_, shortened, nullptr)) {
-        stats_.memo_tail_shortened = static_cast<std::uint32_t>(size - shortened.size());
-        // 旧メモ定義の手順は構築の seed になり、その証明が TT に入る。
-        core_.Tt().MarkMemoDefinitionProofs();
-        pv = shortened;
-        return;
-      }
-    }
-  }
-
-  /// `pending` は、まだ `stats_.memo_tail_reads` に足していない読み。
-  std::uint64_t MemoTailBudget(std::uint64_t pending = 0) const {
-    const std::uint64_t spent = std::min(stats_.memo_tail_reads + pending, limits_.memo_tail_total_reads);
-    return std::min(limits_.memo_tail_reads, limits_.memo_tail_total_reads - spent);
-  }
-
-  /// メモ定義の探索器。TT には、先読みのメモを捨てた後の修復のメモリ上限の残りを使う。
-  /// LongestMemoReply は合駒を自分の手数で比べるので、旧メモ定義で読む。airsqv では dificulu 12 の 970 手目を
-  /// 予算内に読み切れない。
-  RetSqOracle MakeMemoTailOracle(const std::vector<Key>& path) {
-    RetSqOracle oracle{core_, MemoTailBudget(), memo_exact::Rule::kMemo};
-    const std::uint64_t used = MemoryBytes();
-    oracle.Solver().SetTableByteLimit(limits_.max_bytes > used ? limits_.max_bytes - used : 0);
-    for (const Key key : path) {
-      oracle.Solver().AddBaseBloom(key);
-    }
-    return oracle;
-  }
-
-  /**
-   * メモ定義で `rem` 手以内に詰む現局面から、攻方は最短の手、玉方は無駄合を除いた最長の応手を選んで手順を `line`
-   * へ足す。`path` は手順の始めから現局面までの局面。exact_memo_probe の shortest-line と同じ選び方で、局面ごとに
-   * 新しい探索器を使う(探索器の不詰は経路に依る)。TT が大きいので探索器は1つずつ作り、手を戻して選び直さない。
-   */
-  bool AppendMemoLine(int rem, MovesFromRoot& line, std::vector<Key> path) {
-    std::size_t played = 0;
-    const auto undo = Defer([&] {
-      for (; played > 0; --played) {
-        n_.UndoMove();
-      }
-    });
-    while (true) {
-      if (MemoTailBudget() == 0 || n_.GetDepth() + 2 >= kMaxDepthFromRoot) {
-        return false;
-      }
-      Move next = MOVE_NONE;
-      int next_rem = 0;
-      {
-        auto oracle = MakeMemoTailOracle(path);
-        const auto spend = Defer([&] { stats_.memo_tail_reads += oracle.TotalReads(); });
-        if (n_.GetNodeType() == NodeType::kOrNode) {
-          const auto shortest = oracle.Shortest(n_, rem);
-          const int len = shortest.len;
-          if (len < 0 || shortest.cut_off) {
-            return false;
-          }
-          next = oracle.Within(n_, len).best;
-          next_rem = len - 1;
-        } else {
-          const auto moves = memo_exact::LegalMovesOrdered(n_);
-          if (rem == 0 || moves.empty()) {
-            return n_.Pos().in_check();
-          }
-          const auto reply = LongestMemoReply(oracle, moves, rem);
-          if (!reply) {
-            return false;
-          }
-          next = reply->second;
-          next_rem = reply->first;
-        }
-      }
-      if (next == MOVE_NONE) {
-        // 応手が全て無駄合なら、ここで詰み。
-        return n_.GetNodeType() == NodeType::kAndNode;
-      }
-      n_.DoMove(next);
-      ++played;
-      line.Push(next);
-      path.push_back(n_.BoardKey());
-      rem = next_rem;
-    }
-  }
-
-  /// 現局面（AND）の無駄合でない応手のうち、メモ定義の手数が最長のものと、その手数。応手が全て無駄合なら MOVE_NONE。
-  /// 読み切れないか、`rem` 手以内に詰まない応手があれば nullopt。
-  std::optional<std::pair<int, Move>> LongestMemoReply(RetSqOracle& oracle, const std::vector<Move>& moves, int rem) {
-    const auto reset = [&] { oracle.ResetBudget(MemoTailBudget(oracle.TotalReads())); };
-    std::vector<std::pair<int, Move>> replies;
-    for (const Move move : moves) {
-      int len = 0;
-      {
-        const auto scope = n_.DoMoveScoped(move);
-        reset();
-        len = oracle.Shortest(n_, rem - 1).len;
-      }
-      if (len == -2 || oracle.AnyCutOff()) {
-        return std::nullopt;
-      }
-      replies.emplace_back(len, move);
-    }
-    const auto is_drop_block = [&](Move move) { return is_drop(move) && IsInterposition(n_, move); };
-    // 長い応手から試す。同じ手数なら合駒でない応手を先にする。無駄合の判定は高いので、選ぶ候補にだけ行う。
-    std::stable_sort(replies.begin(), replies.end(), [&](const auto& lhs, const auto& rhs) {
-      return lhs.first != rhs.first ? lhs.first > rhs.first : is_drop_block(lhs.second) < is_drop_block(rhs.second);
-    });
-    for (const auto& reply : replies) {
-      if (is_drop_block(reply.second)) {
-        reset();
-        const auto invalid = oracle.DropInvalid(n_, reply.second, rem + 1);
-        if (!oracle.AllSettled()) {
-          return std::nullopt;
-        }
-        if (invalid.IsMate()) {
-          continue;
-        }
-      }
-      if (reply.first < 0) {
-        return std::nullopt;
-      }
-      return reply;
-    }
-    return std::pair{0, MOVE_NONE};
+    return shortened;
   }
 
   /// 現局面（OR）を `bound` 手以内の詰み探索で証明する。成功すれば結果をTTへ書き、失敗すればTTを呼出しの前へ戻す。
   bool ProveWithin(MateLen bound) {
-    const bool is_root = pv_depth_ == 0 && lookahead_depth_ == 0;
+    const bool is_root = path_.empty() && lookahead_depth_ == 0;
     const auto mark = core_.MarkTtWriteUndo();
     std::uint64_t spent = 0;
     // explore_to_len が false だと、手数の上限つきの探索は最初の反復で止まる。
@@ -941,13 +1005,13 @@ class LazyProofWalker {
       core_.RollbackTtWriteUndoTo(mark);
       return false;
     }
-    if (proof->Pn() == 0 && proof->GetProvenData().len <= bound && !core_.UndoGcStopped()) {
+    if (proof->Pn() == 0 && proof->GetProvenData().len <= bound) {
       // SearchWithinNodes は探索起点の結果を TT へ書かないため、証明した局面自身の結果をここで書く。
       core_.StoreTt(n_, *proof);
       core_.CommitTtWriteUndoTo(mark);
       ++stats_.reproved;
       // 証明し直しで、たどれなかった局面がたどれるようになりうる。
-      unwalkable_.Clear();
+      memos_.unwalkable.Clear();
       return true;
     }
     core_.RollbackTtWriteUndoTo(mark);
@@ -974,8 +1038,17 @@ class LazyProofWalker {
   /// 通常TTの外で使うメモリの概算（byte）。先読みの再帰が持つ子の配列は、深さの上限まで最大の指し手数で埋まると
   /// して固定で見積もる。
   std::uint64_t MemoryBytes() const {
-    return walk_len_.Bytes() + greedy_len_.Bytes() + unwalkable_.Bytes() + AttemptBytes() + kStackBytes +
+    return memos_.Bytes() + kept_memos_.Bytes() + AttemptBytes() + ShortMateBytes() + kStackBytes +
            core_.TtWriteUndoBytes();
+  }
+
+  std::uint64_t ShortMateBytes() const { return rewalking_ ? short_mates_.Bytes() : 0; }
+
+  /// 手順構築が保持している分を、メモリの上限から除く。
+  void ShareBytesWithConstruction() {
+    if (const auto& memory = PvMemoryBudget::Current()) {
+      max_bytes_ = limits_.max_bytes - std::min(limits_.max_bytes, memory->Used());
+    }
   }
 
   std::uint64_t AttemptBytes() const {
@@ -987,9 +1060,9 @@ class LazyProofWalker {
   std::uint64_t UndoByteEnd() const {
     const std::uint64_t attempts =
         AttemptBytes() + kAttemptBytes + (3 * attempts_.bucket_count() + 128) * sizeof(void*);
-    const std::uint64_t tables = walk_len_.PeakBytesAfterPut() + greedy_len_.PeakBytesAfterPut() +
-                                 unwalkable_.PeakBytesAfterPut() + attempts + kStackBytes;
-    return limits_.max_bytes > tables ? limits_.max_bytes - tables : 0;
+    const std::uint64_t tables =
+        memos_.PeakBytesAfterPut() + kept_memos_.Bytes() + attempts + ShortMateBytes() + kStackBytes;
+    return max_bytes_ > tables ? max_bytes_ - tables : 0;
   }
 
   bool MemoryLimitHit() {
@@ -1018,17 +1091,23 @@ class LazyProofWalker {
   PvCorePort& core_;
   Node& n_;
   const MateLen len_;
-  const ProofRepairLimits& limits_;
-  ProofRepairStats& stats_;
+  const ProofRepairLimits limits_;
+  /// `limits_.max_bytes` から、手順構築が保持している分を除いた上限（byte）
+  std::uint64_t max_bytes_{limits_.max_bytes};
+  ProofRepairStats stats_;
 
-  /// `LookaheadLen` が求めた、局面から終局までの手数
-  ProofStateTable walk_len_;
-  /// `GreedyWalkLen` が求めた、局面から終局までの手数
-  ProofStateTable greedy_len_;
-  /// 最後の証明し直しより後に、`LookaheadLen` がたどれないと判定した局面
-  ProofStateTable unwalkable_;
+  Memos memos_;
+  /// `ClearMemos` が最初に空にしたメモ。手順の末尾より手前の先読みが全て入っているので、たどり終えたら
+  /// `memos_` へ戻す。
+  Memos kept_memos_;
   AttemptMap attempts_;
-  std::size_t pv_depth_{0};
+  detail::ShortMateReader short_mates_;
+  /// 根から現局面までの手順
+  std::vector<Step> path_;
+  /// `Rewalk` で、見込みを確かめながらたどっている
+  bool rewalking_{false};
+  /// 初めてたどる線なので、短い詰みを `short_mate_quick_reads` で粗く探す
+  bool quick_{true};
   std::uint32_t lookahead_depth_{0};
   std::uint64_t collects_{0};
   bool memo_full_{false};
@@ -1041,29 +1120,6 @@ class LazyProofWalker {
   /// `Shorten` が短い証明をたどれるか確かめている間は、証明し直さない
   bool no_reprove_{false};
 };
-
-}  // namespace detail
-
-/// `ConstructPv` の前に根局面 `n`（OR、呼出し前後で同状態）から TT の証明を直し、`walked_pv` へ証明をたどった
-/// 手順を書く（`LazyProofWalker`）。手順を作れないときは TT を呼出し前へ戻す（fallback が残存証明を使うため）。
-/// 他 thread が TT へ書き込む区間では呼べない。
-inline ProofRepairStats RepairUnsoundProofs(PvCorePort& core,
-                                            Node& n,
-                                            MateLen len,
-                                            const ProofRepairLimits& limits = {},
-                                            std::optional<MovesFromRoot>* walked_pv = nullptr) {
-  const auto started = std::chrono::steady_clock::now();
-  PvWorkBudget::TotalScope total_scope{core.TotalPvNodes(), core.PvTotalNodeLimit()};
-  ProofRepairStats stats;
-  std::optional<MovesFromRoot> pv = detail::LazyProofWalker{core, n, len, limits, &stats}.Walk();
-  stats.walk_len = pv ? static_cast<std::uint32_t>(pv->size()) : 0;
-  if (walked_pv != nullptr) {
-    *walked_pv = std::move(pv);
-  }
-  stats.elapsed_ms = static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
-  return stats;
-}
 
 }  // namespace komori::search
 

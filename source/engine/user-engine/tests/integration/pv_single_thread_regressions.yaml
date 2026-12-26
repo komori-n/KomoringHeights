@@ -1,6 +1,7 @@
 pv_single_thread_regressions:
   description: Threads=1で手順が決まるPV回帰局面。make test-pv-regressionsが--threads 1で実行する。
-  time_limit: 60000
+  # 手数は node の枠で決まる。load average 40 の4並列では単独の約2倍かかり、60秒だと期限で止まるので120秒にする。
+  time_limit: 120000
   tests:
     # 根の 5e4d は棋譜を含めると G*3e が4回目の千日手で詰まない。TT に別の手 3i2h の証明があると、読み直した
     # 証明（3i2h からの11手）が最終検証を通り、5e4d を除かずに11手を返していた。5e4d を除いて探し直すと7手になる。
@@ -118,12 +119,12 @@ pv_single_thread_regressions:
       sfen: 9/2+L2ng2/3gk4/1+R7/6N2/4N4/9/9/9 b Gr2bg4sn3l18p 1
       result: proven
       mate_len: 9
-    # v6 unsound rank 109(旧メモ定義・airsqv とも15手)。根の手の強制表示が、6手目に最長でない応手 3i3h を選んだ
-    # 13手を作る。airsqv で反証できる手順を捨てないと13手を返す。
+    # v6 unsound rank 109(返却則の最短13手)。5e2e の後は、離れた 2f と 2g の合のうち短い 2g だけが残る。
+    # 両方を残すと15手になる。
     - name: v6-unsound-109-forced-root-display-refuted-under-airsq
       sfen: 9/9/9/9/4R4/6B2/4B1k1G/4G4/5s3 b r2g3s4n4l18p 1
       result: proven
-      min_mate_len: 15
+      mate_len: 13
     # v6 unsound rank 4420(airsqv 11手、根の手 5e4c+。B*5d は airsqv だけで無駄合)。根の手の強制表示が 5e4c+ の後の
     # 局面を airsqv で 10 手を直接読むと予算が尽き、15手を返す。浅い上限から読み直すと11手を作る。
     - name: v6-unsound-4420-forced-root-display-shallow-retry
@@ -207,17 +208,16 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 15
       pv_prefix: 5e5f 4f3e 6d3d 3e2f 3f4g P*3f
-    # v6 unsound rank 3485(返却則の最短15手)。7d4d 後の AND で、同じ理由で P*4e を除いて11手を返していた。
+    # v6 unsound rank 3485(返却則の最短13手)。7d4d 後の AND で、同じ理由で 4e の合を除いて11手を返していた。
     # 4h3h の後の5手は 6f6i などへの遠い無駄合を除いて詰むので、有限探索では読めず手順構築の短縮で読む。
-    # 返却則で最長の P*4e を選ぶ(S*4e は後の4fの合が無駄合で11手)。TT に残った捕獲後の古い上界や P*4e の
-    # 古い短い手数で P*4e を除くと、同じ15手でも返却則で縮む S*4e の手順になる。
+    # 返却則で最長の G*4e を選ぶ。4e の合を除くと短すぎる手順になる。
     - name: v6-unsound-3485-valid-reply-needs-construction-shorten
       sfen: 9/9/9/2+R6/2+R1B4/4S4/4k4/9/9 b b4g3s4n4l18p 1
       engine_opts:
         SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
       result: proven
-      mate_len: 15
-      pv_prefix: 7e6f 5g4h 7d4d P*4e
+      mate_len: 13
+      pv_prefix: 7e6f 5g4h 7d4d G*4e
     # v6 unsound rank 2665(返却則の最短17手)。1i5e 後の AND で、4d の S*4d など取った駒で縮む合を有効合へ戻し、
     # その手数を基準にして長い N*4d と P*4d を無駄合として除き、15手を返していた。返却則では 4d の合はすべて
     # 無効合で、基準は逃げる手だけで決まる。17手でも、TT に古い上界の残る P*4d(返却則で後が5手)を N*4d(後が7手)と
@@ -287,32 +287,14 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 15
       pv_prefix: 3h2g 2f2e 2g1f 2e2d 2h4f
-    # v6 unsound rank 675(返却則の最短17手)。7e7g 後の AND で、TT の手数で玉の隣の 3g の合(返却則では無駄合)を
-    # A に数え、L 10 の 6g の空中の合(r(6g) 8 > M 4)を除いて15手を返していた。
-    - name: v6-unsound-675-air-drop-beyond-futile-adjacent
-      sfen: 9/9/1+R7/9/2R1B4/3Bk4/9/5S3/9 b 4g3s4n4l18p 1
+    # v6 unsound rank 2112(返却則の最短19手)。6e6g 後の AND で、TT では14手の無駄合 S*4g(8手)を空中の合の基準に数えて、
+    # 値を決める 5g の合(16手)を除き、15手を返していた。
+    - name: v6-unsound-2112-futile-adjacent-drop-in-air-base
+      sfen: 9/9/9/9/3R2+N2/2+B1Bk3/6g2/5S3/9 b r3g3s3n4l18p 1
       engine_opts:
         SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
-      result: proven
-      mate_len: 17
-    # v6 unsound rank 501(返却則の最短19手)。根の返却則の読みは尽き、構築の手順が残る。N*1g 1i1g の後は
-    # 1d の打合がすべて無効合で基準 M に入らず、1e〜1f の空中の合を除けずに N*1g・P*1h を残して23手を返していた。
-    # 空中の合は、残る玉の隣の打合の手数 A も基準に入れて除く(返却則の規則4)。
-    - name: v6-unsound-501-air-drop-adjacent-base
-      sfen: 9/9/9/4+BB3/7k1/9/7+S1/9/8L b 2r4g3s4n3l18p 1
       result: proven
       mate_len: 19
-      pv_prefix: 5d4c R*3d 2g2f 2e2d 2f1e 2d1c 1e2e P*1d
-    # v6 unsound rank 11(返却則の最短21手)。7b7f+ 後の AND で、有効応手の上界を縮めると(#1501)6f の空中の合は
-    # TightenKeptDropsByRetSq で上界を縮めないと除けない。その前に session の返却則の読み数を尽くすと、6f の合を
-    # 残して25手を返していた。読み切れなかった局面を上限ごとに読み直さなければ、読み数は 7b7f+ 後まで残る。
-    - name: v6-unsound-11-air-drops-need-retsq-read-budget
-      sfen: 4+R4/2Rss4/3pkp3/2p1s4/9/5S3/2BP5/2G6/1N7 b b3g3n4l14p 1
-      engine_opts:
-        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
-      result: proven
-      mate_len: 21
-      pv_prefix: 5a6b 5c6d 6b7c 6d6e 7c7d 6e5f 7d5d 5f4f 7b7f+ 4f4g
     # short1000 #250。メモ定義も11手で、4手目は最長の 3h4i(後が7手)を選ぶ。3h2g(後が5手)は 5b2b+ 後の
     # 2c〜2e の合駒がすべて無駄合になる。メモ定義を13手とした旧 expected は probe の誤りである。
     - name: short1000-250-memo-definition-11
@@ -340,10 +322,8 @@ pv_single_thread_regressions:
       mate_len: 11
     # short1000 #856。2手目の 5b4b はメモ定義で後が7手、5b5a は10手。メモ定義の反復で表示予算を予約すると
     # 短縮が打ち切られて 5b4b の13手に戻る。予約せずに縮め、根のメモ定義の手数まで反復を足すと11手になる。
-    # 既定の Hash では約40秒かかるため、60秒の既定より長くする。
     - name: short1000-856-memo-probe-no-display-reserve
       sfen: 3+Pgs3/4k4/2Rgpg1S1/6B2/1+R7/9/9/9/9 b bg2s4n4l16p 1
-      time_limit: 100000
       result: proven
       mate_len: 11
     # short1000 #684。根の改善の短縮が11手を見つけても採らないと、4c5d の13手を返す。
@@ -364,15 +344,15 @@ pv_single_thread_regressions:
       sfen: 9/9/4+R4/9/6+P2/9/1R3Bk2/4S4/9 b Gb3g3s4n4l17p 1
       result: proven
       mate_len: 5
-    # 2d1d は IsValidMoveInterposition が無効と判定する移動合。最終検証がこれを認証できず、1手 2f1f を
-    # 返せずに `pv=unavailable` と checkmate timeout を出していた。根の返却則の読みは 2d1d を有効な移動合として
-    # 3手を返すので、この経路を通すために止める。
+    # 2f1f の後の応手は移動合 2d1d だけである。返却則が無駄合にするのは打合だけなので、正解は 2d1d を取るまでの3手。
+    # 手順構築と最終検証が 2d1d を無効合とすると、返却則より2手短い1手 2f1f を返す。根の返却則の読みは構築を通らずに
+    # 3手を返すので、構築を確かめるために止める。
     - name: invalid-move-interposition-final-verify
       sfen: 7l1/7lk/7l1/7r1/nn5N1/sss4R1/nlg6/bgg5p/bgs6 b 17p 1
       engine_opts:
         SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
       result: proven
-      mate_len: 1
+      mate_len: 3
     # 同じ局面。返却則と airsqv の最短はどちらも 2d1d を有効な移動合とする3手で、根の返却則の読みはこれを返す。
     - name: invalid-move-interposition-root-retsq-line
       sfen: 7l1/7lk/7l1/7r1/nn5N1/sss4R1/nlg6/bgg5p/bgs6 b 17p 1
@@ -409,45 +389,20 @@ pv_single_thread_regressions:
         SearchParameterFile: tests/integration/settings/pre_pv_proof_factor_4.json
       result: proven
       mate_len: 9
-    # short1000 #551(返却則の最短15手)。通常の構築は 6g5f S*4g 5f4g ... の15手を返し、
-    # 手数の合計は最短でも、S*4g は最長の応手でなく(後は11手、最長は13手)途中の局面が返却則の最短とずれる。
+    # short1000 #551(返却則の最短13手)。7i7h の後の離れた 6h と 5h の合は、5h だけが残る(両方を残すと15手)。
     # 根の返却則の読みから取り出した手順(exit=root_retsq_line)は全局面で最短と一致するので、その経路を固定する。
     - name: short1000-551-memo-root-mismatch-pre-pv-proof
       sfen: 9/9/9/9/9/6S2/2R+BR4/6k2/9 b b4g3s4n4l18p 1
       result: proven
-      mate_len: 15
+      mate_len: 13
       exit: root_retsq_line
-    # やねうら王 mate11-07#4323(11手詰)。根の返却則の読みが 8M 読みで 11 手の手前で尽き、最初の証明(29手)の手順構築が
-    # 17手を返していた。尽きた後に node 数の倍数の予算で短い証明を探す(pre-PV 証明、既定 factor=4)と 11 手の証明が見つかる。
-    - name: yane-mate11-07-4323-pre-pv-proof-after-retsq-exhausted
+    # やねうら王 mate11-07#4323(11手詰)。最初の証明(29手)からの構築は17手を返す。根を返却則で読み切り、11手を採る。
+    - name: yane-mate11-07-4323-root-retsq-line
       sfen: l5g2/4k3+P/p1n2pn+L1/9/1p7/2p3P2/PPNP1PN2/2S1G4/4K2R1 b RB2G2SL8Pbsl 91
       result: proven
       mate_len: 11
       construction_max_mate_len: 17
       exit: root_retsq_line
-    # やねうら王 mate11-00#6405(11手詰)。最初の証明(B*5e の39手)は約3.4万 node と安く、node 数の4倍の予算では
-    # B*5e の27手までしか縮まず、構築は17手を返していた。読みの下界(11手)へ絞った証明探索は約79万 node で
-    # B*8h の11手の証明を見つける。読みを切った構築も、総枠で止まった17手の後に短い証明を探して11手を返す。
-    - name: yane-mate11-00-6405-pre-pv-proof-retsq-floor
-      sfen: ln4k1l/6s2/+P4g3/4pBpPp/1+r7/2SK4P/1P2P4/2G4+n1/LN6L w 2Prb2g2sn8p 150
-      result: proven
-      mate_len: 11
-      exit: root_retsq_line
-    # やねうら王 mate11-02#59466(11手詰)。読みは下界11手で尽き、下界の11手の証明(B*4e)に約580万 node かかる。
-    # 下界の探索が200万 node までだと見つからず、L*6e の13手を返していた。
-    - name: yane-mate11-02-59466-pre-pv-proof-retsq-floor-budget
-      sfen: lng3p1+R/5s+Lp1/p1pkp3p/5+P3/9/2+s2G3/PP5PP/5K2R/7NL b 2B2G2SNL2Pn5p 105
-      result: proven
-      mate_len: 11
-      exit: root_retsq_line
-    # やねうら王 mate7-08#73266(7手詰)。最初の証明は G*8b の21手で、G*8b の子の構築が短縮に総枠を使い切り、
-    # 根の PV の改善が動けず11手を返していた。改善に総枠の 1/8 を残すと、改善は TT にある7手の詰みを選ぶ。
-    - name: yane-mate7-08-73266-root-improvement-reserve
-      sfen: l3s4/2k1s1+RP1/2n6/p1ppP4/6P2/2PPS4/PGN6/5K3/L6+l+l b R2B3GS2N8Pp 125
-      engine_opts:
-        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
-      result: proven
-      mate_len: 7
     # hard500 rank 195(17手詰)。根の手 3h4h の子の構築と根の PV の改善が同じ根の手の中を短縮し、17手を組む前に
     # 総枠(7600万)が尽きて21手を返していた。子の構築の終わりの、結果を使わない返却則の読み(根の読みと手順の
     # 確認、計約590万)を省くと、改善は総枠の内(約7410万)で17手を組む。
@@ -455,24 +410,12 @@ pv_single_thread_regressions:
       sfen: 9/9/9/9/2+R6/3+B1g2+R/4g4/2G1kg+L2/5b3 b 4s4n3l18p 1
       engine_opts:
         SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
-      time_limit: 120000
       result: proven
       mate_len: 17
-    # やねうら王 mate9-03#31938、mate9-09#15884(9手詰)。読みを切ると構築の前に短い証明を探さず、最初の証明
-    # (5d5c+ の13手、L*2g の27手)からの構築と根の PV の改善が総枠を使い切り、11手と19手を返していた。総枠で
-    # 止まったときだけ短い証明を探すと、N*7e と B*3i の9手の証明から構築し直す。
-    - name: yane-mate9-03-31938-rebuild-after-total-budget-stop
-      sfen: lnS4+R1/2s1g2+P1/3kp1l2/p1p1Pp1p1/1P1p5/1GP3p2/P2P1PS2/3SR4/LN2KG1N1 b BGNL4Pb 85
-      engine_opts:
-        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
-      time_limit: 120000
-      result: proven
-      mate_len: 9
     - name: yane-mate9-09-15884-rebuild-after-total-budget-stop
       sfen: l5k1l/3G+Pg3/p2N1s1g1/5s1pp/3n1Np2/2P3PRP/P2P2N2/3+s3K1/3+r4L w B4Pbgsl4p 122
       engine_opts:
         SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
-      time_limit: 120000
       result: proven
       mate_len: 9
     # v6 default の3問(DB は9、7、9手)。DB が無駄合とする合を返却則は有効合として残す(#334 の
@@ -501,16 +444,8 @@ pv_single_thread_regressions:
       sfen: ln2k2n1/3g2s1+r/2ppppp2/pB7/4r4/PpS1Bl3/1+p2K2+p1/9/LN1sGG1N1 w gsl8p 110
       engine_opts:
         SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
-      time_limit: 120000
       result: proven
       mate_len: 9
-    # scan112 の玉方が手番の根の局面(メモ定義10手)。N*6c の根の手ごとの構築で、7c6c 3c2d 後の OR は TT に長い
-    # 証明しかないメモ定義の手 N*3f を選べず、4g4d の12手を返した。表示候補の探索で根の手ごとの構築の根(深さ1)の
-    # 手を厳密探索の 7c6c に固定し、N*6c の後を10手に縮める。
-    - name: scan112-and-root-child-memo-root-move-display
-      sfen: 9/3+B5/2+R3k2/9/9/9/5+R3/9/9 w rn 1
-      result: proven
-      mate_len: 10
     # 上の局面の 3c2d 後(メモ定義9手)。根で手を変える9手の候補は規則の証明に棄却され続け、メモ定義の反復が
     # 約13秒空回りしてから強制表示が9手を見つけていた。期限が先に来ると 4g4d の13手を返した。反復の前に強制表示を
     # 試し、約2秒で9手を返す。修正前は約15秒かかるため、期限を短くして遅れも検出する。
@@ -519,6 +454,39 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 9
       time_limit: 12000
+    # やねうら王 mate11-04#64771(11手詰、最初の証明は23手)。根の読みは約273万 node で最短を決めるので、その約2倍の
+    # NodesLimit までに決まることを確かめる。期限で縛ると、機械の速さで結果が変わる。期限で読みが切れても、短い証明の
+    # 探索が約40万 node で11手の証明を見つけるので、読みが長引いたことも見逃す。
+    - name: mate11-04-64771-root-read-within-node-limit
+      sfen: l6nl/3G+P4/2k4+P1/p1p1p1p1p/6P2/2P5P/P2+p5/3G1S3/+rP2KS3 w BNPrb2g2s2n2l4p 132
+      engine_opts:
+        NodesLimit: 6000000
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+    # やねうら王 mate11-00#45808(11手詰、最初の証明は15手)。根の読みが決まらずに終わると、2手ずつ縮める探索が R*2c の
+    # 11手の証明を見つける。詰みの無い下界の手数から先に探すと、枠を使い切って11手に届かない。
+    # 期限で再現すると機械の速さで結果が変わるので、読み数と node 数の上限で再現する。NodesLimit は、縮める探索が終わる
+    # 約154万 node と、下界から探したときの約302万 node の間に置く。
+    # 読みを切った構築は上限までに縮め切れないので、そちらは証明の手数までを許す。
+    - name: mate11-00-45808-shorter-proof-after-undecided-read
+      sfen: l+P6l/1p1p5/2p1p1k2/7Pp/p2n5/4P3P/P2P5/1PG1SS3/Ls1K1P1+r1 b RB2GS2NL2Pbgn2p 109
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_reads_20480.json
+        NodesLimit: 2400000
+      result: proven
+      mate_len: 11
+      construction_max_mate_len: 15
+    # やねうら王 mate9-09#48341 を NodesLimit で止める。読みを切った構築は N*2c の11手を作って認証し、根の PV の改善が
+    # N*4c の9手を検証して認証してから上限(約3秒)に達する。go mate の上限停止は認証済みの手順を返すが、改善で
+    # 認証を取らず、最初の構築の11手を返していた。期限で止める同じ局面のケースは pv_single_thread_heavy.yaml にある。
+    - name: mate9-09-48341-node-limit-returns-certified-improvement
+      sfen: ln3pknl/6g2/p1p1p4/1p1p2+Sp1/8P/4P1+p2/PPKPs4/9/LN6L b 2R2B3G2SN5p 127
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+        NodesLimit: 2800000
+      result: proven
+      mate_len: 9
     # short1000 #455。1h2g R*1h 1i1h 後に飛を返した局面の6手の証明が、持駒の優等で金飛を持つ局面の8手の証明を
     # 置き換え、R*1h が最長の応手から外れて9手を返した。メモ定義の手数は11手である。
     # 返却則の最短は9手で、根の返却則の読みから強制表示が 1h2g P*1f の9手を作る(全局面で返却則の最短)。
@@ -533,13 +501,12 @@ pv_single_thread_regressions:
       sfen: 9/9/2+R6/9/9/3RB4/4k4/6S2/9 b b4g3s4n4l18p 1
       result: proven
       mate_len: 11
-    # short1000 #789(メモ定義 7 手)。4i2i 後の P*2h はメモ定義で無駄合だが、airsqv では有効合で、9 手以内に詰まない
-    # (地平 11 手と 13 手の厳密 solver)。旧メモ定義の反復が縮めた R*2h の 9 手は airsqv で読み切って詰まないので戻し、
-    # 11 手を返す。
+    # short1000 #789(メモ定義7手、返却則の最短9手)。4i2i 後の離れた 2f の合は残り、2h の P*2h は残した 2f の合と
+    # 比べて無駄合になる(両方を残すと11手)。旧メモ定義の反復が縮めた手順は返却則で読んで戻す。
     - name: short1000-789-reject-memo-line-refuted-by-airsqv
       sfen: 1+B7/9/9/6S2/6k2/9/6B2/9/5R3 b r4g3s4n4l18p 1
       result: proven
-      mate_len: 11
+      mate_len: 9
     # short1000 #198。通常の構築は 5d5i 後の S*2i を旧メモ定義に近い規則で無駄合として捨て、S*4i を合する。
     # S*4i は airsqv の空中の合の規則で無駄合なので、同じ11手で S*2i の手順に作り直す。
     - name: short1000-198-replace-airsqv-futile-air-drop
@@ -588,13 +555,12 @@ pv_single_thread_regressions:
       sfen: 9/9/9/9/4+RGg2/5gR2/4Sk3/3g5/9 b 2b3s4n4l18p 1
       result: proven
       mate_len: 13
-    # v6 unsound rank 2107。根の返却則の読みは 13 手の詰みを見つける前に 100 万読みで尽き、17 手を返していた。
-    # 合以外の応手がある cap 0 の玉方の局面で子を読まなくなり、約 92 万読みで読み切る。返却則の最短は 13 手。
-    - name: v6-unsound-2107-root-retsq-read-cap0
+    # v6 unsound rank 2107(返却則の最短13手)。根の返却則の読みが尽きると、17手を返す。
+    - name: v6-unsound-2107-root-retsq-line
       sfen: 9/9/9/3+R5/1+R3+N+N2/4n4/2+B2k3/9/5B3 b 4g4sn4l18p 1
       result: proven
       mate_len: 13
-    # v6 unsound rank 684。根の返却則の読みは 15 手の詰みを約 70 万読みで読み切るが、強制表示の探索器が表を
+    # v6 unsound rank 684。構築の根の読みは 15 手の詰みを約 70 万読みで読み切るが、強制表示の探索器が表を
     # 作り直すと最初の玉方の局面の読みで予算の約 7 割を使い、19 手を返していた。根の読みの表を引き継ぐと 15 手になる。
     - name: v6-unsound-684-forced-display-inherits-retsq-table
       sfen: 9/9/3p5/9/6BR1/6k2/4B4/9/4+R4 b 4g4s4n4l17p 1
@@ -618,19 +584,18 @@ pv_single_thread_regressions:
       sfen: 9/5+R3/9/9/4BBgk1/9/8P/9/9 b Sr3g3s4n4l17p 1
       result: proven
       mate_len: 13
-    # v6 unsound rank 3733・269・3065。根の返却則の読みの 7 割は攻方の cap 1 の局面の子(合以外の応手がある cap 0 の
-    # 玉方の局面)で、100 万読みで尽きて 17・19・17 手を返していた。その子を読まずに決めると約 30・67・68 万読みで
-    # 読み切り、返却則の最短になる。
-    - name: v6-unsound-3733-root-retsq-read-cap1-children
+    # v6 unsound rank 3733、269、3065(返却則の最短13手、15手、13手)。根の返却則の読みが尽きると、17手、19手、17手を
+    # 返す。
+    - name: v6-unsound-3733-root-retsq-line
       sfen: 9/9/9/9/2+N+N5/3gkg3/4gR3/5B3/6+R2 b bg4s2n4l18p 1
       result: proven
       mate_len: 13
-    - name: v6-unsound-269-root-retsq-read-cap1-children
+    - name: v6-unsound-269-root-retsq-line
       sfen: 9/9/9/2R+B+P4/2gpS4/4k1g2/4g4/3+P5/3+B5 b rg3s4n4l15p 1
       result: proven
       mate_len: 15
       construction_max_mate_len: 21
-    - name: v6-unsound-3065-root-retsq-read-cap1-children
+    - name: v6-unsound-3065-root-retsq-line
       sfen: 9/9/5+R3/5+R3/9/5Bk2/9/9/9 b b4g4s4n4l18p 1
       result: proven
       mate_len: 13
@@ -641,22 +606,19 @@ pv_single_thread_regressions:
       sfen: 9/9/9/9/9/8S/4+BSR2/6g1k/7N1 b rb3g2s3n4l18p 1
       result: proven
       mate_len: 9
-    # v3 short10000 rank 4326。5d6c 後の R*5d(玉から3升)は、取った駒で詰みが縮む有効合(T(P) = 2、T(P返却) = 4)。
-    # 形だけの無効合の印を分類probeの外の AND で確かめず、R*5d を除いた短い手数がTTに残って11手を返していた。
-    # メモ定義は13手。返却則は 11 手で、根の返却則の読みが 11 手を読み、強制表示が返却則の最短の 11 手
-    # (6c5d+ 4c5b G*5c ...)を作る。
+    # v3 short10000 rank 4326(返却則の最短11手)。5d6c の後の R*5d は玉から3升の空中の合で、取れば2手で詰むので
+    # 無駄合である。メモ定義では、取った駒で詰みが縮む有効合(T(P) = 2、T(P返却) = 4)で13手になる。
     - name: v3-short10000-4326-static-drop-captured-piece-shortens
       sfen: 9/5g3/3B1k3/4g4/4L+B3/9/9/9/9 b 2r2g4s4n3l18p 1
       result: proven
       mate_len: 11
     # v6 unsound rank 47。根の airsqv と旧メモ定義の読みは 100 万読みで尽き(airsqv の読み切りに約 416 万読み)、
-    # 13 手を返していた。返却則の根の読みが約 66 万読みで 9 手と 7g5e を読み、強制表示が 9 手を作る。
+    # 13 手を返していた。返却則で読むと、9 手と 7g5e を読み切る。
     - name: v6-unsound-47-root-return-rule
       sfen: 9/9/9/9/9/8+B/2+B+R1S3/9/8k b r4g3s4n4l18p 1
       result: proven
       mate_len: 9
-    # v6 unsound rank 135。根の airsqv の読みが尽き、11 手を返していた。返却則の根の読み(約 34 万読み)が 9 手を読み、
-    # 強制表示が 1h2g からの 9 手を作る。
+    # v6 unsound rank 135。根の airsqv の読みが尽き、11 手を返していた。返却則で読むと、1h2g からの 9 手を読み切る。
     - name: v6-unsound-135-root-return-rule
       sfen: 9/9/2B6/6n2/9/8k/6S2/8B/9 b 2R4g3s3n4l18p 1
       result: proven
@@ -667,6 +629,14 @@ pv_single_thread_regressions:
       sfen: 9/9/3+R5/9/9/4+B+B2k/9/9/6L2 b r4g4s4n3l18p 1
       result: proven
       mate_len: 13
+    # v6 default の11手詰。根の返却則の読みが取り出す手順は 5h6i 7g6h で終わり、駒が1枚余る。構築と同じく、同じ手数で
+    # 駒の余らない手順を採る。
+    - name: v6-default-root-retsq-line-zero-unused
+      sfen: 9/9/9/9/9/9/2+B6/3s2+P2/1g2k1S2 b RSrb3gs4n4l17p 1
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+      pv_prefix: 3i4h 5i6i S*5h 6i5h 4h4g 5h6i 4g5h 6i5i R*4i 5i5h 3h4h
     # short1000 rank 614。根の返却則の最短11手を構築の前に採る。構築だけでは13手を返していた。
     - name: short1000-614-root-retsq-line
       sfen: 9/9/9/9/5+PR1+R/9/4Bk1+B1/9/4S4 b 4g3s4n4l17p 1
@@ -697,22 +667,28 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 15
       exit: root_retsq_line
-    # v6 unsound rank 2623。詰みの記録の bloom が 512 ビットでは埋まり、経路と偽に重なって詰みを読み直していた。
-    # 根の返却則の読みが800万読みで尽き、構築の21〜23手を返していた。
+    # v6 unsound rank 2623(返却則の最短19手)。根の返却則の読みが尽きると、構築の21〜23手を返す。
     - name: v6-unsound-2623-root-retsq-line
       sfen: 9/9/9/5Sk2/5Rg1N/6g2/6N1B/9/9 b rb2g3s2n4l18p 1
       result: proven
       mate_len: 19
       exit: root_retsq_line
       construction_max_mate_len: 23
-    # v6 unsound rank 778。最初の証明が55手になる実行では、大きな予算の上限(証明の手数49手)を超えて100万読みで止まり、
-    # 構築の21手を返していた。
+    # v6 unsound rank 778(返却則の最短15手)。最初の証明は55手になることがある。証明の手数で読みを減らして尽きさせると、
+    # 構築の21手を返す。
     - name: v6-unsound-778-root-retsq-line
       sfen: 9/9/1+R7/4kB3/9/3Rg4/9/9/9 b b3g4s4n4l18p 1
       result: proven
       mate_len: 15
       exit: root_retsq_line
       construction_max_mate_len: 21
+    # v6 unsound rank 123。最初の証明は41手と長いが、根の返却則の読みは約180万読みで最短の19手を読み切る。
+    # 証明の手数だけを見て読みを減らすと、数秒で読み切れる問題が構築へ回り、手数が延びることがある。
+    - name: v6-unsound-123-root-retsq-line-long-proof
+      sfen: 9/9/9/9/9/3G1B1S1/4gk3/R4g3/3G1B3 b r3s4n4l18p 1
+      result: proven
+      mate_len: 19
+      exit: root_retsq_line
     # やねうら王 mate9-09#93600。5手目の後、1筋の5升への合を飛車が取り返し続けて詰む。最終検証が取り返しを
     # 4段で打ち切ると、根の返却則の5手を not_mate として捨て、構築の15手を返していた。
     - name: mate9-09-93600-five-interposition-captures
@@ -720,23 +696,78 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 5
       exit: root_retsq_line
-    # short1000 #551。MultiPV>1 では返却則の読みの後に 6g5f も構築し、15手(返却則では17手)で返却則の最短の
-    # 3f2g と同手数になる。同手数の構築に置き換えず、3f2g を bestmove と multipv 1 に保つ。go mate は MultiPV を
-    # 1として扱うので go byoyomi で読む。
+    # short1000 #551。MultiPV>1 では返却則の読みの後に 6g5f も構築する(15手)。返却則の最短の 3f2g(13手)を
+    # bestmove と multipv 1 に保つ。go mate は MultiPV を1として扱うので go byoyomi で読む。
     - name: short1000-551-multipv-root-retsq-line-first
       sfen: 9/9/9/9/9/6S2/2R+BR4/6k2/9 b b4g3s4n4l18p 1
       go: byoyomi
       engine_opts:
         MultiPV: 3
       result: proven
-      mate_len: 15
+      mate_len: 13
       exit: root_retsq_line
-      pv_prefix: 3f2g 3h3i 7g7i 3i2h 7i7h P*6h 7h6h P*5h 6h5h 2h1i 5h1h 1i2i 5g5i S*3i 6g5f
-    # v6 default train-00005-of-00027.parquet#477408(DB は5手)。8g4g の後の 3g の空中の合は、取った金を 1f に打つ
-    # 1手で詰むので返却則では無駄合になり、返却則の最短は3手である。
+      pv_prefix: 3f2g
+    # v6 default train-00005-of-00027.parquet#477408(DB は5手)。8g4g の後の 3g の空中の合は、同じ升で取ると駒を
+    # 持ったままでも6手かかり、max(M, A) = 0 手以内に詰まないので無駄合でない。返却則の最短は5手である。
     - name: train5-477408-air-drop-terminal
       sfen: 9/9/9/9/7+N1/9/1R3g1k1/5B3/7+L1 b rb3g4s3n3l18p 1
       result: proven
-      mate_len: 3
+      mate_len: 5
       exit: root_retsq_line
-      pv_prefix: 2e2f 2g1g 8g4g
+      pv_prefix: 2e2f 2g1g 8g4g R*3g G*1f
+    # v6 default train-00020-of-00027.parquet#184174。R*4c の後の離れた 4d、4e、4f の合は、4f だけが残る。
+    # 残した空中の合どうしを比べないと、3つとも残って21手になる。
+    - name: train20-184174-kept-air-drop-is-base
+      sfen: 9/9/3+R5/7B1/9/4B1p1G/4+P4/4s2l1/3+pk4 b r3g3s4n3l15p 1
+      result: proven
+      mate_len: 17
+      exit: root_retsq_line
+    # 上の rank 4326 の5手目の後の玉方の根(返却則の最短6手)。構築がメモ定義の判定で R*5d を有効合へ戻すと、
+    # 5a4b G*4c 4b5a からの8手を返す。
+    - name: v3-short10000-4326-defender-root-air-drop
+      sfen: 9/5g3/3B1k3/4g4/4L+B3/9/9/9/9 b 2r2g4s4n3l18p 1 moves 6c5d+ 4c5b G*5c 5b5a 5c4b
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 6
+    # 玉方の根(返却則の最短10手と8手)。応手の絞り込みと応手ごとの構築には数秒かかり、go mate 3000 では期限で切れて
+    # 12手と10手を返していた。返却則の読みは約15万読みと約8千読みで終わる。
+    - name: defender-root-retsq-line-ten-plies
+      sfen: 9/4Gp3/5g3/5k3/3RNB3/9/9/9/9 b Grbg4s3n4l17p 1 moves 5e4c+
+      result: proven
+      mate_len: 10
+      exit: root_retsq_line
+    - name: defender-root-retsq-line-eight-plies
+      sfen: 9/9/9/9/2+R5+R/9/5k1+S1/5B3/9 b b4g3s4n4l18p 1 moves 7e7g 4g4h 1e4e
+      result: proven
+      mate_len: 8
+      exit: root_retsq_line
+    # 4f1f の後は無駄合だけが残る1手詰。読みを切った構築は、最初の証明の P*1c からの3手を強制表示で置き換える。
+    - name: forced-display-one-move-mate-with-futile-drops
+      sfen: 2+B6/8k/9/7+R1/9/5+R3/9/9/9 b SPl 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 1
+    # やねうら王 mate7-02#51540(N=7)。4a3b の後の応手は移動合 4b3a、4b5a と、竜で取れば詰む無駄合 P*6a だけである。
+    # 返却則は移動合を残すので正解は5手。根の返却則の読みを切った手順構築が移動合も除くと、3手を返す。
+    - name: mate7-02-51540-move-interpositions-mixed-with-drop
+      sfen: ln3S1+Rl/1rgk1b3/6n2/p2Sppp1p/8b/P1p1P1P2/1+p1S1P2P/2G1G1S2/LN1K3NL b GP5p 75
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 5
+    # v6 unsound の問題。有効合へ戻した空中の合 G*5i を無駄合の基準に数えると、値を決める 8d8i の後の S*2i
+    # (8手)を除き、構築が7手を返す。
+    - name: v6-unsound-valid-air-drop-not-redundancy-base
+      sfen: 9/9/9/1+R7/9/8+B/5+R3/5G3/8k b b3g4s4n4l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 9
+    # v6 unsound train-00014-of-00122.parquet#117163(DB は13手)。合駒を取り続けると、1つの盤面に400種近い持駒が付く。
+    # TT が1つの盤面を128件までしか置かないと、書いた entry をすぐ追い出し、最初の詰みの探索が時間切れまで終わらない。
+    - name: v6-unsound-many-hands-on-one-board
+      sfen: 9/9/9/2+R6/1R7/9/2B1k1+P2/9/5L3 b b4g4s4n3l17p 1
+      result: proven
+      mate_len: 13

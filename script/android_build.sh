@@ -1,6 +1,9 @@
 #!/bin/bash
 
 JOBS=`grep -c ^processor /proc/cpuinfo 2>/dev/null`
+if [[ "${MAX_JOBS:-}" =~ ^[1-9][0-9]*$ ]] && ((MAX_JOBS < JOBS)); then
+  JOBS="$MAX_JOBS"
+fi
 
 EDITIONS='*'
 EXTRA=''

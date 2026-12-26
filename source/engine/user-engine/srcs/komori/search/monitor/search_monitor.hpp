@@ -8,7 +8,6 @@
 #include <functional>
 #include <utility>
 
-#include "komori/search/monitor/hashfull_checker.hpp"
 #include "komori/search/monitor/node_counter.hpp"
 #include "komori/search/monitor/print_scheduler.hpp"
 #include "komori/search/monitor/search_monitor_defs.hpp"
@@ -21,13 +20,11 @@ class SearchMonitor {
   struct Snapshot {
     NodeCounter::Snapshot counter;
     StopController::Snapshot stopper;
-    HashfullChecker::Snapshot hashfull;
     PrintScheduler::Snapshot printer;
   };
 
   SearchMonitor(Span<std::atomic_uint64_t*> nodes,
                 std::atomic_bool* stop,
-                std::uint64_t tt_capacity,
                 std::uint64_t pv_interval_ms,
                 TimePoint time_limit_ms,
                 std::uint64_t node_limit,
@@ -35,22 +32,17 @@ class SearchMonitor {
                 PeriodicAlarm::Now now = {})
       : counter_{nodes, CounterNow(now)},
         stopper_{counter_, stop, time_limit_ms, node_limit, num_threads, now},
-        hashfull_{counter_, tt_capacity},
         printer_{pv_interval_ms, std::move(now)} {
     counter_.Start();
-    hashfull_.ResetNext();
     stopper_.Start();
   }
 
-  Snapshot ToSnapshot() const {
-    return {counter_.ToSnapshot(), stopper_.ToSnapshot(), hashfull_.ToSnapshot(), printer_.ToSnapshot()};
-  }
+  Snapshot ToSnapshot() const { return {counter_.ToSnapshot(), stopper_.ToSnapshot(), printer_.ToSnapshot()}; }
 
   /// `ToSnapshot()` の状態へ戻す。時計は実時計へ切り替わる。値の範囲は呼び出し側が検査する。
   void Restore(const Snapshot& snapshot) {
     counter_.Restore(snapshot.counter);
     stopper_.Restore(snapshot.stopper);
-    hashfull_.Restore(snapshot.hashfull);
     printer_.Restore(snapshot.printer);
   }
 
@@ -66,8 +58,12 @@ class SearchMonitor {
 
   /// Positionの診断counter差替後に元のcounterへ戻す。
   std::atomic_uint64_t* ThreadCounter(std::uint32_t thread_id) const { return counter_.ThreadCounter(thread_id); }
-  /// ThreadCounter から戻したノード数の累計。診断出力が読む。
-  void AddRolledBack(std::uint64_t nodes) { rolled_back_.fetch_add(nodes, std::memory_order_relaxed); }
+  /// ThreadCounter から戻した後に、戻したノード数を累計へ足す。累計は診断出力が読む。速度の履歴も直すので、履歴を書く
+  /// 主スレッドだけが呼ぶ。
+  void AddRolledBack(std::uint64_t nodes) {
+    rolled_back_.fetch_add(nodes, std::memory_order_relaxed);
+    counter_.CapHistory();
+  }
   std::uint64_t RolledBackCount() const { return rolled_back_.load(std::memory_order_relaxed); }
   std::size_t ThreadCount() const { return counter_.ThreadCount(); }
   bool HasNodeLimit() const { return stopper_.HasNodeLimit(); }
@@ -129,8 +125,8 @@ class SearchMonitor {
     }
   }
 
-  /// GC 中と sub thread の合流待ちの表示。GC は entry を lock して詰め直すので、表示側は TT を辿ってはならない
-  /// （`CanWalkTt()`）。呼び出しがまばらでも遅れないように、毎回時計を確認する。
+  /// 探索していない間（sub thread の合流待ちなど）の表示。表示側は TT
+  /// を辿ってはならない（`CanWalkTt()`）。呼び出しがまばらでも遅れないように、毎回時計を確認する。
   void TickBlockingProgress(std::uint32_t thread_id) {
     if (thread_id == 0 && pv_progress_ && printer_.ShouldPrintNow()) {
       counter_.RecordSnapshot();
@@ -172,12 +168,6 @@ class SearchMonitor {
     return true;
   }
 
-  bool ShouldCheckHashfull() { return hashfull_.ShouldCheck(); }
-
-  void ResetNextHashfullCheck() { hashfull_.ResetNext(); }
-  /// node 数を `nodes` だけ戻した後、hashfull の次の確認も同じだけ戻す。
-  void RewindNextHashfullCheck(std::uint64_t nodes) { hashfull_.RewindNext(nodes); }
-
  private:
   static NodeCounter::Now CounterNow(const PeriodicAlarm::Now& now) {
     if (!now) {
@@ -188,7 +178,6 @@ class SearchMonitor {
 
   NodeCounter counter_;
   StopController stopper_;
-  HashfullChecker hashfull_;
   PrintScheduler printer_;
   std::function<void()> pv_progress_;
   bool pv_phase_{false};

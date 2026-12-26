@@ -36,8 +36,14 @@ struct DiagnosticSettings {
   /// `diag_pv_fixture_pndn_step`: 再生する fixture を保存した版の `kPnDnStep`。今の刻みとの比で未確定の
   /// pn/dn と初期値の引数を換算する。`kPnDnStep` が 4 になる前に保存した fixture は 1。
   std::optional<std::string> pv_fixture_pndn_step;
+  /// `diag_pv_fixture_spill_flags`: 再生する fixture を保存した時点の、通常TT のあふれフラグと混み具合のファイル。
+  std::optional<std::string> pv_fixture_spill_flags;
+  /// `diag_root_retsq_reads`: 証明の後に根を返却則で読む、1 回ごとの読み数の上限。読みが尽きた後の経路を時間に依らず
+  /// 試す。
+  std::optional<std::uint64_t> root_retsq_reads;
 
-  /// fixture の捕捉・再生を妨げる診断設定が無いなら true。capture の出力先などの保存・再生そのものの指定は問わない。
+  /// fixture の捕捉・再生を妨げる診断設定が無いなら true。capture の出力先などの保存・再生そのものの指定と、保存の前に
+  /// 役目を終える `root_retsq_reads` は問わない。
   [[nodiscard]] bool IsCaptureCompatible() const { return !pv_trace && !pv_work_limits; }
 };
 
@@ -63,6 +69,9 @@ struct EngineOption {  // NOLINT(cppcoreguidelines-pro-type-member-init)
   /// 0 は無効。
   std::uint32_t pre_pv_proof_factor{kDefaultPrePvProofFactor};
   std::uint32_t tca_reset_min_depth{kDefaultTcaResetMinDepth};
+  /// 遅延展開で、φ 値がこの単位数以上の子の次の手も公開する。0 は攻方の不成だけを既定の規則で公開する
+  /// （JSON `lazy_phi_open_units`）。
+  std::uint32_t lazy_phi_open_units{0};
   bool enable_final_pv_construction;
   bool enable_pv_redundant_interposition;
   bool enable_pv_validation;

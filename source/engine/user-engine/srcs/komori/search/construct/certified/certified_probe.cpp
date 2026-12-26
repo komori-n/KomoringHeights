@@ -78,7 +78,7 @@ std::shared_ptr<const PvRuleProofNode> CertifiedStage::ReadOneLevelPvRule(
 std::optional<PvProofCertificate> CertifiedStage::ReadWithIndependentCore(
     const std::function<std::optional<PvProofCertificate>(CertifiedStage&)>& read) {
   RootMoves moves;
-  auto independent = core_.MakeProbeCore(core_.Tt(), moves, core_.ThreadId(), false, false);
+  auto independent = core_.MakeProbeCore(core_.Tt(), moves, core_.ThreadId(), false);
   return read(independent->Certified());
 }
 
@@ -493,9 +493,7 @@ CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
   ctx.shared_start_nodes = core_.Monitor().NodeCount();
   ctx.shared_start_ms = core_.Monitor().ElapsedMs();
   RootMoves local_moves;
-  const bool private_gc = PvWorkBudget::Active() && !guide_table;
-  auto local_core =
-      core_.MakeProbeCore(*probe.table, local_moves, 0, private_gc, core_.RedundantInterpositionEnabled());
+  auto local_core = core_.MakeProbeCore(*probe.table, local_moves, 0, core_.RedundantInterpositionEnabled());
   // 短い通常guideを先に探す。最後の有限枠だけ、保持根による救済へ切り替える。
   const auto unseeded_node_stop_limit = std::min(ctx.unseeded_node_limit, probe.node_stop_limit);
   ctx.unseeded_node_stop_limit = unseeded_node_stop_limit;
@@ -503,13 +501,6 @@ CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
   if (!independent_leaf && unseeded_node_stop_limit == 0) {
     local_core->SetPvNodeEnd(PvWorkBudget::End(ctx.shared_start_nodes, probe.node_stop_limit));
     local_core->SetIsolatedSeedSource(&core_.PvTt().CertifiedRepair());
-  }
-  if (private_gc) {
-    local_core->SetPrivateGcNextNodes(core_.Monitor().NodeCount());
-    local_core->MaybeCollectGarbage(n);
-  }
-  if (ProbePrivatePressureStopped(n, ctx, *local_core, probe)) {
-    return probe;
   }
   if (!guide_table) {
     if (RunProbeIsolatedSearch(n, ctx, probe, local_core)) {
@@ -575,7 +566,7 @@ CertifiedRepairProbe CertifiedStage::ProbeCertifiedRepair(Node& n,
     diagnostics.compare_reuse_after_guide = true;
     // 終端直前のguide欠損を反証にせず、3手以内だけ全合法応手で具体化する。
     // 数値上界・soft終端は採用根拠にせず、既存のconsume/全AND認証を通す。
-    diagnostics.recover_missing_short_mate = normal_rule && (guide_table || private_gc);
+    diagnostics.recover_missing_short_mate = normal_rule && (guide_table || PvWorkBudget::Active());
     if (normal_rule) {
       diagnostics.reuse_max_len = [&](const Node& node) -> std::optional<MateLen> {
         const auto relative = node.GetDepth() - before[4];
@@ -843,23 +834,6 @@ bool CertifiedStage::CompareAllAndDefenses(Node& n,
   return false;
 }
 
-bool CertifiedStage::ProbePrivatePressureStopped(Node& n,
-                                                 const CertifiedRepairProbeContext& ctx,
-                                                 const PvCorePort& local_core,
-                                                 CertifiedRepairProbe& probe) {
-  if (!local_core.PrivateGcPressureStopped()) {
-    return false;
-  }
-  probe.result = tt::SearchResult::MakeFirstVisit(kPnDnStep, kPnDnStep);
-  probe.search_reason = "private_tt_pressure";
-  probe.certificate_reason = "private_tt_pressure";
-  probe.certificate_stop_hit = true;
-  probe.search_nodes = ProbeCountedNodes(ctx);
-  probe.search_ms = ProbeElapsed(ctx);
-  probe.context_restored = ctx.before.Matches(n);
-  return true;
-}
-
 std::uint64_t CertifiedStage::ProbeCountedNodes(const CertifiedRepairProbeContext& ctx) const {
   return core_.Monitor().NodeCount() - ctx.shared_start_nodes;
 }
@@ -912,15 +886,11 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
     }
   }
   local_core->PopExpansion();
-  if (ProbePrivatePressureStopped(n, ctx, *local_core, probe)) {
-    return true;
-  }
   // refinement後の規則値を混ぜず、最初の通常Strict探索の完了値を明示的に保存する。
   const auto& history = n.MovesFromStart();
   const auto upper = probe.result.SearchedLen();
   if (native_capture_rule && probe.result.Pn() == 0 && upper < MateLen::MaxLen() && !budget.ShouldStop() &&
-      !local_core->ShouldStop() && !local_core->PrivateGcPressureStopped() && !core_.ShouldStop() &&
-      before.Matches(n)) {
+      !local_core->ShouldStop() && !core_.ShouldStop() && before.Matches(n)) {
     const auto depth = n.GetDepth();
     std::size_t pushed = 0, published = 0;
     const auto restore = Defer([&] {
@@ -978,7 +948,7 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
         const auto child_pv = local_core->ConstructPv(
             n, {probe.result.SearchedLen() - 1, [&](const MovesFromRoot& pv) { return IsStrictValidPv(n, pv); }},
             {&unused});
-        if (child_pv && !local_core->PrivateGcPressureStopped()) {
+        if (child_pv) {
           refined = MovesFromRoot{};
           refined->Push(*forced_root_move);
           for (const Move move : *child_pv) {
@@ -1063,8 +1033,7 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
           core_.DiagStream() << "pv ordinary rule transfer R=" << ordinary->update_.len << " store_calls=" << stores
                              << " complete=" << complete << " restored=" << restored;
         }
-        if (complete && restored && !budget.ShouldStop() && !local_core->ShouldStop() &&
-            !local_core->PrivateGcPressureStopped() && !core_.ShouldStop()) {
+        if (complete && restored && !budget.ShouldStop() && !local_core->ShouldStop() && !core_.ShouldStop()) {
           probe.search_nodes = ProbeCountedNodes(ctx);
           probe.search_ms = ProbeElapsed(ctx);
           probe.context_restored = true;
@@ -1072,17 +1041,13 @@ bool CertifiedStage::RunProbeIsolatedSearch(Node& n,
           return true;  // Hは未知のまま。主側の通常ShortenMate/ResolveMateへ候補を戻す。
         }
       }
-      if (!local_core->PrivateGcPressureStopped() && refined &&
-          refined->size() <= static_cast<std::size_t>(max_len.Len()) && IsStrictValidPv(n, *refined)) {
+      if (refined && refined->size() <= static_cast<std::size_t>(max_len.Len()) && IsStrictValidPv(n, *refined)) {
         const auto value = probe.table->Retrieve<LookupMode::kExactLen>(n, max_len).result;
         if (value.Pn() == 0 && value.SearchedLen() <= max_len) {
           probe.result = value;
         }
       }
     }
-  }
-  if (ProbePrivatePressureStopped(n, ctx, *local_core, probe)) {
-    return true;
   }
   probe.stops.Set(PvStopReason::kLocalNodes,
                   local_core->PvNodeEnd() && core_.Monitor().NodeCount() >= *local_core->PvNodeEnd());
@@ -1629,16 +1594,6 @@ void CertifiedStage::ComposeProbeVirtualRule(Node& n,
   if (rule && coverage.complete && shared_consume()) {
     probe.rule_certificate = rule;  // 元H/全比較/全子参照をこのprobeとcallerで所有する。
     probe.rule_pool_remaining = available_reads();
-  }
-  if (core_.DiagnosticOutputEnabled()) {
-    // 診断出力時は削除した集計が台帳1件ごとに読取り枠を消費していた。出力の有無で探索を変えないため、消費だけを残す。
-    for (std::size_t pass = 0; pass < 2; ++pass) {
-      for (std::size_t i = 0; i < ledger.requests.size(); ++i) {
-        if (!shared_consume()) {
-          break;
-        }
-      }
-    }
   }
 }
 

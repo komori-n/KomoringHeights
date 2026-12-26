@@ -72,7 +72,7 @@ TEST(InitializeOptionsMapTest, HashRangeIsSixteenMbOrMore) {
   USI::init(o);
   InitializeMap(o);
   o["USI_Hash"] = "15"s;
-  EXPECT_EQ(static_cast<int>(o["USI_Hash"]), 4096);
+  EXPECT_EQ(static_cast<int>(o["USI_Hash"]), 2048);
   o["USI_Hash"] = "16"s;
   EXPECT_EQ(static_cast<int>(o["USI_Hash"]), 16);
 }

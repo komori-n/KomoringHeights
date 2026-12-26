@@ -92,12 +92,11 @@ class SearchCoreResolveMateAndWitnessTest : public testing::Test {
   SearchCoreResolveMateAndWitnessTest()
       : monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                  &stop_,
-                 /*tt_capacity=*/1,
                  /*pv_interval_ms=*/1000,
                  /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                  std::numeric_limits<std::uint64_t>::max(),
                  /*num_threads=*/1},
-        core_{monitor_, tt_, root_moves_, 0, false, false, 4, false} {
+        core_{monitor_, tt_, root_moves_, 0, false, 4, false} {
     tt_.Resize(16);
   }
 
@@ -351,7 +350,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, UniqueDefensePrefixReachesFinalDispl
   n->DoMove(first);
   const auto before = n->Pos().sfen();
   const auto path = n->GetPathKey();
-  auto redundant_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 4, true);
+  auto redundant_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 4, true);
   redundant_core->PushExpansion(*n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
   const auto result = redundant_core->IterativeDeepeningSearch(*n, {});
   redundant_core->PopExpansion();
@@ -777,7 +776,6 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, KeepsPvWhenSiblingTupleChangesDuring
   std::uint64_t clock = 0;
   SearchMonitor hook_monitor{Span<std::atomic_uint64_t*>{hook_node_counters},
                              &hook_stop,
-                             /*tt_capacity=*/1,
                              /*pv_interval_ms=*/1,
                              /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                              std::numeric_limits<std::uint64_t>::max(),
@@ -786,14 +784,14 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, KeepsPvWhenSiblingTupleChangesDuring
   tt::TranspositionTable hook_tt;
   hook_tt.Resize(16);
   RootMoves hook_root_moves;
-  auto seed_core = std::make_unique<SearchCore>(hook_monitor, hook_tt, hook_root_moves, 0, false, false, 4, false);
+  auto seed_core = std::make_unique<SearchCore>(hook_monitor, hook_tt, hook_root_moves, 0, false, 4, false);
   constexpr char kSfen[] = "3l5/9/2+bl2S2/1+R3+R3/+p8/1+p1kl1g2/1NN6/2G1pL3/3+p5 b BS2g2s2n14p 1";
   ::TestNode n{kSfen, NodeType::kOrNode};
   seed_core->PushExpansion(*n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
   const tt::SearchResult search_result = seed_core->IterativeDeepeningSearch(*n, {});
   seed_core->PopExpansion();
   ASSERT_EQ(search_result.Pn(), 0U);
-  auto hook_core = std::make_unique<SearchCore>(hook_monitor, hook_tt, hook_root_moves, 0, true, false, 4, false);
+  auto hook_core = std::make_unique<SearchCore>(hook_monitor, hook_tt, hook_root_moves, 0, true, 4, false);
 
   const Move root_move = search_result.GetProvenData().pv_move;
   const auto root_scope = n->DoMoveScoped(root_move);
@@ -871,7 +869,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, KeepsPvWhenSiblingTupleChangesDuring
 }
 
 TEST_F(SearchCoreResolveMateAndWitnessTest, FallsBackForRedundantInterposition) {
-  auto redundant_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 4, true);
+  auto redundant_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 4, true);
   ::TestNode n{"8k/6+P2/8p/9/9/9/9/9/R8 b r 1", NodeType::kOrNode};
   redundant_core->PushExpansion(*n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
   const tt::SearchResult search_result = redundant_core->IterativeDeepeningSearch(*n, {});
@@ -955,7 +953,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, SameSquareUnknownDropUsesFixedCaptur
   const auto unknown = USI::to_move(n.Pos(), "G*5b");
   ASSERT_TRUE(MoveList<LEGAL_ALL>{n.Pos()}.contains(seed));
   ASSERT_TRUE(MoveList<LEGAL_ALL>{n.Pos()}.contains(unknown));
-  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 1, true);
+  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 1, true);
   {
     const auto scope = n->DoMoveScoped(seed);
     core->PushExpansion(*n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
@@ -995,7 +993,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, SameSquareUnknownDropUsesFixedCaptur
 TEST_F(SearchCoreResolveMateAndWitnessTest, SameSquareProvenDropsReachFixedCaptureAndRemainWhenThresholdFails) {
   ::TestNode n{"2k2+R3/4pS3/p2P1r3/nPBs5/6l2/2lN2p2/1N1p5/1S7/9 w SPb4gn2l11p 56", NodeType::kAndNode};
   n.Pos().set_nodes(&nodes_);
-  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 1, true);
+  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 1, true);
   unsigned proven_drops = 0;
   for (const auto item : MoveList<LEGAL_ALL>{n.Pos()}) {
     const Move move = item.move;
@@ -1053,7 +1051,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, SameSquareKnownDisproofIsNotInferred
   const auto conflicting = USI::to_move(n.Pos(), "G*5b");
   ASSERT_TRUE(MoveList<LEGAL_ALL>{n.Pos()}.contains(seed));
   ASSERT_TRUE(MoveList<LEGAL_ALL>{n.Pos()}.contains(conflicting));
-  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 1, true);
+  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 1, true);
   {
     const auto scope = n->DoMoveScoped(seed);
     core->PushExpansion(*n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
@@ -2660,7 +2658,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, LocalRulePathReachesFinalPvOnNonterm
   const auto scope = n->DoMoveScoped(attack);
   const auto before = n.Pos().sfen();
   const auto path = n->GetPathKey();
-  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 4, true);
+  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 4, true);
   core->PushExpansion(*n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
   const auto result = core->IterativeDeepeningSearch(*n, {});
   core->PopExpansion();
@@ -2689,7 +2687,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, LocalRulePathReachesAncestorFinalPvO
   ASSERT_TRUE(MoveList<LEGAL_ALL>{n.Pos()}.contains(attack));
   const auto before = n.Pos().sfen();
   const auto path = n->GetPathKey();
-  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 4, true);
+  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 4, true);
   core->PushExpansion(*n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
   const auto result = core->IterativeDeepeningSearch(*n, {});
   core->PopExpansion();
@@ -2734,13 +2732,13 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, LocalRulePathReachesAncestorFinalPvO
   EXPECT_EQ(n->GetPathKey(), path);
 }
 
-TEST_F(SearchCoreResolveMateAndWitnessTest, CompletedPvRemainsValidAndCanBeReconstructedAfterGc) {
+TEST_F(SearchCoreResolveMateAndWitnessTest, CompletedPvRemainsValidAndCanBeReconstructedAfterTableClear) {
   ::TestNode n{"9/9/3p1pp2/3pk1p2/3p1pp2/6G2/5NN2/4r3R/4K4 b g 1", NodeType::kOrNode};
   n.Pos().set_nodes(&nodes_);
   const auto before = n.Pos().sfen();
   const auto path = n->GetPathKey();
   const std::vector<Move> history(n->MovesFromStart().begin(), n->MovesFromStart().end());
-  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 4, true);
+  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 4, true);
   core->PushExpansion(*n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
   const auto result = core->IterativeDeepeningSearch(*n, {});
   core->PopExpansion();
@@ -2754,15 +2752,13 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, CompletedPvRemainsValidAndCanBeRecon
   const Move selected = completed->front();
   const auto child_before = tt_.RetrieveAfter<LookupMode::kExactLen>(*n, selected).result;
   ASSERT_EQ(child_before.Pn(), 0U);
-  tt_.AdvanceProtectionGeneration();
-  const auto gc = tt_.CollectGarbage(0.99, n->OrColor());
+  tt_.GetRegularTable().Clear();
   const auto child_after = tt_.RetrieveAfter<LookupMode::kExactLen>(*n, selected).result;
-  ASSERT_GT(gc.removed_entries, 0U);
   ASSERT_NE(child_after.Pn(), 0U);
   EXPECT_TRUE(validate(*completed));
   DiagnosticSettings limit_settings;
   limit_settings.pv_work_limits = "pv_nodes=1";
-  auto limited_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 4, true);
+  auto limited_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 4, true);
   limited_core->SetPvDiagnostics(limit_settings);
   const auto limited_before = monitor_.NodeCount();
   const auto limited = limited_core->ConstructPv(*n, {result.GetProvenData().len, validate});
@@ -2771,7 +2767,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, CompletedPvRemainsValidAndCanBeRecon
   EXPECT_GE(limited_nodes, 1U);
   EXPECT_EQ(monitor_.StopReason(), 0U);
   EXPECT_TRUE(validate(*completed));
-  auto fresh_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 4, true);
+  auto fresh_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 4, true);
   const auto reconstructed = fresh_core->ConstructPv(*n, {result.GetProvenData().len, validate});
   ASSERT_TRUE(reconstructed);
   {
@@ -2790,7 +2786,7 @@ TEST_F(SearchCoreResolveMateAndWitnessTest, RedundantInterpositionDisabledKeepsL
   ASSERT_TRUE(MoveList<LEGAL_ALL>{n.Pos()}.contains(attack));
   const auto before = n.Pos().sfen();
   const auto path = n->GetPathKey();
-  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, false, 4, false);
+  auto core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 0, false, 4, false);
   core->PushExpansion(*n, VisitState::kFirstVisit, MateLen::MaxLen(), ExactLenTag{});
   const auto result = core->IterativeDeepeningSearch(*n, {});
   core->PopExpansion();

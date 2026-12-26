@@ -100,8 +100,7 @@ std::optional<int> InterpositionStage::RetSqShortest(Node& n,
       return std::nullopt;
     }
     // 時間で打ち切ると結果が実行ごとに変わるので、読み数だけで打ち切る。
-    RetSqOracle oracle{
-        core_, read_limit, memo_exact::Rule::kRetSq, {&session.memo_exact_reads, /*roll_back_nodes=*/true}};
+    RetSqOracle oracle{core_, read_limit, {&session.memo_exact_reads, /*roll_back_nodes=*/true}};
     const auto answer = oracle.Shortest(n, cap);
     const int len = answer.len;
     if (len == -2) {
@@ -165,8 +164,11 @@ void InterpositionStage::TightenKeptDropsByRetSq(Node& n,
   if (retsq_valid_len == 0 || capture_max_len < 0) {
     return;
   }
-  // AND の値と選ぶ応手は最長の組で決まる。組の応手がすべて縮めた打合のときだけ、次に長い組を調べる。
+  // AND の値と選ぶ応手は最長の組で決まる。組の応手がすべて縮めた打合のときだけ、次に長い組を調べる。縮められない組も
+  // A だけで除かれるなら調べる。A を支える隣の無駄合を TT の手数で数えたまま終えると、値を決める空中の合を除く
+  // (v6 unsound 2112 の 6e6g の後、L 8 の S*4g を 14 と数えて L 16 の 5g の合を除く)。
   std::optional<MateLen> group_len;
+  bool kept = false;
   while (true) {
     std::optional<MateLen> longest;
     for (const ResolveCandidate& candidate : candidates) {
@@ -178,29 +180,28 @@ void InterpositionStage::TightenKeptDropsByRetSq(Node& n,
       return;
     }
     group_len = longest;
-    bool group_kept = false;
     for (ResolveCandidate& candidate : candidates) {
       if (candidate.lookup.pn != 0 || candidate.lookup.len != *group_len) {
         continue;
       }
       if (!is_capped_drop(candidate)) {
-        group_kept = true;
+        kept = true;
         continue;
       }
       if (!RetSqDropTightenable(n, candidate, candidates, retsq_valid_len, session)) {
-        group_kept = true;
+        kept = true;
         continue;
       }
       const auto len = RetSqShortest(n, {candidate.move, candidate.fixed_capture->capture},
                                      MateLen{static_cast<std::uint32_t>(capture_max_len)}, session);
       if (!len || *len < 0) {
-        group_kept = true;
+        kept = true;
         continue;
       }
       auto& upper = candidate.fixed_capture->branch_upper;
       upper = std::min(upper, MateLen{static_cast<std::uint32_t>(*len + 2)});
     }
-    if (group_kept) {
+    if (kept && !LongRepliesRemovedOnlyByAdjacentDrops(candidates, *group_len)) {
       return;
     }
   }
@@ -211,10 +212,10 @@ bool InterpositionStage::RetSqDropTightenable(Node& n,
                                               const std::vector<ResolveCandidate>& candidates,
                                               int valid_len,
                                               PvConstructionSession& session) {
-  // 除いて AND の値が変わらないのは、L <= M(空中の合は規則4で M + 2)か r(s) <= M の打合に限る。ほかは捕獲後が
-  // 短く詰んでも返却則で残り、値を決める(v6 unsound 4235 の 4f4d の後、L 10 の B*3d は r(3d) 10 > M 8)。
-  const int drop_cap = valid_len + (drop.air_drop ? 2 : 0) - 1;
-  const auto drop_len = RetSqShortest(n, {drop.move}, MateLen{static_cast<std::uint32_t>(drop_cap)}, session);
+  // 除いて AND の値が変わらないのは、L <= M か r(s) <= M の打合と、同じ升で取って駒を持ったまま M 手以内に詰む空中の
+  // 合(規則4、B >= M)に限る。ほかは捕獲後が短く詰んでも返却則で残り、値を決める(v6 unsound 4235 の 4f4d の後、
+  // L 10 の B*3d は r(3d) 10 > M 8)。
+  const auto drop_len = RetSqShortest(n, {drop.move}, MateLen{static_cast<std::uint32_t>(valid_len - 1)}, session);
   if (drop_len && *drop_len >= 0) {
     return true;
   }
@@ -222,7 +223,12 @@ bool InterpositionStage::RetSqDropTightenable(Node& n,
   if (returned_beyond && !*returned_beyond) {
     return true;
   }
-  if (!drop_len || !returned_beyond || drop.merge_interposition) {
+  const auto capture_beyond =
+      !drop.air_drop ? std::optional<bool>{true} : RetSqCaptureMateBeyond(n, drop.move, valid_len, session);
+  if (capture_beyond && !*capture_beyond) {
+    return true;
+  }
+  if (!drop_len || !returned_beyond || !capture_beyond || drop.merge_interposition) {
     return false;
   }
   // 空中の合は max(M, A) で判定する(規則4)。玉の隣の升がどれも r(s) <= M なら、その打合は無駄合か M 以下なので
@@ -237,6 +243,32 @@ bool InterpositionStage::RetSqDropTightenable(Node& n,
   };
   drop.retsq_kept_drop = !drop.air_drop || std::all_of(candidates.begin(), candidates.end(), adjacent_within);
   return false;
+}
+
+std::optional<bool> InterpositionStage::RetSqCaptureMateBeyond(Node& n,
+                                                               Move drop,
+                                                               int max_len,
+                                                               PvConstructionSession& session) {
+  std::vector<Move> captures;
+  {
+    const auto drop_scope = n.DoMoveScoped(drop);
+    for (const auto& capture : MoveList<CHECKS_ALL>{n.Pos()}) {
+      // 千日手になる捕獲は、返却則の解(CaptureMateWithin)と同じく詰みに数えない。
+      if (!is_drop(capture.move) && to_sq(capture.move) == to_sq(drop) && n.Pos().legal(capture.move) &&
+          !n.RepetitionStartOrInferiorAfter(capture.move)) {
+        captures.push_back(capture.move);
+      }
+    }
+  }
+  bool undecided = false;
+  for (const Move capture : captures) {
+    const auto len = RetSqShortest(n, {drop, capture}, MateLen{static_cast<std::uint32_t>(max_len)}, session);
+    if (len && *len >= 0) {
+      return false;
+    }
+    undecided = undecided || !len;
+  }
+  return undecided ? std::nullopt : std::optional<bool>{true};
 }
 
 bool InterpositionStage::TightenValidRepliesForRedundancy(Node& n,
@@ -371,7 +403,6 @@ bool InterpositionStage::RevertMergedDropsKeptByRetSq(Node& n,
     candidate.memo_valid_len = MateLen{static_cast<std::uint32_t>(judgment.len)};
     candidate.merge_interposition = false;
     candidate.invalid_interposition = false;
-    candidate.invalid_drop = false;
     candidate.grouped_invalid_drop = false;
     candidate.grouped_proven_new = false;
     candidate.inferred_drop_mate = false;
@@ -394,8 +425,7 @@ bool InterpositionStage::RetSqDropReachesValue(Node& n, Move drop, int and_len, 
   if (session.memo_exact_reads >= PvWorkBudget::Default(PvLimit::kFallbackShortenNodes)) {
     return false;
   }
-  RetSqOracle oracle{
-      core_, kPvStageLimit, memo_exact::Rule::kRetSq, {&session.memo_exact_reads, /*roll_back_nodes=*/true}};
+  RetSqOracle oracle{core_, kPvStageLimit, {&session.memo_exact_reads, /*roll_back_nodes=*/true}};
   const auto drop_scope = n.DoMoveScoped(drop);
   const bool shorter = oracle.Within(n, and_len - 3).IsMate();
   if (!oracle.AllSettled()) {
@@ -456,8 +486,10 @@ std::optional<MateLen> InterpositionStage::ReadReturnedMateAs(
 
   const PieceType dropped_piece = move_dropped_piece(drop);
   std::vector<Move> captures;
-  RetSqOracle oracle{
-      core_, kPvProbeLimit, memo_exact::Rule::kRetSq, {&session.memo_exact_reads, /*roll_back_nodes=*/false}};
+  RetSqOracle oracle{core_, kPvProbeLimit, {&session.memo_exact_reads, /*roll_back_nodes=*/false}};
+  if (returned_mate_depth_limit_) {
+    oracle.Solver().LowerRetSqDepthLimit(*returned_mate_depth_limit_);
+  }
   {
     const auto drop_scope = n.DoMoveScoped<kSkipRepetitionJudge>(drop);
     Bitboard capturers = n.Pos().attackers_to(n.OrColor(), dest);
@@ -494,6 +526,11 @@ std::optional<MateLen> InterpositionStage::ReadReturnedMateAs(
         *selected_capture = captures[i];
         return MateLen{static_cast<std::uint32_t>(level)};
       }
+    }
+    // 打切りのある段は詰まないと読み切れていない。
+    if (oracle.AnyCutOff()) {
+      memo.RecordUndecided(level);
+      return std::nullopt;
     }
     memo.RecordNoMate(level);
   }

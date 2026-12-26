@@ -58,6 +58,10 @@ TEST(PvEnvTest, IsCaptureCompatibleRejectsTraceAndOverridesButNotCapturePath) {
   DiagnosticSettings limited;
   limited.pv_work_limits = "pv_nodes=1";
   EXPECT_FALSE(limited.IsCaptureCompatible());
+  // 根の返却則の読みは、保存の前に終わる。
+  DiagnosticSettings read_limited;
+  read_limited.root_retsq_reads = 20480;
+  EXPECT_TRUE(read_limited.IsCaptureCompatible());
 }
 
 // 廃止したPvParallel用の診断キー（diag_pv_parallel_*）は、旧設定ファイルに残っていても警告なしで無視する。
@@ -67,7 +71,8 @@ TEST(PvEnvTest, JsonKeysPopulateSettings) {
     "diag_pv_disable_fail_safe": true, "diag_pv_disable_proof_cycle_repair": true,
     "diag_pv_capture_user_result": true,
     "diag_pv_work_limits": "pv_nodes=1", "diag_pv_parallel_variant": "v", "diag_pv_parallel_threads": 4,
-    "diag_pv_capture": "/tmp/f.bin", "diag_pv_capture_version": 5, "diag_pv_fixture_pndn_step": 1
+    "diag_pv_capture": "/tmp/f.bin", "diag_pv_capture_version": 5, "diag_pv_fixture_pndn_step": 1,
+    "diag_pv_fixture_spill_flags": "/tmp/f.flags"
   })"};
   EngineOption option{};
   std::vector<std::string> warnings;
@@ -83,6 +88,7 @@ TEST(PvEnvTest, JsonKeysPopulateSettings) {
   EXPECT_EQ(d.pv_capture, "/tmp/f.bin");
   EXPECT_EQ(d.pv_capture_version, "5");
   EXPECT_EQ(d.pv_fixture_pndn_step, "1");
+  EXPECT_EQ(d.pv_fixture_spill_flags, "/tmp/f.flags");
 }
 
 TEST(PvEnvTest, JsonKeysAreReadWithoutAnyGate) {
@@ -162,6 +168,25 @@ TEST(PvEnvTest, PrePvProofFactorDefaultsToZeroAndReadsJson) {
     LoadSearchSettings(file.Path(), option, &warnings);
     EXPECT_EQ(warnings.size(), 1U);
     EXPECT_EQ(option.pre_pv_proof_factor, 4U);
+  }
+}
+
+TEST(PvEnvTest, RootRetSqReadsReadsJsonAndRejectsOverflow) {
+  EngineOption option{};
+  EXPECT_FALSE(option.diag.root_retsq_reads.has_value());
+  {
+    const TempJson file{R"({"diag_root_retsq_reads": 20480})"};
+    std::vector<std::string> warnings;
+    LoadSearchSettings(file.Path(), option, &warnings);
+    EXPECT_TRUE(warnings.empty());
+    EXPECT_EQ(option.diag.root_retsq_reads, 20480U);
+  }
+  {
+    const TempJson file{R"({"diag_root_retsq_reads": 99999999999999999999})"};
+    std::vector<std::string> warnings;
+    LoadSearchSettings(file.Path(), option, &warnings);
+    EXPECT_EQ(warnings.size(), 1U);
+    EXPECT_EQ(option.diag.root_retsq_reads, 20480U);
   }
 }
 

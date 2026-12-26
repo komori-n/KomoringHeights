@@ -28,7 +28,7 @@ class SearchCoordinatorTest : public ::testing::Test {
     // SearchCore は大きいためスタックではなくヒープに置く。
     const auto sub_node =
         std::make_unique<::TestNode>("8k/8p/7G+P/7r1/9/9/9/9/9 b Gr2b2g4s4n4l16p 1", NodeType::kOrNode);
-    const auto sub_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 1, false, false, 1, false);
+    const auto sub_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 1, false, 1, false);
     std::thread sub{[&] { coordinator.SearchSubThread(**sub_node, *sub_core, 1); }};
     tt::SearchResult result{};
     const bool finished =
@@ -51,12 +51,11 @@ class SearchCoordinatorTest : public ::testing::Test {
   RootMoves root_moves_{};
   SearchMonitor monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                          &stop_,
-                         /*tt_capacity=*/1,
                          /*pv_interval_ms=*/1000,
                          /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                          std::numeric_limits<std::uint64_t>::max(),
                          kNumThreads};
-  SearchCore core_{monitor_, tt_, root_moves_, 0, false, false, 1, false};
+  SearchCore core_{monitor_, tt_, root_moves_, 0, false, 1, false};
   ::TestNode n_{"8k/8p/7G+P/7r1/9/9/9/9/9 b Gr2b2g4s4n4l16p 1", NodeType::kOrNode};
 };
 }  // namespace
@@ -73,7 +72,7 @@ TEST_F(SearchCoordinatorTest, DispatchAllWithSubThreadsCompletes) {
   SearchCoordinator coordinator{kNumThreads};
   // SearchCore は大きいためスタックではなくヒープに置く。
   const auto sub_node = std::make_unique<::TestNode>("8k/8p/7G+P/7r1/9/9/9/9/9 b Gr2b2g4s4n4l16p 1", NodeType::kOrNode);
-  const auto sub_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 1, false, false, 1, false);
+  const auto sub_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 1, false, 1, false);
   std::thread sub{[&] { coordinator.SearchSubThread(**sub_node, *sub_core, 1); }};
   const bool finished = ParallelExecute(std::chrono::seconds{10}, [&] { coordinator.DispatchAll(*n_, core_, {}); });
   coordinator.Stop();
@@ -89,7 +88,7 @@ TEST_F(SearchCoordinatorTest, DispatchAllWithSubThreadsCompletes) {
 TEST_F(SearchCoordinatorTest, StopWhileSubThreadIdleThenDispatchAllCompletes) {
   SearchCoordinator coordinator{kNumThreads};
   const auto sub_node = std::make_unique<::TestNode>("8k/8p/7G+P/7r1/9/9/9/9/9 b Gr2b2g4s4n4l16p 1", NodeType::kOrNode);
-  const auto sub_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 1, false, false, 1, false);
+  const auto sub_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 1, false, 1, false);
   std::atomic_bool sub_returned{false};
   std::thread sub{[&] {
     coordinator.SearchSubThread(**sub_node, *sub_core, 1);
@@ -122,7 +121,7 @@ TEST_F(SearchCoordinatorTest, DispatchAllMarksConcurrentPhaseUntilJoin) {
   SearchCoordinator coordinator{kNumThreads};
   coordinator.SetConcurrentPhase(&monitor_.GetConcurrentPhase());
   const auto sub_node = std::make_unique<::TestNode>("8k/8p/7G+P/7r1/9/9/9/9/9 b Gr2b2g4s4n4l16p 1", NodeType::kOrNode);
-  const auto sub_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 1, false, false, 1, false);
+  const auto sub_core = std::make_unique<SearchCore>(monitor_, tt_, root_moves_, 1, false, 1, false);
 
   // DispatchAll より先に enqueue した probe を sub thread が先に実行する。DispatchAll が区間へ入るまで待つので、
   // 区間内で実行されたことを確認できる。NDEBUG では IsActive() が常に false のため、観測は debug build だけで行う。

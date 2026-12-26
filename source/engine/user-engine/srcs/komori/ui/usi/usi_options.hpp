@@ -56,14 +56,11 @@ class DefaultOrderedMap {
   const K default_key_;  // NOLINT(cppcoreguidelines-avoid-const-or-ref-data-members)
 };
 
-extern const DefaultOrderedMap<std::string, ScoreCalculationMethod> score_calculation_option;
 /// `PvMode` の値が決める最終手順構築の設定
 struct PvModeChoice {
   bool final_construction;
   bool validation;
 };
-
-extern const DefaultOrderedMap<std::string, PvModeChoice> pv_mode_option;
 
 }  // namespace detail
 

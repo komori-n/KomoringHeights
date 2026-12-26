@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">KomoringHeights</string>
+    <string name="info">This app is a tsume-shogi (mate) engine for ShogiDroid2. Open the engine selection screen in ShogiDroid2 and press the copy button next to KomoringHeights.\n\nhttps://github.com/komori-n/KomoringHeights</string>
+    <string name="license">This app is free software licensed under the GNU General Public License version 3 (GPLv3). It comes with no warranty. The full license text is shown below.\n\nSource code: https://github.com/komori-n/KomoringHeights/tree/kh-v%1$s</string>
+</resources>

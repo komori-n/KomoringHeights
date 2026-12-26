@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from job_limit import cap_jobs
 from tooling_paths import REPO_ROOT, TOOL_SCRIPT_DIR
 from usi_process import HelpFormatter
 
@@ -522,7 +523,7 @@ def main() -> int:
     )
     parser.add_argument("--target-cpu", default="AVX2")
     parser.add_argument("--compiler", default="clang++")
-    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("--jobs", type=int, default=cap_jobs(os.cpu_count() or 1))
     parser.add_argument(
         "--force",
         action="store_true",

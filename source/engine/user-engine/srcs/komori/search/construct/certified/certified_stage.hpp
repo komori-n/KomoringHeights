@@ -90,10 +90,6 @@ class CertifiedStage {
                               CertifiedRepairProbe& probe,
                               std::unique_ptr<PvCorePort>& local_core);
   // 専有TTの圧力停止を確認し、停止していればprobeへ理由と復元状態を記録してtrueを返す。
-  bool ProbePrivatePressureStopped(Node& n,
-                                   const CertifiedRepairProbeContext& ctx,
-                                   const PvCorePort& local_core,
-                                   CertifiedRepairProbe& probe);
   std::uint64_t ProbeCountedNodes(const CertifiedRepairProbeContext& ctx) const;
   TimePoint ProbeElapsed(const CertifiedRepairProbeContext& ctx) const;
   // ProbeCertifiedRepair の途中。親が保持する完成owner/子の完成Hと全AND応手を比較する。

@@ -18,11 +18,16 @@ Nearly everything else under `source/` comes from YaneuraOu (see "Licenses" for 
 
 ## How to Use
 
-Download the zip that matches your environment from [Releases](https://github.com/komori-n/KomoringHeights/releases).
+Download the file that matches your environment from [Releases](https://github.com/komori-n/KomoringHeights/releases).
 
-Register the extracted executable as an engine in your GUI.
+Extract the zip and register the executable as an engine in your GUI.
 The engine supports the USI protocol, so it works with USI-compatible GUIs such as [Shogidokoro](http://shogidokoro.starfree.jp/), [ShogiGUI](http://shogigui.siganus.com/),
 [Electron Shogi](https://sunfish-shogi.github.io/electron-shogi/), and [ShogiDroid](http://shogidroid.siganus.com/).
+
+On Android, the file depends on the app you use:
+
+- ShogiDroid2: install `KomoringHeights-<version>-shogidroid2.apk`, then press the copy button next to KomoringHeights on the engine selection screen in ShogiDroid2.
+- ShogiDroid (original): extract `KomoringHeights-<version>-android-arm64-v8a.zip` and register the executable inside. It does not work with ShogiDroid2.
 
 It supports both the USI analysis command (`go ...`) and the tsume-shogi solving command (`go mate ...`).
 Use whichever suits your GUI software.

@@ -36,12 +36,11 @@ class SharedTaskQueueTest : public ::testing::Test {
   RootMoves root_moves_{};
   SearchMonitor monitor_{Span<std::atomic_uint64_t*>{node_counters_},
                          &stop_,
-                         /*tt_capacity=*/1,
                          /*pv_interval_ms=*/1000,
                          /*time_limit_ms=*/std::numeric_limits<TimePoint>::max(),
                          std::numeric_limits<std::uint64_t>::max(),
                          /*num_threads=*/1};
-  SearchCore core_{monitor_, tt_, root_moves_, 0, false, false, 1, false};
+  SearchCore core_{monitor_, tt_, root_moves_, 0, false, 1, false};
   ::TestNode n_{"8k/8p/7G+P/7r1/9/9/9/9/9 b Gr2b2g4s4n4l16p 1", NodeType::kOrNode};
 };
 }  // namespace

@@ -1,7 +1,6 @@
 <!-- markdownlint-disable -->
 
-つよつよAIエージェント連合 (claude, gemini, codex) の手を借りて PV 探索まわりを全面的に作り直したリリース候補バージョンです。
-正式リリースではないため、若干のバグや不安定さが残っている可能性があります。
+つよつよAIエージェント連合 (claude, gemini, codex) の手を借りて、PV 探索まわりを全面的に作り直しました。
 
 ## 変更点
 
@@ -9,9 +8,7 @@
 
 - 詰み探索のアルゴリズムを df-pn+ から df-wpn (weak proof number) に変更しました
 - それに伴い、詰み探索全体のデータ構造やロジックが以前よりシンプルになりました
-- マルチスレッド探索向けに、ロックなしの読み取りと、書き込み前のロックなしヘッダ確認を導入しました
-- マルチスレッド探索で、他スレッドが探索中の局面をやんわりと避けるようにしました
-- 高速1手詰ルーチンを高速化しました
+- 置換表を作り直し、`USI_Hash` のメモリをほぼ使い切れるようになりました
 - その他、探索速度を向上させる軽微な修正が多数入りました
 
 ### 手順構築
@@ -23,12 +20,14 @@
 
 ### リリース物
 
-- WebAssembly 版を実験的な release 成果物に追加しました
+- 実験的なリリース物を2つ追加しました
+  - WebAssembly 版: 将棋 GUI [ShogiHome](https://github.com/sunfish-shogi/shogihome) の [WebAssembly エンジンの仕様](https://github.com/sunfish-shogi/shogihome/blob/main/specs/wasm-engine-abi.md)（`shogihome-wasm-engine/1`）に合わせたエンジンです
+  - ShogiDroid2 版: Android の将棋アプリ ShogiDroid2 にエンジンを追加するための APK です
 - 配布エンジンの CPU アーキテクチャの選択肢を減らしました
   - Windows: `AVX2`、`SSE42`
   - Mac: `M1`、`M2`、`AVX2`（Intel）
   - Linux: `AVX2`、`SSE42`、`ARM64`
-  - Android: `arm64-v8a`
+  - Android: `arm64-v8a`（ShogiDroid 初代向け）
 - PGO (Profile-Guided Optimization) 適用済みエンジンを配布するようになりました
 - banner 画像（`banner.png`）および icon 画像（`KomoringHeights.ico`）を各配布物に同梱するようになりました
 

@@ -27,16 +27,22 @@ import subprocess
 import sys
 from pathlib import Path
 
+from job_limit import cap_jobs
+
 REPO_ROOT = Path(__file__).resolve().parents[4]
 PGO_ROOT = REPO_ROOT / "obj" / "pgo"
-PGO_ENGINE = REPO_ROOT / "source" / ("kh-usi-engine-pgo.exe" if sys.platform == "win32" else "kh-usi-engine-pgo")
+PGO_ENGINE = (
+    REPO_ROOT
+    / "source"
+    / ("kh-usi-engine-pgo.exe" if sys.platform in ("win32", "cygwin", "msys") else "kh-usi-engine-pgo")
+)
 
 # profile 用の代表局面（USI の sfen）。nps の評価局面（measure_pgo_nps.py の CASES）とは重ねない。
 TRAINING_SFENS = (
     "p3l3+P/1s1l2p2/5+P3/gp3NPpp/+R1S2+bLg1/1+pkN3G1/3p1P3/2N1S2R1/N4+p2B b S3Pgl3p 1",
     "g3p3+r/3lPG3/1s4ppp/1l1B4P/L2b1kPl1/3+p3+R+p/3+p2+s1S/+NP+p1gS3/1g+p2P3 b 4P3n 1",
     "1pg2p1l1/3gG1n2/6S2/1Sbp5/2p2s2L/1l2P1+p2/LR4+R2/k6P1/2+p+s1G1+p1 b B6P3n3p 1",
-    "P+b1+P3+L/3s3b1/p1gPpp3/N3g1lP1/2+r1S1k1P/9/2+p1+R2p1/9/9 b 2SN3P2g2n2l5p 1",
+    "1+P+b1+P3+L/3s3b1/p1gPpp3/N3g1lP1/2+r1S1k1P/9/2+p1+R2p1/9/9 b 2SN3P2g2n2l5p 1",
     "2+r1l2lk/4p1+bp1/9/9/1ln1+p1n2/p2s1s1ng/9/4s4/2+p4+p1 b RBGSNP2gl11p 1",
 )
 
@@ -133,7 +139,7 @@ def find_profdata(make_args: list[str]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("--jobs", type=int, default=cap_jobs(os.cpu_count() or 1))
     parser.add_argument("--nodes", type=int, default=2_000_000, help="局面ごとの NodesLimit (default: 2000000)")
     parser.add_argument("--hash", type=int, default=256, help="profile 取得時の USI_Hash [MB] (default: 256)")
     parser.add_argument("--root", type=Path, default=PGO_ROOT, help="作業ディレクトリ (default: obj/pgo)")

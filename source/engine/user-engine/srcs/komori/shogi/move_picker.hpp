@@ -122,7 +122,7 @@ class MovePicker {
   /// `n` の手の一覧から左右対称な手の片側を除くことがあるか。
   static bool MayRemoveMirrorDuplicates(const Node& n) {
     return n.Pos().pieces().pop_count() <= detail::kSymmetryPruningMaxPieces &&
-           n.GetDepth() <= detail::kSymmetryPruningMaxDepth;
+           n.GetDepth() <= detail::kSymmetryPruningMaxDepth && !n.KeepsRootMirrorMoves();
   }
 
   std::uint32_t size() const { return size_; }

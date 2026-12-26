@@ -1,20 +1,66 @@
 #include "komori/search/pv/memo_line.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <type_traits>
 
 #include <gtest/gtest.h>
 
+#include "komori/shogi/hands.hpp"
+#include "komori/shogi/move_picker.hpp"
 #include "test_lib.hpp"
 
 namespace komori::search {
 namespace {
 
 using memo_exact::ExactSolver;
+using memo_exact::RetSqDfpn;
 
 constexpr std::uint64_t kBudget = 1'000'000;
+constexpr auto kNoDeadline = ExactSolver::Clock::time_point::max();
 
-// 手順をたどり、攻方の手がすべて王手で、終端の玉方に合法手が無いか。
-bool IsCheckmateLine(Node& n, const MovesFromRoot& line) {
+template <typename Solver>
+Solver MakeSolver() {
+  if constexpr (std::is_same_v<Solver, ExactSolver>) {
+    return Solver{kBudget, kNoDeadline};
+  } else {
+    return Solver{};
+  }
+}
+
+/// 最短の手数。`cap` 手以内に詰まなければ -1。
+int Shortest(ExactSolver& solver, Node& n, int cap) {
+  return solver.Shortest(n, cap);
+}
+int Shortest(RetSqDfpn& solver, Node& n, int cap) {
+  solver.ResetBudget(kBudget, kNoDeadline);
+  RetSqDfpn::LengthRange range;
+  range.yes = cap + 2;
+  solver.Settle(n, range, RetSqDfpn::Order::kShortestFirst);
+  return range.yes <= cap ? range.yes : -1;
+}
+
+/// 手順の取り出しに使える探索器のどちらでも、同じ性質を確かめる。
+template <typename Solver>
+class MemoLineTest : public testing::Test {
+ protected:
+  Solver solver_{MakeSolver<Solver>()};
+};
+
+struct SolverName {
+  template <typename Solver>
+  static std::string GetName(int /*index*/) {
+    return std::is_same_v<Solver, ExactSolver> ? "Dfs" : "Dfpn";
+  }
+};
+using Solvers = testing::Types<ExactSolver, RetSqDfpn>;
+TYPED_TEST_SUITE(MemoLineTest, Solvers, SolverName);
+
+// 手順をたどり、攻方の手がすべて王手で、終端の玉方に無駄合しか無いか。
+bool IsMateLine(Node& n, const MovesFromRoot& line) {
   std::size_t played = 0;
   bool checks = true;
   for (const Move move : line) {
@@ -30,79 +76,127 @@ bool IsCheckmateLine(Node& n, const MovesFromRoot& line) {
       break;
     }
   }
-  const bool mated =
-      checks && n.GetNodeType() == NodeType::kAndNode && n.Pos().in_check() && MoveList<LEGAL_ALL>(n.Pos()).size() == 0;
+  const bool mated = checks && n.GetNodeType() == NodeType::kAndNode && n.Pos().in_check() &&
+                     MakeSolver<ExactSolver>().Within(n, 0).ok;
   for (; played > 0; --played) {
     n.UndoMove();
   }
   return mated;
 }
 
+// 手順の終端で余る攻方の持駒の数。
+int UnusedAfter(Node& n, const MovesFromRoot& line) {
+  for (const Move move : line) {
+    n.DoMove(move);
+  }
+  const int unused = static_cast<int>(Count(n.OrHand()));
+  for (std::size_t i = 0; i < line.size(); ++i) {
+    n.UndoMove();
+  }
+  return unused;
+}
+
 // v6 unsound rank 2861。返却則の最短 15 手を読み切った探索器から、同じ手数の詰み手順を取り出す。
-TEST(MemoLineTest, ExtractsRetSqShortestLineFromSolvedSolver) {
-  ::TestNode n{"9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1", NodeType::kOrNode};
-  ExactSolver solver{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
-  const int len = solver.Shortest(*n, 19);
-  ASSERT_EQ(len, 15);
+constexpr const char* kMateIn15 = "9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1";
+
+TYPED_TEST(MemoLineTest, ExtractsShortestLineFromSolvedSolver) {
+  auto& solver = this->solver_;
+  ::TestNode n{kMateIn15, NodeType::kOrNode};
+  ASSERT_EQ(Shortest(solver, *n, 19), 15);
 
   const auto depth = n->GetDepth();
-  const auto line = memo_exact::ExtractRetSqShortestLine(solver, *n, len, kBudget);
+  const auto line = memo_exact::ExtractRetSqShortestLine(solver, *n, 15, kBudget, kNoDeadline);
   ASSERT_TRUE(line.has_value());
   EXPECT_EQ(line->size(), 15U);
-  EXPECT_TRUE(IsCheckmateLine(*n, *line));
+  EXPECT_TRUE(IsMateLine(*n, *line));
   EXPECT_EQ(n->GetDepth(), depth);
 }
 
-TEST(MemoLineTest, ReturnsNulloptWhenBudgetRunsOut) {
-  ::TestNode n{"9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1", NodeType::kOrNode};
-  ExactSolver solver{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
-  ASSERT_EQ(solver.Shortest(*n, 19), 15);
+TYPED_TEST(MemoLineTest, ReturnsNulloptWhenBudgetRunsOut) {
+  auto& solver = this->solver_;
+  ::TestNode n{kMateIn15, NodeType::kOrNode};
+  ASSERT_EQ(Shortest(solver, *n, 19), 15);
 
   // 読み切った表があっても、玉方の応手を選び直す局面で 1 読みの上限は尽きる。
   const auto depth = n->GetDepth();
-  EXPECT_FALSE(memo_exact::ExtractRetSqShortestLine(solver, *n, 15, 1).has_value());
+  EXPECT_FALSE(memo_exact::ExtractRetSqShortestLine(solver, *n, 15, 1, kNoDeadline).has_value());
   EXPECT_EQ(n->GetDepth(), depth);
 }
 
-// 根の手の子だけを読んで手順を取り出す。v6 unsound rank 2861 の最短15手の初手から、子の14手を読む。
-TEST(MemoLineTest, ExtractsRetSqLineThroughRootMoveByReadingChildOnly) {
-  const char* sfen = "9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1";
-  ::TestNode root{sfen, NodeType::kOrNode};
-  ExactSolver full{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
-  ASSERT_EQ(full.Shortest(*root, 19), 15);
-  const auto expected = memo_exact::ExtractRetSqShortestLine(full, *root, 15, kBudget);
-  ASSERT_TRUE(expected.has_value());
-
-  ::TestNode n{sfen, NodeType::kOrNode};
-  ExactSolver solver{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
-  const auto line = memo_exact::ExtractRetSqLineThroughMove(solver, *n, (*expected)[0], 15, kBudget);
-  ASSERT_TRUE(line.has_value());
-  EXPECT_EQ(line->size(), 15U);
-  EXPECT_EQ((*line)[0], (*expected)[0]);
-  EXPECT_TRUE(IsCheckmateLine(*n, *line));
-}
-
-// 子の最短手数が根の手数 - 1 に一致しない手(より長い詰み)や、読みが尽きたときは手順を返さず、従来の構築へ進む。
-TEST(MemoLineTest, ThroughRootMoveReturnsNulloptWhenChildIsLongerOrBudgetRunsOut) {
-  const char* sfen = "9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1";
-  ::TestNode root{sfen, NodeType::kOrNode};
-  ExactSolver full{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
-  ASSERT_EQ(full.Shortest(*root, 19), 15);
-  const auto expected = memo_exact::ExtractRetSqShortestLine(full, *root, 15, kBudget);
-  ASSERT_TRUE(expected.has_value());
-
-  ::TestNode n{sfen, NodeType::kOrNode};
+TYPED_TEST(MemoLineTest, StopsExtractionAtDeadline) {
+  auto& solver = this->solver_;
+  ::TestNode n{kMateIn15, NodeType::kOrNode};
   const auto depth = n->GetDepth();
-  {
-    // 13手以内の詰みは無いので、根の手数を13とすると子の13手以内は読み切れても一致しない。
-    ExactSolver solver{kBudget, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
-    EXPECT_FALSE(memo_exact::ExtractRetSqLineThroughMove(solver, *n, (*expected)[0], 13, kBudget).has_value());
-  }
-  {
-    ExactSolver solver{1, ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
-    EXPECT_FALSE(memo_exact::ExtractRetSqLineThroughMove(solver, *n, (*expected)[0], 15, kBudget).has_value());
-  }
+  // 探索器は時計を数千読みごとに見るので、まだ読んでいない根から取り出す。
+  EXPECT_FALSE(
+      memo_exact::ExtractRetSqShortestLine(solver, *n, 15, kBudget, ExactSolver::Clock::time_point{}).has_value());
+  EXPECT_TRUE(solver.Exhausted());
+  EXPECT_LT(solver.TotalReads(), 5000U);
   EXPECT_EQ(n->GetDepth(), depth);
+
+  EXPECT_TRUE(memo_exact::ExtractRetSqShortestLine(solver, *n, 15, kBudget, kNoDeadline).has_value());
+}
+
+// v6 default の11手詰。5h6i 7g6h で銀を取ると1枚余る。玉方が最後に 5h5g と逃げる手順は、同じ手数で余らない。
+TYPED_TEST(MemoLineTest, FindsZeroUnusedLineOfSameLength) {
+  auto& solver = this->solver_;
+  ::TestNode n{"9/9/9/9/9/9/2+B6/3s2+P2/1g2k1S2 b RSrb3gs4n4l17p 1", NodeType::kOrNode};
+  ASSERT_EQ(Shortest(solver, *n, 11), 11);
+  const auto depth = n->GetDepth();
+  const auto line = memo_exact::FindRetSqZeroUnusedLine(solver, *n, 11, kBudget, kNoDeadline);
+  ASSERT_TRUE(line.has_value());
+  EXPECT_EQ(line->size(), 11U);
+  EXPECT_TRUE(IsMateLine(*n, *line));
+  EXPECT_EQ(UnusedAfter(*n, *line), 0);
+
+  EXPECT_FALSE(memo_exact::FindRetSqZeroUnusedLine(solver, *n, 11, 1, kNoDeadline).has_value());
+  EXPECT_TRUE(solver.Exhausted());
+  EXPECT_EQ(n->GetDepth(), depth);
+}
+
+// 5手詰。初手 1i2h からは必ず駒が余り、余らない手順は P*1h から始まる。
+TYPED_TEST(MemoLineTest, FindsZeroUnusedLineThroughOtherRootMove) {
+  auto& solver = this->solver_;
+  ::TestNode n{"9/9/9/9/5R3/9/8k/9/6S1B b BGPr3g3s4n4l17p 1", NodeType::kOrNode};
+  ASSERT_EQ(Shortest(solver, *n, 5), 5);
+  const auto line = memo_exact::FindRetSqZeroUnusedLine(solver, *n, 5, kBudget, kNoDeadline);
+  ASSERT_TRUE(line.has_value());
+  EXPECT_EQ((*line)[0], make_move_drop(PAWN, SQ_18, BLACK));
+  EXPECT_TRUE(IsMateLine(*n, *line));
+  EXPECT_EQ(UnusedAfter(*n, *line), 0);
+}
+
+// v6 unsound の7手詰。最短手順はどれも駒が余るので、読み切っても手順を返さない。
+TYPED_TEST(MemoLineTest, ReturnsNulloptWhenEveryShortestLineKeepsHand) {
+  auto& solver = this->solver_;
+  ::TestNode n{"2S1k4/1Rg2p3/3s1P3/4+BB3/9/9/9/9/9 b r3g2s4n4l16p 1", NodeType::kOrNode};
+  ASSERT_EQ(Shortest(solver, *n, 7), 7);
+  EXPECT_FALSE(memo_exact::FindRetSqZeroUnusedLine(solver, *n, 7, kBudget, kNoDeadline).has_value());
+  EXPECT_TRUE(solver.Settled());
+}
+
+// 左右対称な根では、根の手の一覧(MovePicker)が対称な応手の片側を除く。一覧に無い応手から始まる手順は採れない。
+TYPED_TEST(MemoLineTest, ZeroUnusedLineStartsWithListedReplyAtSymmetricRoot) {
+  auto& solver = this->solver_;
+  ::TestNode n{"9/4k4/3G1G3/+B3R3+B/9/1L5L1/9/4n4/9 w 2Gr4s3n2l18p 1", NodeType::kAndNode};
+  ASSERT_EQ(Shortest(solver, *n, 4), 4);
+  const auto line = memo_exact::FindRetSqZeroUnusedLine(solver, *n, 4, kBudget, kNoDeadline);
+  ASSERT_TRUE(line.has_value());
+  EXPECT_TRUE(IsMateLine(*n, *line));
+  EXPECT_EQ(UnusedAfter(*n, *line), 0);
+  const MovePicker listed{*n};
+  EXPECT_TRUE(std::any_of(listed.begin(), listed.end(), [&](const ExtMove& m) { return m.move == (*line)[0]; }));
+}
+
+// 取り出しで足した経路の局面を残すと、経路に依る詰みの記録を使えず、同じ問いを読み直す。
+TEST(MemoLineDfsTest, ExtractionLeavesNoPathInSolver) {
+  auto solver = MakeSolver<ExactSolver>();
+  ::TestNode n{kMateIn15, NodeType::kOrNode};
+  ASSERT_EQ(solver.Shortest(*n, 15), 15);
+  ASSERT_TRUE(memo_exact::ExtractRetSqShortestLine(solver, *n, 15, kBudget, kNoDeadline).has_value());
+  const auto reads = solver.TotalReads();
+  EXPECT_TRUE(solver.Within(*n, 15).ok);
+  EXPECT_EQ(solver.TotalReads(), reads + 1);
 }
 
 }  // namespace

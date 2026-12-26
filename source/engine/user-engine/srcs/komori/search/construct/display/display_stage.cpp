@@ -214,7 +214,7 @@ bool DisplayStage::FinalizeRestoringDisplay(bool final_restoring_loop_display,
         << last_successful_pv->size() << " unused=" << static_cast<unsigned>(actual_previous_unused);
   }
   // 通常callerはDispatchAllの合流後。以降のreader/Verifier/validatorはTTへ書かない。
-  // cacheはこのpass内だけで破棄し、通常refinement/次のjob/Store/GCを越えて保持しない。
+  // cacheはこのpass内だけで破棄し、通常refinement/次のjob/Storeを越えて保持しない。
   PvRestoringGuideMemo guide_memo{core_.Tt()};
   if (!guide_memo.Ready()) {
     return false;

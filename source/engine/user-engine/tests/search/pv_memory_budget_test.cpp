@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -35,22 +36,6 @@ TEST(PvMemoryBudgetTest, SharedOwnersCopiesAndFinalReleaseUseCurrentStorage) {
   copy.reset();
   EXPECT_EQ(budget->Used(), 0U);  // 失敗した試行や既解放分をliveへ累積しない。
   EXPECT_EQ(budget->Peak(), 400U);
-}
-
-TEST(PvMemoryBudgetTest, ConcurrentReservationSharesTheLimitWithoutTouchingHitOrPeak) {
-  PvMemoryBudget budget{500};
-  ASSERT_TRUE(budget.ReserveConcurrent(300));
-  EXPECT_FALSE(budget.ReserveConcurrent(201));
-  EXPECT_FALSE(budget.Hit());
-  EXPECT_EQ(budget.Peak(), 0U);
-
-  // PV thread は別 thread の予約を除いた残りだけを使える。
-  EXPECT_TRUE(budget.Reserve(200));
-  EXPECT_FALSE(budget.Reserve(1));
-  EXPECT_TRUE(budget.Hit());
-  budget.Release(300);
-  budget.Release(200);
-  EXPECT_EQ(budget.Used(), 0U);
 }
 
 TEST(PvMemoryBudgetTest, OtherThreadFinalReleaseReturnsTheAtomicPayloadCharge) {

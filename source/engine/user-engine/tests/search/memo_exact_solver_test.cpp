@@ -13,7 +13,7 @@ namespace {
 
 TEST(MemoExactSolverTest, ReportsProgressOncePerRead) {
   ::TestNode n{"8k/4R1g2/7L1/7N1/9/9/9/9/K8 b - 1", NodeType::kOrNode};
-  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   std::uint64_t calls = 0;
   solver.SetProgress([&calls] { ++calls; });
   const int len = solver.Shortest(*n, 5);
@@ -28,8 +28,7 @@ TEST(MemoExactSolverTest, ReportsProgressWhileReleasingTables) {
   std::uint64_t calls = 0;
   std::uint64_t reads = 0;
   {
-    memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max(),
-                                   memo_exact::Rule::kRetSq};
+    memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
     solver.SetProgress([&calls] { ++calls; });
     solver.Shortest(*n, 5);
     reads = solver.TotalReads();
@@ -39,45 +38,29 @@ TEST(MemoExactSolverTest, ReportsProgressWhileReleasingTables) {
 
 TEST(MemoExactSolverTest, StopsAtTableByteLimit) {
   ::TestNode n{"8k/4R1g2/7L1/7N1/9/9/9/9/K8 b - 1", NodeType::kOrNode};
-  memo_exact::ExactSolver unlimited{1000000, memo_exact::ExactSolver::Clock::time_point::max(),
-                                    memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver unlimited{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   const int len = unlimited.Shortest(*n, 5);
   ASSERT_GE(len, 0);
   ASSERT_FALSE(unlimited.Exhausted());
   EXPECT_GT(unlimited.TableBytes(), 0U);
 
   // 表の領域は 1 読み目と 256 読みごとに見るので、上限が低ければ最初の読みで打ち切る。
-  memo_exact::ExactSolver limited{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver limited{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   limited.SetTableByteLimit(1);
   limited.Shortest(*n, 5);
   EXPECT_EQ(limited.TotalReads(), 1U);
   EXPECT_TRUE(limited.Exhausted());
 
   // 上限が十分に高ければ打ち切らず、同じ手数を返す。
-  memo_exact::ExactSolver roomy{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver roomy{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   roomy.SetTableByteLimit(unlimited.TableBytes() * 2);
   EXPECT_EQ(roomy.Shortest(*n, 5), len);
   EXPECT_FALSE(roomy.Exhausted());
 }
 
-// S*2c 2e2c の後は T(P)=T(P返却)=6 > L(d)-2=4。旧メモ定義は T(P) を L(d)-2 手までしか探さないので 6 手になる。
-TEST(MemoExactSolverTest, MemoRuleSearchesCaptureMateOnlyUpToDropLengthMinusTwo) {
-  ::TestNode n{"7k1/9/9/6R2/5LRL1/9/9/9/9 w SSsb 1", NodeType::kAndNode};
-  memo_exact::ExactSolver memo{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kMemo};
-  EXPECT_EQ(memo.Shortest(*n, 15), 6);
-}
-
-// short1000 rank 550 の 7e1e の後。P*1h は無効合で L=8、R*1h は有効合で L=6。旧メモ定義は P*1h を無駄合として
-// 6 を返す。
-TEST(MemoExactSolverTest, MemoRuleTreatsInvalidDropAsFutile) {
-  ::TestNode n{"9/9/9/9/8+R/3+B2+B2/6+N+N1/9/8k w r4g4s2n4l18p 2", NodeType::kAndNode};
-  memo_exact::ExactSolver memo{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kMemo};
-  EXPECT_EQ(memo.Shortest(*n, 15), 6);
-}
-
 TEST(MemoExactSolverTest, MovesWithinListsEveryRootMoveThatMatesWithinCap) {
   ::TestNode n{"8k/4R1g2/7L1/7N1/9/9/9/9/K8 b - 1", NodeType::kOrNode};
-  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   const int len = solver.Shortest(*n, 5);
   ASSERT_GT(len, 0);
   const Move best = solver.Within(*n, len).best;
@@ -86,7 +69,7 @@ TEST(MemoExactSolverTest, MovesWithinListsEveryRootMoveThatMatesWithinCap) {
   EXPECT_NE(std::find(found.begin(), found.end(), best), found.end());
 
   for (const Move m : memo_exact::LegalMovesOrdered(*n)) {
-    memo_exact::ExactSolver fresh{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+    memo_exact::ExactSolver fresh{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
     fresh.Shortest(*n, len);
     const auto scope = n->DoMoveScoped(m);
     const bool mates = fresh.Within(*n, len - 1).ok;
@@ -98,7 +81,7 @@ TEST(MemoExactSolverTest, MovesWithinListsEveryRootMoveThatMatesWithinCap) {
 // 長くかかるので、返却則では B*1c を残して 6 手になる。
 TEST(MemoExactSolverTest, RetSqKeepsDropWhoseReturnedPositionIsLonger) {
   ::TestNode n{"8+R/7G1/4+B4/8k/9/6R2/9/9/9 w Sb3g3s4n4l18p 2", NodeType::kAndNode};
-  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   EXPECT_EQ(solver.Shortest(*n, 9), 6);
   EXPECT_FALSE(solver.Exhausted());
   EXPECT_EQ(solver.Cutoffs(), 0U);
@@ -108,7 +91,7 @@ TEST(MemoExactSolverTest, RetSqKeepsDropWhoseReturnedPositionIsLonger) {
 // して読み切り、5 手を返す。
 TEST(MemoExactSolverTest, RetSqTreatsReturnedPositionCycleAsNoMate) {
   ::TestNode n{"9/9/6R2/9/9/9/9/9/5+RB1k b b4g4s4n4l18p 1", NodeType::kOrNode};
-  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   EXPECT_EQ(solver.Shortest(*n, 9), 5);
   EXPECT_FALSE(solver.Exhausted());
   EXPECT_EQ(solver.Cutoffs(), 0U);
@@ -118,7 +101,7 @@ TEST(MemoExactSolverTest, RetSqTreatsReturnedPositionCycleAsNoMate) {
 // 超える(約 117 万読み)。子を読まなければ約 75 万読みで読み切る。
 TEST(MemoExactSolverTest, RetSqRootReadSkipsChildOfCapZeroNonDropReply) {
   ::TestNode n{"9/9/9/9/9/8R/3Rg4/5k3/5N1G1 b G2bg4s3n4l18p 1", NodeType::kOrNode};
-  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   EXPECT_EQ(solver.Shortest(*n, 19), 15);
   EXPECT_FALSE(solver.Exhausted());
   EXPECT_EQ(solver.Cutoffs(), 0U);
@@ -128,19 +111,39 @@ TEST(MemoExactSolverTest, RetSqRootReadSkipsChildOfCapZeroNonDropReply) {
 // 100 万読みを超える(約 134 万読み)。合以外の応手がある子を読まなければ約 30 万読みで読み切る。
 TEST(MemoExactSolverTest, RetSqRootReadSkipsCapZeroChildrenOfCapOneAttack) {
   ::TestNode n{"9/9/9/9/2+N+N5/3gkg3/4gR3/5B3/6+R2 b bg4s2n4l18p 1", NodeType::kOrNode};
-  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   EXPECT_EQ(solver.Shortest(*n, 15), 13);
   EXPECT_FALSE(solver.Exhausted());
   EXPECT_EQ(solver.Cutoffs(), 0U);
 }
 
 // v6 unsound rank 3236。玉方の局面の値を cap 以下かで問うとき、合の L を cap + 2 まで読むと、合を取った後の返却局面が
-// 同じ cap で現れ、攻方が歩を増やしながら入れ子が上限を超える。800 万読みでも尽きたが、空中の合のほかを cap
-// までで打ち切れば約 19 万読みで 13 手を読み切る。
+// 同じ cap で現れ、攻方が歩を増やしながら入れ子が上限を超える。800 万読みでも尽きたが、cap までで打ち切れば
+// 約 19 万読みで 13 手を読み切る。
 TEST(MemoExactSolverTest, RetSqRootReadStopsGroundReplyAtCap) {
   ::TestNode n{"9/9/9/3R5/6+N2/5B3/3B1k3/4+s1N2/3R5 b 4g3s2n4l18p 1", NodeType::kOrNode};
-  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max(), memo_exact::Rule::kRetSq};
+  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
   EXPECT_EQ(solver.Shortest(*n, 29), 13);
+  EXPECT_FALSE(solver.Exhausted());
+  EXPECT_EQ(solver.Cutoffs(), 0U);
+}
+
+// v6 unsound rank 1194。玉方の局面の値を cap 以下かで問うとき、答えを変えない空中の合の捕獲の問いまで読むと、
+// 1 回で 1 億読みを超える。答えが決まった時点で問いをやめれば約 25 万読みで 13 手を読み切る。
+TEST(MemoExactSolverTest, RetSqRootReadSkipsCaptureQuestionThatCannotChangeAnswer) {
+  ::TestNode n{"9/9/4B2+N1/6ng1/7k1/9/8g/5+R3/8L b rb2g4s2n3l18p 1", NodeType::kOrNode};
+  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
+  EXPECT_EQ(solver.Shortest(*n, 17), 13);
+  EXPECT_FALSE(solver.Exhausted());
+  EXPECT_EQ(solver.Cutoffs(), 0U);
+}
+
+// v6 unsound rank 4834。空中の合の捕獲の問いより先に L == cap + 2 を証明すると、11 手の詰みを見つける前に 100 万読みを
+// 超える(約 728 万読み)。捕獲の問いを先に読めば約 12 万読みで読み切る。
+TEST(MemoExactSolverTest, RetSqRootReadAsksCaptureMateBeforeProvingAirDropLength) {
+  ::TestNode n{"9/5G3/+R5Bgk/8g/8S/9/6N2/9/9 b rbg3s3n4l18p 1", NodeType::kOrNode};
+  memo_exact::ExactSolver solver{1000000, memo_exact::ExactSolver::Clock::time_point::max()};
+  EXPECT_EQ(solver.Shortest(*n, 13), 11);
   EXPECT_FALSE(solver.Exhausted());
   EXPECT_EQ(solver.Cutoffs(), 0U);
 }

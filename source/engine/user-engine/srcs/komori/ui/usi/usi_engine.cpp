@@ -24,14 +24,22 @@
 #if defined(USER_ENGINE)
 
 // USI プロセスの共有状態をコマンドごとに更新し、16 進エスケープの下位 4 bit を直接取り出す。
-// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,cppcoreguidelines-avoid-non-const-global-variables)
+// NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers)
 namespace {
-komori::search::KomoringHeights g_searcher;
-komori::search::EngineOption g_option;
-std::optional<komori::ui::usi::UsiSerializer> g_interface;
-// USI側はmain完了待機後に書き、既存start_searchingのmutex/CVでmain workerへ公開する。
-std::optional<komori::ui::usi::PvReplayOption> g_pending_replay;
-komori::NodeType g_root_node_type = komori::NodeType::kOrNode;
+// 翻訳単位間の静的初期化順（特に Windows の Options 参照）に依存しないよう、関数内 static で遅延構築する。
+struct UsiEngineState {
+  komori::search::KomoringHeights searcher;
+  komori::search::EngineOption option;
+  std::optional<komori::ui::usi::UsiSerializer> interface;
+  // USI側はmain完了待機後に書き、既存start_searchingのmutex/CVでmain workerへ公開する。
+  std::optional<komori::ui::usi::PvReplayOption> pending_replay;
+  komori::NodeType root_node_type = komori::NodeType::kOrNode;
+};
+
+UsiEngineState& State() {
+  static UsiEngineState state;
+  return state;
+}
 
 using komori::ui::usi::FormatCrashLogOption;
 using komori::ui::usi::Mate1ScanOption;
@@ -132,10 +140,11 @@ std::string RunMate1Scan(Position& pos, const Mate1ScanOption& option) {
 }  // namespace
 
 void user_test(Position& pos, std::istringstream& is) {  // NOLINT(misc-use-internal-linkage)
+  auto& state = State();
   std::string command;
   is >> command;
   if (command == "pv_work_limits") {
-    const auto* text = komori::search::DiagnosticText(g_option.diag.pv_work_limits);
+    const auto* text = komori::search::DiagnosticText(state.option.diag.pv_work_limits);
     const komori::search::PvWorkBudget::Config config{text ? text : ""};
     sync_cout << "info string " << config.Json() << sync_endl;
   } else if (command == "mate1_scan") {
@@ -152,16 +161,16 @@ void user_test(Position& pos, std::istringstream& is) {  // NOLINT(misc-use-inte
       sync_cout << "info string pv_capture_post error: expected one path" << sync_endl;
       return;
     }
-    if (!g_interface || !Threads.search_finished()) {
+    if (!state.interface || !Threads.search_finished()) {
       sync_cout << "info string pv_capture_post error: search must be finished; use wait" << sync_endl;
       return;
     }
-    const bool saved = g_searcher.CapturePostPvFixture(path, &message);
+    const bool saved = state.searcher.CapturePostPvFixture(path, &message);
     sync_cout << "info string pv_capture_post " << (saved ? "saved " : "error: ") << message << sync_endl;
   } else if (command == "pv_replay") {
     komori::ui::usi::PvReplayOption option;
     std::string error;
-    if (!komori::ui::usi::ParsePvReplayOption(is, option, error) || !g_interface || Threads.empty()) {
+    if (!komori::ui::usi::ParsePvReplayOption(is, option, error) || !state.interface || Threads.empty()) {
       sync_cout << "info string pv_replay error: " << (error.empty() ? "expected isready while idle" : error)
                 << sync_endl;
       return;
@@ -169,7 +178,7 @@ void user_test(Position& pos, std::istringstream& is) {  // NOLINT(misc-use-inte
     // 通常goと同じidle待機を使い、plain is_searchingの非同期読取で判定しない。
     // busyな無限goには先にstopが必要。再生開始後はUSI loopへ戻り、新stop/quitを受信できる。
     Threads.main()->wait_for_search_finished();
-    g_pending_replay = std::move(option);
+    state.pending_replay = std::move(option);
     Threads.stop = false;
     Threads.main()->start_searching();
   } else if (command == "tt_dump") {
@@ -178,7 +187,7 @@ void user_test(Position& pos, std::istringstream& is) {  // NOLINT(misc-use-inte
       sync_cout << "info string tt_dump error: unexpected argument " << extra << sync_endl;
       return;
     }
-    if (!g_interface) {
+    if (!state.interface) {
       sync_cout << "info string tt_dump error: isready has not completed" << sync_endl;
       return;
     }
@@ -186,7 +195,7 @@ void user_test(Position& pos, std::istringstream& is) {  // NOLINT(misc-use-inte
       sync_cout << "info string tt_dump error: search is still running" << sync_endl;
       return;
     }
-    if (!g_searcher.OutputTtDump(pos)) {
+    if (!state.searcher.OutputTtDump(pos)) {
       sync_cout << "info string tt_dump error: search result is not available" << sync_endl;
     }
   } else if (command == "tt_load") {
@@ -196,11 +205,11 @@ void user_test(Position& pos, std::istringstream& is) {  // NOLINT(misc-use-inte
       sync_cout << "info string tt_load error: expected one path" << sync_endl;
       return;
     }
-    if (!g_interface || !Threads.search_finished()) {
+    if (!state.interface || !Threads.search_finished()) {
       sync_cout << "info string tt_load error: expected isready while idle" << sync_endl;
       return;
     }
-    const bool loaded = g_searcher.LoadTerminalFixture(path, &message);
+    const bool loaded = state.searcher.LoadTerminalFixture(path, &message);
     sync_cout << "info string tt_load " << (loaded ? "loaded " : "error: ") << message << sync_endl;
   } else if (command == "tt_state") {
     std::uint32_t max_plies = 32;
@@ -209,11 +218,11 @@ void user_test(Position& pos, std::istringstream& is) {  // NOLINT(misc-use-inte
       sync_cout << "info string tt_state error: expected [max_plies]" << sync_endl;
       return;
     }
-    if (!g_interface || !Threads.search_finished()) {
+    if (!state.interface || !Threads.search_finished()) {
       sync_cout << "info string tt_state error: expected isready while idle" << sync_endl;
       return;
     }
-    for (const auto& line : g_searcher.DescribeTtState(pos, max_plies)) {
+    for (const auto& line : state.searcher.DescribeTtState(pos, max_plies)) {
       sync_cout << "info string " << line << sync_endl;
     }
   } else {
@@ -231,6 +240,7 @@ void USI::extra_option(USI::OptionsMap& o) {
 void Search::init() {}
 
 void Search::clear() {
+  auto& state = State();
   komori::search::SetCrashLogPhase("clear");
   Threads.main()->wait_for_search_finished();
   Threads.clear();
@@ -241,28 +251,29 @@ void Search::clear() {
     sync_cout << "info string warning: " << warning << sync_endl;
   }
   if (maybe_option.has_value()) {
-    g_option = *maybe_option;
+    state.option = *maybe_option;
   } else {
     sync_cout << "usi info ERROR! : Invalid option" << sync_endl;
     std::this_thread::sleep_for(std::chrono::seconds{1});
     std::terminate();
   }
-  g_interface.emplace([](const std::string& str) { sync_cout << str << sync_endl; });
-  g_searcher.Init(g_option);
-  komori::search::SetCrashLogOption(FormatCrashLogOption(g_option, g_root_node_type));
+  state.interface.emplace([](const std::string& str) { sync_cout << str << sync_endl; });
+  state.searcher.Init(state.option);
+  komori::search::SetCrashLogOption(FormatCrashLogOption(state.option, state.root_node_type));
 }
 
-// USI の isready 処理で Search::clear() が g_interface を初期化してから呼び出す。
+// USI の isready 処理で Search::clear() が state.interface を初期化してから呼び出す。
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 void MainThread::search() {
-  if (g_pending_replay) {
-    const auto request = std::move(*g_pending_replay);
-    g_pending_replay.reset();  // エラー復帰後も次の通常goへ再生要求を残さない。
+  auto& state = State();
+  if (state.pending_replay) {
+    const auto request = std::move(*state.pending_replay);
+    state.pending_replay.reset();  // エラー復帰後も次の通常goへ再生要求を残さない。
     komori::search::SetCrashLogPhase("pv replay");
     sync_cout << "info string pv_replay phase=restore" << sync_endl;
     std::string error;
-    auto replay_option = g_option;
-    if (!komori::search::KomoringHeights::ReplayPvFixture(request.path, *g_interface, &error, request.diagnostics,
+    auto replay_option = state.option;
+    if (!komori::search::KomoringHeights::ReplayPvFixture(request.path, *state.interface, &error, request.diagnostics,
                                                           &Threads.stop, &replay_option, request.final_continuation)) {
       sync_cout << "info string pv_replay error: " << error << sync_endl;
     }
@@ -274,7 +285,7 @@ void MainThread::search() {
   komori::search::SetCrashLogPv("none");
 
   const bool started_by_go_mate = Search::Limits.mate != 0;
-  g_interface->SetMateSearch(started_by_go_mate);
+  state.interface->SetMateSearch(started_by_go_mate);
 
   std::vector<std::atomic_uint64_t*> node_counters;
   node_counters.reserve(Threads.size());
@@ -282,35 +293,35 @@ void MainThread::search() {
     node_counters.push_back(&th->nodes);
   }
 
-  g_root_node_type = komori::GuessNodeType(rootPos, g_option.root_is_and_node_if_checked);
+  state.root_node_type = komori::GuessNodeType(rootPos, state.option.root_is_and_node_if_checked);
   const auto node_limit = Search::Limits.nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : Search::Limits.nodes;
-  auto search_option = g_option;
+  auto search_option = state.option;
   search_option.node_limit = node_limit;
-  komori::search::SetCrashLogOption(FormatCrashLogOption(search_option, g_root_node_type));
-  const bool is_invalid_root = (g_root_node_type == komori::NodeType::kAndNode && !rootPos.in_check());
+  komori::search::SetCrashLogOption(FormatCrashLogOption(search_option, state.root_node_type));
+  const bool is_invalid_root = (state.root_node_type == komori::NodeType::kAndNode && !rootPos.in_check());
   if (!is_invalid_root) {
     komori::search::SetCrashLogPhase("main search running");
-    if (g_option.diag.pv_capture_version == "5") {
-      g_searcher.SetFixtureHistory(Threads.main()->game_root_sfen, Threads.main()->moves_from_game_root);
+    if (state.option.diag.pv_capture_version == "5") {
+      state.searcher.SetFixtureHistory(Threads.main()->game_root_sfen, Threads.main()->moves_from_game_root);
     }
-    g_searcher.NewSearch(rootPos, *g_interface, node_counters, Threads.stop, node_limit);
+    state.searcher.NewSearch(rootPos, *state.interface, node_counters, Threads.stop, node_limit);
     Threads.start_searching();
     Thread::search();
     Threads.wait_for_search_finished();
     // 全threadの停止後だけTTを走査する。最終応答の後なので応答時間は変わらない。
-    g_searcher.CaptureTerminalFixture();
+    state.searcher.CaptureTerminalFixture();
   } else {
     sync_cout << "info string ERROR! : The root position is not valid" << sync_endl;
     komori::search::SearchState info{};
     info.node_state = komori::NodeState::kDisproven;
-    g_interface->OutputResult(info, {});
+    state.interface->OutputResult(info, {});
   }
 
   while (!started_by_go_mate && !Threads.stop && Search::Limits.infinite) {
     Tools::sleep(1);
   }
 
-  g_interface->OnSearchEnd();
+  state.interface->OnSearchEnd();
   komori::search::SetCrashLogPhase("idle");
 }
 // NOLINTEND(bugprone-unchecked-optional-access)
@@ -318,8 +329,8 @@ void MainThread::search() {
 void Thread::search() {
   komori::search::InitializeThread(id());
   komori::search::SetCrashLogPhase("thread search");
-  g_searcher.Search(rootPos, id());
+  State().searcher.Search(rootPos, id());
 }
-// NOLINTEND(cppcoreguidelines-avoid-magic-numbers,cppcoreguidelines-avoid-non-const-global-variables)
+// NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
 
 #endif  // USER_ENGINE

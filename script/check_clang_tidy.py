@@ -12,7 +12,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "source/engine/user-engine/script"))
+from job_limit import cap_jobs
+
 ROOT = Path(__file__).resolve().parents[1]
+
 SOURCE_ROOT = ROOT / "source"
 USER_ENGINE_ROOT = SOURCE_ROOT / "engine" / "user-engine"
 SOURCE_DIR = USER_ENGINE_ROOT / "srcs"
@@ -143,7 +147,7 @@ def generate_database(paths: list[Path]) -> tempfile.TemporaryDirectory:
             "--",
             "make",
             "-B",
-            f"-j{os.cpu_count() or 1}",
+            f"-j{cap_jobs(os.cpu_count() or 1)}",
             "-C",
             str(directory),
             "COMPILER=clang++",

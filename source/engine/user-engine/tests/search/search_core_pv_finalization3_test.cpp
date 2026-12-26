@@ -319,8 +319,7 @@ INSTANTIATE_TEST_SUITE_P(Cases,
                          testing::ValuesIn(std::vector<PostAdoptionExtraShortenCompletionKeepsOtherStopsCase>{
                              {"PostAdoptionExtraShortenCompletionKeepsUserStop", 0},
                              {"PostAdoptionExtraShortenCompletionKeepsPrivateNodeLimit", 1},
-                             {"PostAdoptionExtraShortenCompletionKeepsGlobalPvNodeLimit", 2},
-                             {"PostAdoptionExtraShortenCompletionKeepsPrivatePressureStop", 3}}),
+                             {"PostAdoptionExtraShortenCompletionKeepsGlobalPvNodeLimit", 2}}),
                          [](const testing::TestParamInfo<PostAdoptionExtraShortenCompletionKeepsOtherStopsCase>& info) {
                            return std::string{info.param.name};
                          });
@@ -337,6 +336,9 @@ TEST_F(SearchCorePvFinalizationTest, StartedProbeComposesRWithoutReporter) {
 }
 TEST_F(SearchCorePvFinalizationTest, StartedProbeComposesRWithReporterAndDiagnosticOutputDisabled) {
   CheckStartedProbeCompletesOrHonorsConsumeStop(true, true, false);
+}
+TEST_F(SearchCorePvFinalizationTest, DiagnosticOutputDoesNotChangeProbeConsumption) {
+  EXPECT_EQ(CountProbeConsumption(false), CountProbeConsumption(true));
 }
 TEST_F(SearchCorePvFinalizationTest, StartedProbeStillRejectsPartialCertificateAfterConsumeStop) {
   CheckStartedProbeCompletesOrHonorsConsumeStop(false);

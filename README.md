@@ -17,11 +17,16 @@ KomoringHeights 本体は `source/engine/user-engine` 以下に格納されて�
 
 ## How to Use
 
-[Releases](https://github.com/komori-n/KomoringHeights/releases) からお使いの環境に合った zip をダウンロードしてください。
+[Releases](https://github.com/komori-n/KomoringHeights/releases) からお使いの環境に合ったファイルをダウンロードしてください。
 
-展開した実行ファイルを GUI にエンジンとして登録してください。
+zip は展開し、中の実行ファイルを GUI にエンジンとして登録してください。
 このエンジンは USI プロトコルに対応しているため、[将棋所](http://shogidokoro.starfree.jp/)、[ShogiGUI](http://shogigui.siganus.com/)、
 [Electron将棋](https://sunfish-shogi.github.io/electron-shogi/)、[ShogiDroid](http://shogidroid.siganus.com/)などの USI 対応 GUI から利用できます。
+
+Android 版は、使うアプリによってファイルが違います。
+
+- ShogiDroid2: `KomoringHeights-<版>-shogidroid2.apk` をインストールし、ShogiDroid2 のエンジン選択画面で KomoringHeights の右のコピーボタンを押してください
+- ShogiDroid（初代）: `KomoringHeights-<版>-android-arm64-v8a.zip` を展開し、中の実行ファイルを登録してください。ShogiDroid2 では利用できません
 
 USIプロトコルの検討機能（`go ...`）および詰将棋解答機能（`go mate ...`）の両方に対応しています。
 使用するGUIソフトの仕様に応じて使い分けてください。

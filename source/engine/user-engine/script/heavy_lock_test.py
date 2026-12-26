@@ -118,7 +118,7 @@ class MakefileLockWiringTest(unittest.TestCase):
     def test_each_target_waits_only_for_its_own_lock(self) -> None:
         targets = {
             "heavy-build.lock": ("lint-full", "test-product-flags"),
-            "heavy-regression.lock": ("test-pv-regressions", "test-assert-engine"),
+            "heavy-regression.lock": ("test-pv-regressions", "test-pv-regressions-heavy", "test-assert-engine"),
         }
         for held in targets:
             with tempfile.TemporaryDirectory() as tmp:

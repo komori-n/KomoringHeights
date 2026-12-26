@@ -398,25 +398,6 @@ TEST(RedundantInterpositionTest, MatchesLegalMoveGenerationAcrossRepresentativeP
   }
 }
 
-TEST(RedundantInterpositionTest, VirtualKingEscapeKeepsLongMoveInterposition) {
-  TestNode n{"4k4/9/5g3/4R4/9/9/9/9/4K4 w - 1", NodeType::kAndNode};
-  const Move move_block = ToMove(n.Pos(), "4c5c");
-
-  EXPECT_TRUE(IsInterposition(*n, move_block));
-  EXPECT_TRUE(detail::HasVirtualKingEscape(*n, from_sq(move_block)));
-  EXPECT_TRUE(detail::IsValidMoveInterposition(*n, move_block));
-}
-
-TEST(RedundantInterpositionTest, VacatedKingSquareDoesNotHideCheckerEffect) {
-  TestNode n{"7l1/7lk/7l1/7r1/nn5N1/sss5R/nlg6/bgg5p/bgs6 w 17p 2", NodeType::kAndNode};
-  const Move move_block = ToMove(n.Pos(), "2d1d");
-
-  EXPECT_TRUE(MoveList<LEGAL_ALL>(n.Pos()).contains(move_block));
-  EXPECT_TRUE(IsInterposition(*n, move_block));
-  EXPECT_FALSE(detail::HasVirtualKingEscape(*n, from_sq(move_block)));
-  EXPECT_FALSE(detail::IsValidMoveInterposition(*n, move_block));
-}
-
 TEST(RedundantInterpositionTest, VacatedMoveOriginOpensDefenderEffect) {
   TestNode n{"7gl/7sk/7n1/5r1g1/9/8R/9/9/K8 w 2B2G3S3N3L18P 1", NodeType::kAndNode};
   const Move move_block = ToMove(n.Pos(), "2d1d");
@@ -424,7 +405,6 @@ TEST(RedundantInterpositionTest, VacatedMoveOriginOpensDefenderEffect) {
   EXPECT_TRUE(MoveList<LEGAL_ALL>(n.Pos()).contains(move_block));
   EXPECT_TRUE(IsInterposition(*n, move_block));
   EXPECT_TRUE(detail::HasUnpinnedDefenderEffectTo(*n, to_sq(move_block), from_sq(move_block)));
-  EXPECT_TRUE(detail::IsValidMoveInterposition(*n, move_block));
 }
 
 TEST(RedundantInterpositionTest, VirtualMoveRecomputesPinnedDefenders) {

@@ -43,14 +43,18 @@ class ResolveStage {
                                                 Move move,
                                                 const MateResolution& resolution,
                                                 bool witness_required);
+  /// 詰みが根から `ancestor_limit_end_ply` 半手以下で終わると分かれば、最短と確かめずに
+  /// `stopped_by_ancestor_limit` を立てて返す。0 なら最短まで解決する。
   std::optional<MateResolution> ResolveMateOr(Node& n,
                                               MateLen max_len,
                                               PvConstructionSession& session,
-                                              bool require_witness);
+                                              bool require_witness,
+                                              int ancestor_limit_end_ply = 0);
   std::optional<MateResolution> ResolveMateOrRecompare(Node& n,
                                                        MateLen max_len,
                                                        PvConstructionSession& session,
-                                                       bool require_witness);
+                                                       bool require_witness,
+                                                       int ancestor_limit_end_ply = 0);
   /// OR `n` の候補のうち読んだ量の無い値を、子を読んだ TT の値に置き換える。
   void ProbeUnreadOrCandidates(Node& n,
                                std::vector<ResolveCandidate>& candidates,
@@ -72,11 +76,13 @@ class ResolveStage {
   std::optional<MateResolution> ResolveMateAnd(Node& n,
                                                MateLen max_len,
                                                PvConstructionSession& session,
-                                               bool require_witness);
+                                               bool require_witness,
+                                               int ancestor_limit_end_ply = 0);
   std::optional<MateResolution> ResolveMateAndRecompare(Node& n,
                                                         MateLen max_len,
                                                         PvConstructionSession& session,
-                                                        bool require_witness);
+                                                        bool require_witness,
+                                                        int ancestor_limit_end_ply);
   /// `source` の写しを無効合の印付け、整列、冗長合の除去の順に整えて `ordered` へ入れる。
   /// `restore_materialized` なら、印付けで落ちた `source` の witness を戻してから整列する。
   RedundantInterpositionRemovalResult OrderAndCandidates(Node& n,
@@ -84,8 +90,14 @@ class ResolveStage {
                                                          std::vector<ResolveCandidate>& ordered,
                                                          PvConstructionSession& session,
                                                          bool restore_materialized);
-  void ConstructResolveMateAndCandidate(Node& n, ResolveCandidate& candidate, PvConstructionSession& session);
-  bool EnsureResolveCandidateWitness(Node& n, ResolveCandidate& candidate, PvConstructionSession& session);
+  void ConstructResolveMateAndCandidate(Node& n,
+                                        ResolveCandidate& candidate,
+                                        PvConstructionSession& session,
+                                        int ancestor_limit_end_ply = 0);
+  bool EnsureResolveCandidateWitness(Node& n,
+                                     ResolveCandidate& candidate,
+                                     PvConstructionSession& session,
+                                     int ancestor_limit_end_ply = 0);
   std::optional<MateResolution> ReadCompletePvChain(Node& n,
                                                     const LookupEntry& expected_lookup,
                                                     PvConstructionSession& session);
@@ -106,9 +118,25 @@ class ResolveStage {
                                                          MateLen max_len,
                                                          std::vector<ResolveCandidate>& candidates,
                                                          PvConstructionSession& session,
-                                                         bool require_witness);
+                                                         bool require_witness,
+                                                         int ancestor_limit_end_ply);
 
  private:
+  /// AND の応手 `all` から無駄合を除いた `kept` に渡す祖先上限。0 なら最短まで解決する。
+  static int ReplyLimitEndPly(const Node& n,
+                              const std::vector<ResolveCandidate>& all,
+                              const std::vector<ResolveCandidate>& kept,
+                              const PvConstructionSession& session,
+                              int ancestor_limit_end_ply);
+  /// 祖先上限までに終わると分かった局面の値を、保護せずに TT へ書いて返す。
+  MateResolution StopAtAncestorLimit(const Node& n, Move move, const NodeValue& update);
+  /// AND の応手 `all` から無駄合を除いた `kept` が全て祖先上限までに終わるなら、その値で止める。
+  std::optional<MateResolution> TryStopAndAtAncestorLimit(const Node& n,
+                                                          const std::vector<ResolveCandidate>& all,
+                                                          const std::vector<ResolveCandidate>& kept,
+                                                          bool proof_by_invalid_drop,
+                                                          int ancestor_limit_end_ply);
+
   PvCorePort& core_;
   InterpositionStage& interposition_;
 };

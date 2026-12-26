@@ -1,7 +1,9 @@
 import os
+import re
 import subprocess
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +15,32 @@ SOURCE_DIR = Path(__file__).resolve().parents[3]
 def make_dry_run(*args: str) -> subprocess.CompletedProcess[str]:
     """source/Makefile の PGO ブロックだけを確認するため、`make -n normal` の出力を返す（build はしない）。"""
     return subprocess.run(["make", "-n", "normal", *args], cwd=SOURCE_DIR, capture_output=True, text=True, check=False)
+
+
+PIECE_LIMITS = {"P": 18, "L": 4, "N": 4, "S": 4, "G": 4, "B": 2, "R": 2, "K": 2}
+
+
+class TrainingSfensTest(unittest.TestCase):
+    def test_boards_are_9x9_and_piece_counts_are_within_the_set(self):
+        for index, sfen in enumerate(target.TRAINING_SFENS):
+            with self.subTest(index=index):
+                board, _, hand, _ = sfen.split()
+                ranks = board.split("/")
+                self.assertEqual(len(ranks), 9)
+                pieces: Counter[str] = Counter()
+                kings: Counter[str] = Counter()
+                for rank in ranks:
+                    self.assertRegex(rank, r"^(?:[1-9]|\+?[PLNSBRplnsbr]|[GKgk])+$")
+                    self.assertEqual(sum(int(t) if t.isdigit() else 1 for t in re.findall(r"\+?.", rank)), 9, rank)
+                    pieces.update(c.upper() for c in rank if c.isalpha())
+                    kings.update(c for c in rank if c in "Kk")
+                self.assertRegex(hand, r"^(?:-|(?:\d*[PLNSGBRplnsgbr])+)$")
+                for count, piece in re.findall(r"(\d*)([A-Za-z])", hand):
+                    pieces[piece.upper()] += int(count or 1)
+                for piece, count in pieces.items():
+                    self.assertLessEqual(count, PIECE_LIMITS[piece], piece)
+                for king, count in kings.items():
+                    self.assertLessEqual(count, 1, king)
 
 
 class PgoMakefileBlockTest(unittest.TestCase):
@@ -38,6 +66,12 @@ class PgoMakefileBlockTest(unittest.TestCase):
         self.assertNotIn("build_artifact_manifest.py", generate.stdout)
         normal = make_dry_run("COMPILER=clang++")
         self.assertIn("build_artifact_manifest.py", normal.stdout)
+
+    def test_debug_build_skips_the_normal_manifest_stamp(self):
+        debug = make_dry_run("COMPILER=clang++", "DEBUG=ON")
+        self.assertEqual(debug.returncode, 0, debug.stderr)
+        self.assertNotIn("build_artifact_manifest.py", debug.stdout)
+        self.assertNotIn(".build-success", debug.stdout)
 
     def test_em_plus_plus_is_accepted_for_wasm(self):
         result = make_dry_run("COMPILER=em++", "PGO=use", "PGO_PROFILE=x.profdata")
@@ -66,10 +100,6 @@ class FindProfdataTest(unittest.TestCase):
             patch.object(target.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
         ):
             self.assertEqual(target.find_profdata(["TARGET_CPU=AVX2", "COMPILER=clang++-19"]), "llvm-profdata-19")
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class PrepareUseDirTest(unittest.TestCase):
@@ -101,3 +131,7 @@ class PrepareUseDirTest(unittest.TestCase):
             profdata.write_bytes(b"a")
             target.prepare_use_dir(use_dir, profdata)
             self.assertFalse((use_dir / "old.o").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

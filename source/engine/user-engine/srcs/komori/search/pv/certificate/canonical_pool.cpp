@@ -1,6 +1,7 @@
 /// 公開 handle/getter の inline 部分へ allocator を持ち込まない。
 #include "komori/search/pv/types/canonical_pool.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -69,6 +70,18 @@ static_assert(sizeof(PvPooledTerminal) == (alignof(std::uint64_t) == 8 ? 48 : 44
 static_assert(sizeof(PvPooledSingle) == (sizeof(void*) == 8 ? 40 : (alignof(std::uint64_t) == 8 ? 32 : 28)));
 static_assert(sizeof(PvPooledMulti) == (sizeof(void*) == 8 ? 40 : (alignof(std::uint64_t) == 8 ? 32 : 24)));
 static_assert(sizeof(PvWitnessNode) == (alignof(std::uint64_t) == 8 ? 56 : 52));
+
+// 退役した証明nodeは、破棄が終わるまで本体に次のnodeとidを置く。破棄で読むwitness_id以降には重ねない。
+constexpr std::size_t kPvRetiredNextOffset = 8;
+constexpr std::size_t kPvRetiredIdOffset = kPvRetiredNextOffset + sizeof(PvProofCertificateNode*);
+constexpr std::size_t kPvRetiredEnd = kPvRetiredIdOffset + sizeof(std::uint32_t);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"  // 非standard-layoutだが、対象のGCC/Clangは対応する。
+static_assert(kPvRetiredEnd <= offsetof(PvPooledSingle, witness_id));
+static_assert(offsetof(PvPooledSingle, witness_id) < offsetof(PvPooledSingle, child));
+static_assert(kPvRetiredEnd <= offsetof(PvPooledMulti, witness_id));
+static_assert(offsetof(PvPooledMulti, witness_id) < offsetof(PvPooledMulti, children));
+#pragma GCC diagnostic pop
 
 template <typename T>
 class PvSlotTable {
@@ -726,19 +739,19 @@ struct PvCanonicalHOwner final : PvOwnerCommon {
   // NOLINTBEGIN(bugprone-multi-level-implicit-pointer-conversion)
   static PvProofCertificateNode* NextRetired(const PvProofCertificateNode* value) {
     PvProofCertificateNode* next;
-    std::memcpy(&next, reinterpret_cast<const unsigned char*>(value) + 8,
+    std::memcpy(&next, reinterpret_cast<const unsigned char*>(value) + kPvRetiredNextOffset,
                 sizeof(next));  // NOLINT(bugprone-sizeof-expression)
     return next;
   }
   static std::uint32_t RetiredId(const PvProofCertificateNode* value) {
     std::uint32_t id;
-    std::memcpy(&id, reinterpret_cast<const unsigned char*>(value) + 16, sizeof(id));
+    std::memcpy(&id, reinterpret_cast<const unsigned char*>(value) + kPvRetiredIdOffset, sizeof(id));
     return id;
   }
   static void Queue(PvProofCertificateNode* value, std::uint32_t id, PvProofCertificateNode*& head) {
-    std::memcpy(reinterpret_cast<unsigned char*>(value) + 8, &head,
+    std::memcpy(reinterpret_cast<unsigned char*>(value) + kPvRetiredNextOffset, &head,
                 sizeof(head));  // NOLINT(bugprone-sizeof-expression)
-    std::memcpy(reinterpret_cast<unsigned char*>(value) + 16, &id, sizeof(id));
+    std::memcpy(reinterpret_cast<unsigned char*>(value) + kPvRetiredIdOffset, &id, sizeof(id));
     head = value;
   }
   // NOLINTEND(bugprone-multi-level-implicit-pointer-conversion)

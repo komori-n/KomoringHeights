@@ -213,6 +213,10 @@ TEST_F(PvShortInterpositionCertificateTest, FixedBaselineAcquisitionKeepsLowUnkn
   batch.candidates[1].virtual_capture = completed->virtual_capture;
   batch.candidates[1].virtual_capture->comparison_upper = MateLen{4};
   detail::ComposeInterpositionBatch(batch);
+  EXPECT_EQ(batch.rule_upper, MateLen{4});  // 返却局面の4手が基準2を超える打合は残す。
+  EXPECT_FALSE(batch.candidates[1].removed);
+  batch.candidates[1].virtual_capture->comparison_upper = MateLen{2};
+  detail::ComposeInterpositionBatch(batch);
   EXPECT_EQ(batch.rule_upper, MateLen{2});  // 一つの完成比較で足り、低いunknownは除外しない。
   EXPECT_TRUE(batch.candidates[1].removed);
   EXPECT_FALSE(batch.candidates[2].removed);

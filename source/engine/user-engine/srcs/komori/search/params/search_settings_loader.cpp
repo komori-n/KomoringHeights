@@ -74,8 +74,17 @@ bool ApplyUnsigned(const TopLevelKey& key, EngineOption& option) {
   return true;
 }
 
+bool ApplyDiagRootRetSqReads(const TopLevelKey& key, EngineOption& option) {
+  // 19 桁までなら std::uint64_t に収まる。
+  if (!IsUnsignedInteger(key.value) || key.value.size() > 19) {
+    return false;
+  }
+  option.diag.root_retsq_reads = std::stoull(key.value);
+  return true;
+}
+
 /// 設定キーの正本。キーを足すときはここだけを変える。
-constexpr std::array<SettingKey, 15> kSettingKeys{{
+constexpr std::array<SettingKey, 18> kSettingKeys{{
     {"diag_debug_output", JsonKind::kBool, &ApplyDiagBool<&DiagnosticSettings::debug_output>},
     {"diag_pv_trace", JsonKind::kBool, &ApplyDiagBool<&DiagnosticSettings::pv_trace>},
     {"diag_pv_disable_fail_safe", JsonKind::kBool, &ApplyDiagBool<&DiagnosticSettings::pv_disable_fail_safe>},
@@ -86,12 +95,16 @@ constexpr std::array<SettingKey, 15> kSettingKeys{{
     {"diag_pv_capture", JsonKind::kString, &ApplyDiagText<&DiagnosticSettings::pv_capture, false>},
     {"diag_pv_capture_version", JsonKind::kNumber, &ApplyDiagText<&DiagnosticSettings::pv_capture_version, true>},
     {"diag_pv_fixture_pndn_step", JsonKind::kNumber, &ApplyDiagText<&DiagnosticSettings::pv_fixture_pndn_step, true>},
+    {"diag_pv_fixture_spill_flags", JsonKind::kString,
+     &ApplyDiagText<&DiagnosticSettings::pv_fixture_spill_flags, false>},
+    {"diag_root_retsq_reads", JsonKind::kNumber, &ApplyDiagRootRetSqReads},
     {"pv_length_first", JsonKind::kBool, &ApplyBool<&EngineOption::enable_pv_length_first>},
     {"pv_certified_repair", JsonKind::kBool, &ApplyBool<&EngineOption::enable_pv_certified_repair>},
     {"root_retsq_line", JsonKind::kBool, &ApplyBool<&EngineOption::enable_root_retsq_line>},
     {"pv_iteration_extend_max", JsonKind::kNumber, &ApplyUnsigned<&EngineOption::pv_iteration_extend_max>},
     {"pre_pv_proof_factor", JsonKind::kNumber, &ApplyUnsigned<&EngineOption::pre_pv_proof_factor>},
     {"tca_reset_min_depth", JsonKind::kNumber, &ApplyUnsigned<&EngineOption::tca_reset_min_depth>},
+    {"lazy_phi_open_units", JsonKind::kNumber, &ApplyUnsigned<&EngineOption::lazy_phi_open_units>},
 }};
 // 要素数が初期化子より多いと、名前が空で apply が nullptr の要素が末尾に残る。
 static_assert(kSettingKeys.back().apply != nullptr);

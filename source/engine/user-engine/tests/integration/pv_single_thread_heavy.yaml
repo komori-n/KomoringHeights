@@ -1,0 +1,90 @@
+pv_single_thread_heavy_regressions:
+  description: pv_single_thread_regressions.yaml のうち、1件の実行が特に長い局面（負荷下で約20秒以上）。make test-slow が --threads 1 で実行する。
+  time_limit: 120000
+  # 並列に流したときに全体が短くなるよう、時間の長い順に並べる。
+  tests:
+    # v6 unsound rank 11(返却則の最短21手)。7b7f+ 後の AND で、有効応手の上界を縮めると(#1501)6f の空中の合は
+    # TightenKeptDropsByRetSq で上界を縮めないと除けない。その前に session の返却則の読み数を尽くすと、6f の合を
+    # 残して25手を返していた。読み切れなかった局面を上限ごとに読み直さなければ、読み数は 7b7f+ 後まで残る。
+    # 21手まで縮むかは、返却則の読みの上限(kPvProbeLimit)を数%動かすだけで変わるので、23手までを許す。
+    - name: v6-unsound-11-air-drops-need-retsq-read-budget
+      sfen: 4+R4/2Rss4/3pkp3/2p1s4/9/5S3/2BP5/2G6/1N7 b b3g3n4l14p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      max_mate_len: 23
+      pv_prefix: 5a6b 5c6d 6b7c 6d6e 7c7d 6e5f 7d5d 5f4f 7b7f+
+    # やねうら王 mate11-03#28497(11手詰)。最初の証明は R*3c の21手である。根の返却則の読みは約260万読みで11手を読み切り、
+    # 1回目の上限の300万読みに近い。尽きても、短い証明の探索が B*6e の11手まで約1900万 node で縮め、構築が11手を返す
+    # ので、exit は問わない。期限は探索が収まるように長くする。読みを切った構築は証明の手数までを許す。
+    - name: mate11-03-28497-root-retsq-line-near-read-limit
+      sfen: ln1r2p2/2s6/p1p2k1p1/3s2P1p/7P1/1PPp4P/P2GP4/1G2K4/LN3G1NL b R2BG2SNL3P2p 105
+      result: proven
+      mate_len: 11
+      time_limit: 100000
+      construction_max_mate_len: 21
+    # やねうら王 mate7-08#73266(7手詰)。最初の証明は G*8b の21手で、G*8b の子の構築が短縮に総枠を使い切り、
+    # 根の PV の改善が動けず11手を返していた。改善に総枠の 1/8 を残すと、改善は TT にある7手の詰みを選ぶ。
+    - name: yane-mate7-08-73266-root-improvement-reserve
+      sfen: l3s4/2k1s1+RP1/2n6/p1ppP4/6P2/2PPS4/PGN6/5K3/L6+l+l b R2B3GS2N8Pp 125
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 7
+    # やねうら王 mate9-09#48341。読みを切った構築は N*2c の11手を作り、根の PV の改善が約3秒で N*4c の9手を
+    # 検証する。改善の短縮が期限で止まると、検証済みの9手を捨てて11手を返していた(負荷の掛かった常時測定)。
+    # 改善は約40秒続くので、30秒でも期限で止まる。10秒では負荷の下で最初の構築が期限(8秒)を使い切り、改善が始まらない。
+    - name: mate9-09-48341-root-improvement-stopped-with-validated
+      sfen: ln3pknl/6g2/p1p1p4/1p1p2+Sp1/8P/4P1+p2/PPKPs4/9/LN6L b 2R2B3G2SN5p 127
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 9
+      time_limit: 30000
+    # やねうら王 mate11-00#6405(11手詰)。最初の証明(B*5e の39手)からの構築は17手で総枠を使い切る。根の返却則の読みは
+    # 約160万読みで B*8h の11手を読み切る。読みを切った構築は、総枠で止まった後に短い証明を探して11手を返す。
+    - name: yane-mate11-00-6405-root-retsq-line
+      sfen: ln4k1l/6s2/+P4g3/4pBpPp/1+r7/2SK4P/1P2P4/2G4+n1/LN6L w 2Prb2g2sn8p 150
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+    # v6 unsound rank 675(返却則の最短15手)。7e7g 後の AND で、TT の手数で玉の隣の 3g の合(返却則では無駄合)を
+    # A に数え、L 10 の 6g の空中の合(r(6g) 8 > M 4)を除いて短すぎる手順を返していた。
+    # 5g の合の 8 手を基準にすると 6g の合は無駄合なので、5g の合だけが残る。
+    - name: v6-unsound-675-air-drop-beyond-futile-adjacent
+      sfen: 9/9/1+R7/9/2R1B4/3Bk4/9/5S3/9 b 4g3s4n4l18p 1
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 15
+    # やねうら王 mate11-02#59466(11手詰)。最初の証明は約1600 node、13手の証明までは数千 node で見つかるが、11手の
+    # 証明(B*4e)には約310万 node かかる。根の返却則の読みは約110万読みで11手を読み切る。
+    - name: yane-mate11-02-59466-root-retsq-line
+      sfen: lng3p1+R/5s+Lp1/p1pkp3p/5+P3/9/2+s2G3/PP5PP/5K2R/7NL b 2B2G2SNL2Pn5p 105
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+    # scan112 の玉方が手番の根の局面(メモ定義10手)。N*6c の根の手ごとの構築で、7c6c 3c2d 後の OR は TT に長い
+    # 証明しかないメモ定義の手 N*3f を選べず、4g4d の12手を返した。表示候補の探索で根の手ごとの構築の根(深さ1)の
+    # 手を厳密探索の 7c6c に固定し、N*6c の後を10手に縮める。
+    - name: scan112-and-root-child-memo-root-move-display
+      sfen: 9/3+B5/2+R3k2/9/9/9/5+R3/9/9 w rn 1
+      result: proven
+      mate_len: 10
+    # v6 unsound rank 501(返却則の最短19手)。最初の証明が1161手と長く、根の返却則の読みは尽きて、構築の手順が残る。
+    # N*1g 1i1g の後は 1d の打合がすべて無効合で基準 M に入らず、1e〜1f の空中の合を除けずに N*1g・P*1h を残して
+    # 23手を返していた。空中の合は、残る玉の隣の打合の手数 A も基準に入れて除く(返却則の規則4)。
+    - name: v6-unsound-501-air-drop-adjacent-base
+      sfen: 9/9/9/4+BB3/7k1/9/7+S1/9/8L b 2r4g3s4n3l18p 1
+      result: proven
+      mate_len: 19
+      pv_prefix: 5d4c R*3d 2g2f 2e2d 2f1e 2d1c 1e2e P*1d
+    # やねうら王 mate9-03#31938、mate9-09#15884(9手詰)。読みを切ると構築の前に短い証明を探さず、最初の証明
+    # (5d5c+ の13手、L*2g の27手)からの構築と根の PV の改善が総枠を使い切り、11手と19手を返していた。総枠で
+    # 止まったときだけ短い証明を探すと、N*7e と B*3i の9手の証明から構築し直す。
+    - name: yane-mate9-03-31938-rebuild-after-total-budget-stop
+      sfen: lnS4+R1/2s1g2+P1/3kp1l2/p1p1Pp1p1/1P1p5/1GP3p2/P2P1PS2/3SR4/LN2KG1N1 b BGNL4Pb 85
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 9

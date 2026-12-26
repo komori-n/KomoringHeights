@@ -26,6 +26,7 @@ import tempfile
 from pathlib import Path
 
 import check_lint_baseline
+from job_limit import cap_jobs
 
 USER_ENGINE = Path(__file__).resolve().parent.parent
 REPO_ROOT = USER_ENGINE.parents[2]
@@ -130,8 +131,8 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="kh-lint-full-") as db:
         Path(db, "compile_commands.json").write_text(json.dumps(build_compile_commands(units)))
         cmd = ["run-clang-tidy", "-quiet", "-p", db, "-header-filter=(^|/)(srcs|tests)/.*\\.hpp$"]
-        if args.jobs > 0:
-            cmd += ["-j", str(args.jobs)]
+        # run-clang-tidy の既定は CPU 数。MAX_JOBS がなければ -j を渡さないのと同じになる。
+        cmd += ["-j", str(args.jobs if args.jobs > 0 else cap_jobs(os.cpu_count() or 1))]
         cmd.append(
             file_pattern(units)
             if changed is not None
