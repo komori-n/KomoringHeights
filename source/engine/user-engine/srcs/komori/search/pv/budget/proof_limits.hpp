@@ -33,6 +33,16 @@ constexpr RootDfpnReads RootDfpnReadLimits(const RootProofSize& proof) {
                                         : RootDfpnReads{kPvStageLimit, 0};
 }
 
+/// 根の返却則の読みが、手数を 2 手伸ばすと約 3 倍以上に増えるか。`last` は最後に答えの出た手数の読み、`shorter` は
+/// それより短い手数の読みの合計。増えるなら、短い手数の問いは次の問いに比べて軽く、下から順に決めても無駄が少ない。
+constexpr bool RootReadsGrowFast(std::uint64_t last, std::uint64_t shorter) {
+  return last > 2 * shorter;
+}
+
+/// 2 回目の読みが短い手数の問いで尽きた後に、長い手数から問う読みの上限。図巧と無双で証明より短い詰みを示せる根は、
+/// 8 万読みまでに示す。ほかの根は 500 万読みでも示せない。
+inline constexpr std::uint64_t kRootLongestFirstReads = 250'000;
+
 /// 構築中の返却則の読みの上限を割る数。重い証明の問題で割った例は少ないので、割るのは軽い問題に限る。
 constexpr std::uint64_t ConstructionReadDivisor(const RootProofSize& proof) {
   return proof.plies >= kLongProofMinPlies && proof.nodes < kHeavyProofNodes ? 8 : 1;

@@ -138,9 +138,8 @@ class OptionIntegrationTest(unittest.TestCase):
         self.assertEqual(row["status"], "fail")
         self.assertIn("handshake_failed", row["reasons"])
 
-    def test_handshake_timeouts_are_load_tolerant(self):
-        self.assertGreaterEqual(runner.USIOK_TIMEOUT_SEC, 30.0)
-        self.assertGreaterEqual(runner.ready_timeout_sec({}), 60.0)
+    def test_handshake_timeout_is_load_tolerant(self):
+        self.assertGreaterEqual(runner.HANDSHAKE_TIMEOUT_SEC, 600.0)
 
     def test_proof_only_is_not_a_checkmate_and_requires_exact_marker(self):
         for mode, proof in (("proof_only", False), ("proof_missing", False), ("proof_interrupted", False)):

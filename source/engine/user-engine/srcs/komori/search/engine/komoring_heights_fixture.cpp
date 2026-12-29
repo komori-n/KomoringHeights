@@ -330,6 +330,7 @@ bool KomoringHeights::ReplayPvFixture(const std::string& path,
     return false;
   }
   engine->Init(option);
+  const detail::CountDropsScope count_drops_scope{!option.enable_pv_redundant_interposition};
   detail::tl_pt_values = pt;
   detail::tl_dfpn_plus_parameters = dfpn;
   std::vector<std::atomic_uint64_t> counts(option.threads);

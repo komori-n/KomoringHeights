@@ -131,6 +131,11 @@ inline void StoreProven(const Context& context, const SearchResult& result, bool
     return;
   }
   const Entry* written = nullptr;
+  // 完成鎖は保護が切れても詰み探索の証明では変わらないので、書く先に選ぶと短い証明が失われる。
+  const auto is_skipped_chain = [&](const Entry& entry) {
+    return entry.IsPvChainComplete() && context.candidates.KeepsProofShorterThanChain();
+  };
+  bool covered_by_chain = false;
   // 置き換える未確定 entry の min_depth を引き継ぎ、確定後も浅い経路の tier に残す。
   Depth inherited_min_depth = context.depth;
 
@@ -151,6 +156,10 @@ inline void StoreProven(const Context& context, const SearchResult& result, bool
     }
     const Hand entry_hand = entry.GetHand();
     if (entry_hand == hand) {
+      if (is_skipped_chain(entry)) {
+        covered_by_chain = covered_by_chain || entry.ProvenLen() <= len;
+        return;
+      }
       if (written == nullptr) {
         write_proven(entry, /*inherited_protection=*/false);
       } else {
@@ -166,8 +175,12 @@ inline void StoreProven(const Context& context, const SearchResult& result, bool
       entry.InvalidateBoardKey();
     }
   });
-  if (written == nullptr) {
-    if (Entry* const entry = GetEntryToInsert<true>(context, hand)) {
+  if (written == nullptr && !covered_by_chain) {
+    const auto is_same = [&](const Entry& entry) {
+      return entry.GetHand() == hand && !entry.IsProtected(context.protection_generation) && !is_skipped_chain(entry);
+    };
+    if (Entry* const entry = context.candidates.FindOrInsert(
+            context.board_key, hand, context.depth, context.protection_generation, context.or_color, is_same)) {
       const std::lock_guard lock{*entry, std::adopt_lock};
       write_proven(*entry, /*inherited_protection=*/false);
     }

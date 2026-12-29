@@ -1,11 +1,14 @@
 #ifndef KOMORI_TEST_LIB_HPP_
 #define KOMORI_TEST_LIB_HPP_
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include <thread.h>
 
@@ -49,6 +52,26 @@ inline std::atomic_uint64_t& ResetSearchNodes(std::uint64_t initial = 0) {
   nodes.store(initial);
   return nodes;
 }
+
+/// 探索が進めた node 数で進む時計。期限で切れる動作を確かめるテストが実時計の代わりに渡すと、機械の速さに依らず、
+/// いつも同じところで期限を迎える。根の読みは終わりに node 数を戻すので、増えた分だけを足す。
+class NodeClock {
+ public:
+  static constexpr std::uint64_t kNodesPerMs = 1000;
+
+  explicit NodeClock(const std::atomic_uint64_t& nodes) : nodes_{nodes}, last_nodes_{nodes.load()} {}
+
+  std::uint64_t NowMs() {
+    const std::uint64_t nodes = nodes_.load();
+    passed_nodes_ += nodes - std::min(nodes, std::exchange(last_nodes_, nodes));
+    return passed_nodes_ / kNodesPerMs;
+  }
+
+ private:
+  const std::atomic_uint64_t& nodes_;
+  std::uint64_t last_nodes_;
+  std::uint64_t passed_nodes_{0};
+};
 
 /// 定数を返すcallbackは必ずこれを使う。lambdaは書くたびに別の型になり、受け取るtemplateが
 /// 個別に実体化されて test の compile が数倍遅くなる。

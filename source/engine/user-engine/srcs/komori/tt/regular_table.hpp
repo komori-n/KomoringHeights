@@ -216,6 +216,12 @@ class RegularTable {
   /// 手順構築の間だけ true にする。手順上の証明を追い出すと、手順構築が同じ局面の再証明を繰り返して進まなくなる。
   void SetKeepProven(bool keep) noexcept { state_.keep_proven.store(keep, std::memory_order_relaxed); }
 
+  /// 詰み探索の証明が同じ証明駒の完成鎖より短いとき、別の entry に残すかを決める。総枠で止まった後の構築し直しの
+  /// 間だけ true にする。その前の構築や改善で残すと、組む手順が変わって手数が延びることがある。
+  void SetKeepProofShorterThanChain(bool keep) noexcept {
+    state_.keep_proof_shorter_than_chain.store(keep, std::memory_order_relaxed);
+  }
+
   std::size_t Capacity() const noexcept { return entries_.size(); }
 
   friend std::ostream& operator<<(std::ostream& os, const RegularTable& rt) {

@@ -65,6 +65,28 @@ class FixedCaptureReadMeter {
   std::uint64_t local_reads_{0};
 };
 
+inline thread_local bool tl_count_drops = false;
+
+/// 打合を無駄合とせず、ほかの応手と同じく手数に数える区間。`PvRedundantInterposition` が `false` の探索全体に張る。
+/// `true` の探索も打合を省かない core を一部で使うので、数え方は core の設定では決めない。
+class CountDropsScope {
+ public:
+  explicit CountDropsScope(bool enabled) : previous_{tl_count_drops} { tl_count_drops = enabled; }
+  CountDropsScope(const CountDropsScope&) = delete;
+  CountDropsScope(CountDropsScope&&) = delete;
+  CountDropsScope& operator=(const CountDropsScope&) = delete;
+  CountDropsScope& operator=(CountDropsScope&&) = delete;
+  ~CountDropsScope() { tl_count_drops = previous_; }
+
+ private:
+  bool previous_;
+};
+
+/// 応手 `move` が、返却則で無駄合かどうかを確かめる打合か。
+inline bool MayBeRedundantDrop(const Node& n, Move move) {
+  return is_drop(move) && !tl_count_drops && IsInterposition(n, move);
+}
+
 // 分類は手の合法性と升だけに依存し、TT値や省略可否とは分ける。
 inline bool IsGroupedInvalidDrop(const Node& n, Move move, Square invalid_square) {
   return is_drop(move) && to_sq(move) == invalid_square && IsInterposition(n, move) &&
@@ -115,9 +137,10 @@ inline int SquareDistance(Square lhs, Square rhs) {
   return std::max(file_dist, rank_dist);
 }
 
+/// 玉から合駒 `move` までの距離。空なら、規則の証明は `move` を無効合にも無駄合にもしない。
 inline std::optional<int> InterpositionDistanceFromKing(const Node& n, Move move) {
   const auto checker_sq = TryGetCheckerSquare(n);
-  if (!checker_sq || !IsInterposition(n, move)) {
+  if (tl_count_drops || !checker_sq || !IsInterposition(n, move)) {
     return std::nullopt;
   }
   return SquareDistance(n.AndKingSquare(), to_sq(move));

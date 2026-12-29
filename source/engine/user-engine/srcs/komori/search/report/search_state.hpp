@@ -16,7 +16,8 @@ enum class FinalPvStatus { kComplete, kDisabled, kIncomplete };
 struct PvQualityInfo {
   std::string exit{"not_run"};
   std::string stopped{"none"};  ///< 止まった原因。none/search/pv_budget。終了理由とは別
-  std::string origin{"none"};   ///< 手順の由来。resolve_mate/repair_walk/fallback/line_readback/none。終了理由とは別
+  /// 手順の由来。resolve_mate/repair_walk/fallback/line_readback/root_retsq_line/root_retsq_bound/none。終了理由とは別
+  std::string origin{"none"};
   std::string repair_budget_hit{"none"};   ///< nodes/calls/none
   std::optional<std::uint32_t> unused;     ///< 検証できないとき空
   std::string terminal{"invalid"};         ///< strict/immediate_capture/...

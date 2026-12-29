@@ -481,6 +481,7 @@ class TranspositionTableImpl {
   }
 
   void SetKeepProven(bool keep) { regular_table_.SetKeepProven(keep); }
+  void SetKeepProofShorterThanChain(bool keep) { regular_table_.SetKeepProofShorterThanChain(keep); }
 
   /// 手数つきの不詰を覚える表を付ける。nullptr で外す。ほかの thread がこの TT を使わない間だけ呼ぶ。
   void SetLengthBounds(LengthBoundTable* bounds) { length_bounds_ = bounds; }

@@ -44,6 +44,15 @@ TEST(PvProofLimitsTest, HeavyProofGetsOneShortRootRead) {
   EXPECT_EQ(heavy.second, 0U);
 }
 
+TEST(PvProofLimitsTest, RootReadGrowthSeparatesFastAndSlowProblems) {
+  // やねうら王 mate11-03#69816 の、9手の問いと7手までの問い。
+  EXPECT_TRUE(RootReadsGrowFast(309'806, 20'219));
+  // 図巧1番の、47手の問いと45手までの問い。
+  EXPECT_FALSE(RootReadsGrowFast(713'298, 905'579));
+  // 答えの出た問いが無ければ、増え方は分からない。
+  EXPECT_FALSE(RootReadsGrowFast(0, 0));
+}
+
 TEST(PvProofLimitsTest, LengthBoundsAreUsedOnlyForShortProofs) {
   EXPECT_TRUE(UsesLengthBounds(1));
   EXPECT_TRUE(UsesLengthBounds(99));

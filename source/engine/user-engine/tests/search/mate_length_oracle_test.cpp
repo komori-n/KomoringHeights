@@ -73,7 +73,7 @@ struct ResultOutput : EngineOutputInterface {
 // KH の go mate infinite で得た手順の手数。詰みを証明できなければ -1。
 // 時計の期限で手順構築が切れると負荷で手数が変わるので、期限を無くし node・work 上限だけで打ち切る。
 // `root_retsq_line` が false なら、証明直後の返却則の読みを使わずに構築した手順の手数を返す。
-int KhPlies(const char* sfen, bool root_retsq_line = true) {
+int KhPlies(const char* sfen, bool root_retsq_line = true, bool redundant_interposition = true) {
   const auto saved = Search::Limits;
   Search::Limits = Search::LimitsType{};
   Search::Limits.mate = INT32_MAX;
@@ -93,6 +93,7 @@ int KhPlies(const char* sfen, bool root_retsq_line = true) {
   }
   EngineOption option = *parsed;
   option.enable_root_retsq_line = root_retsq_line;
+  option.enable_pv_redundant_interposition = redundant_interposition;
   KomoringHeights engine;
   engine.Init(option);
   ResultOutput output;
@@ -106,15 +107,16 @@ int KhPlies(const char* sfen, bool root_retsq_line = true) {
   return static_cast<int>(output.pv_size);
 }
 
-// probe の核によるメモ定義の最短手数。打ち切ったら -2、上限内に詰みがなければ -1。
-int OraclePlies(const char* sfen, int max_cap) {
+// probe の核によるメモ定義の最短手数。`memo_rule` が false なら、全ての合駒を数えた最短手数。
+// 打ち切ったら -2、上限内に詰みがなければ -1。
+int OraclePlies(const char* sfen, int max_cap, bool memo_rule = true) {
   Position pos;
   StateInfo state_info;
   pos.set(sfen, &state_info, Threads[0]);
   Node root{pos, pos.in_check() ? NodeType::kAndNode : NodeType::kOrNode};
   ExactSolver solver{2'000'000, 20'000};
   solver.AddBaseBloom(root.BoardKey());
-  return solver.Shortest(root, max_cap, true);
+  return solver.Shortest(root, max_cap, memo_rule);
 }
 
 // 証明できたメモ定義の最短手数。T(P) は根から horizon 手の地平まで探す。打ち切ったら -2、上限内に詰みがなければ -1、
@@ -184,6 +186,30 @@ TEST(MateLengthOracle, AirDropShortenedByCapturedPieceIsFutile) {
   EXPECT_EQ(OraclePlies(kSfen, 6), 4);
   EXPECT_EQ(KhPlies(kSfen), 2);
   EXPECT_EQ(KhPlies(kSfen, /*root_retsq_line=*/false), 2);
+}
+
+// `PvRedundantInterposition` が false なら、根の読みも、読みを切った構築も、全ての合駒を数えた最短手数を返す。
+// 1 つ目は、構築の証明の修復が G*5b を無駄合として除いていた局面。2 つ目は、初手の後に無駄合だけが残る局面。
+// 3 つ目は玉方の根である。
+TEST(MateLengthOracle, PlainSettingCountsEveryDrop) {
+  struct Case {
+    const char* sfen;
+    int reduced;
+    int plain;
+  };
+  for (const Case& c : {
+           Case{"7n1/7P1/5kl2/3+R4P/5+B3/5PpSr/4l2s1/9/9 b Lb4g2s3nl14p 1", 5, 7},
+           Case{"9/9/9/9/4BB3/5+R3/8k/9/6S2 b r4g3s4n4l18p 5", 1, 5},
+           Case{"9/9/9/5B3/R8/9/8k/6S2/7LP w r 1", 2, 4},
+       }) {
+    SCOPED_TRACE(c.sfen);
+    EXPECT_EQ(OraclePlies(c.sfen, c.plain + 2, /*memo_rule=*/false), c.plain);
+    for (const bool root_retsq_line : {true, false}) {
+      SCOPED_TRACE(root_retsq_line);
+      EXPECT_EQ(KhPlies(c.sfen, root_retsq_line, /*redundant_interposition=*/true), c.reduced);
+      EXPECT_EQ(KhPlies(c.sfen, root_retsq_line, /*redundant_interposition=*/false), c.plain);
+    }
+  }
 }
 
 // S*2c 2e2c の後は T(P)=T(P返却)=6 で、S*2c はメモ定義では無効合かつ無駄合(L=6 <= M+2=6)である。最短の続きは

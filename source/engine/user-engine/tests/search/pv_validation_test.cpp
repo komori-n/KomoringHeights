@@ -84,6 +84,33 @@ TEST(PvValidation, FinalVerifierDistinguishesCertifiedStrictInvalidAndStopped) {
   EXPECT_EQ(n->GetPathKey(), path);
 }
 
+// 打合を全て数える区間では、打合だけが残る局面を終端と認めない。
+TEST(PvValidation, FinalVerifierAcceptsOnlyRealMateWhenDropsCount) {
+  using diagnostic::FinalPvTerminal;
+  struct Case {
+    const char* sfen;
+    const char* line;
+    FinalPvTerminal terminal;
+  };
+  constexpr const char* kDescending = "9/5+B3/1S7/p8/k8/9/2G6/9/9 b 2Rb3g3s4n4l17p 1";
+  for (const Case& c : {
+           Case{kDescending, "7g8f 9e8d R*8e 8d7c R*7d 7c6b 7d7b+", FinalPvTerminal::kStrict},
+           Case{kDescending, "R*8e 9e8e R*8f 8e9e 4b5a", FinalPvTerminal::kDescendingLongEffect},
+           Case{"9/9/9/2+R6/5S3/5k1+P1/5B2R/9/9 b b4g3s4n4l17p 1",
+                "2f3f 4f5g 4g6i 5g4h 7d7h 4h3i 1g3g 3i2i 7h3h 2i1i 3g1g", FinalPvTerminal::kImmediate},
+           Case{"l5k1l/4B4/r3n+B3/ppsg1G1p1/4P4/4sP3/PPN1g1p2/2G4Rp/L1K5L b N6P2sn3p 145", "N*2c 3a2b 4d3c 2b1b 2h1h",
+                FinalPvTerminal::kActualCaptureTree},
+       }) {
+    SCOPED_TRACE(c.line);
+    ::TestNode n{c.sfen, NodeType::kOrNode};
+    const auto pv = ParseValidatedMoves(*n, c.line);
+    const auto verify = [&] { return diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr); };
+    EXPECT_EQ(verify(), c.terminal);
+    const detail::CountDropsScope count_drops_scope{true};
+    EXPECT_EQ(verify(), c.terminal == FinalPvTerminal::kStrict ? c.terminal : FinalPvTerminal::kInvalid);
+  }
+}
+
 // 返却則は移動合を無駄合にしない。応手が移動合だけでも、無駄合の打合が混ざっても、移動合を取るまで手順は終わらない。
 // 後の4局面は取り返しても詰まない。5b へ寄る4駒はほかの3駒が 5b を守り、3d3e を 5e3e と取ると飛車が角の利きを塞ぎ、
 // 3e3f を取る王手駒は角に pin され、P*6a を竜で取ると玉が取り返せる。
@@ -154,7 +181,10 @@ TEST(PvValidation, FinalVerifierUsesExistingHistoryForCertification) {
   past.set("6pk1/6l1P/8+P/9/9/9/9/7R1/9 w r2b4g4s4n3l15p 1", &past_state, nullptr);
   auto* previous = n.Pos().state()->previous;
   n.Pos().state()->previous = &past_state;
-  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, {}, true, kAlwaysTrue, nullptr), FinalPvTerminal::kInvalid);
+  // 形の判定だけを見る。返却則の問いは終端の局面の値を読み、履歴は前提の検査が受け持つ。
+  diagnostic::FinalPvOptions shape_only;
+  shape_only.return_rule_reads = 1;
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, {}, true, kAlwaysTrue, nullptr, shape_only), FinalPvTerminal::kInvalid);
   EXPECT_EQ(n.Pos().state()->previous, &past_state);
   n.Pos().state()->previous = previous;
 }
@@ -970,6 +1000,29 @@ TEST(PvValidation, FinalVerifierRejectsReturnRuleNonZeroTerminal) {
   ::TestNode n{"9/5+B3/1S7/p8/k8/9/2G6/9/9 b 2Rb3g3s4n4l17p 1", NodeType::kOrNode};
   const auto pv = ParseValidatedMoves(*n, "R*8e 9e8e R*8f");
   EXPECT_EQ(diagnostic::VerifyFinalPv(*n, pv, true, kAlwaysTrue, nullptr), diagnostic::FinalPvTerminal::kInvalid);
+}
+
+// やねうら王 mate7-05#87013。玉まで6升空く王手は合の組み合わせが多く、形の判定の歩数が尽きる。
+// 尽きた時点で不合格にすると、根の返却則の1手を捨てて7手を返していた。
+TEST(PvValidation, FinalVerifierAsksReturnRuleWhenShapeStepsRunOut) {
+  ::TestNode n{"1k6l/1Bn1p2+R1/P1+N5p/2p3p2/lSs5P/1P4P2/+p2SG4/2G6/L1K5L b Prb2gs2n8p 173", NodeType::kOrNode};
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, ParseValidatedMoves(*n, "2b1a"), true, kAlwaysTrue, nullptr),
+            diagnostic::FinalPvTerminal::kReturnRule);
+}
+
+// 歩数の上限は形の判定だけに掛け、返却則の問いは値が 0 の終端だけを認める。
+TEST(PvValidation, FinalVerifierWithoutShapeStepsAcceptsOnlyReturnRuleTerminal) {
+  ::TestNode n{"9/5+B3/1S7/p8/k8/9/2G6/9/9 b 2Rb3g3s4n4l17p 1", NodeType::kOrNode};
+  diagnostic::FinalPvOptions options;
+  options.shape_steps = 0;
+  const auto mate = ParseValidatedMoves(*n, "R*8e 9e8e R*8f 8e9e 4b5a");
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, mate, true, kAlwaysTrue, nullptr, options),
+            diagnostic::FinalPvTerminal::kReturnRule);
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, mate, true, kAlwaysFalse, nullptr, options),
+            diagnostic::FinalPvTerminal::kInvalid);
+  const auto incomplete = ParseValidatedMoves(*n, "R*8e 9e8e R*8f");
+  EXPECT_EQ(diagnostic::VerifyFinalPv(*n, incomplete, true, kAlwaysTrue, nullptr, options),
+            diagnostic::FinalPvTerminal::kInvalid);
 }
 
 TEST(PvValidation, ActualCaptureTreeRejectsEscapeAndRepetition) {

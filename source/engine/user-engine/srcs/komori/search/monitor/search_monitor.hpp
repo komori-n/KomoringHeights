@@ -51,6 +51,9 @@ class SearchMonitor {
 
   TimePoint ElapsedMs() const { return counter_.ElapsedMs(); }
 
+  /// `ElapsedMs()` と同じ時計の現在時刻。探索の期限は、実時計を直に読まず、この時計で決めて確かめる。
+  NodeCounter::Clock::time_point Now() const { return counter_.CurrentTime(); }
+
   /// 全体deadlineの残時間。ノードカウンターとは異なる時計の場合も停止判定に従う。
   TimePoint RemainingMs(std::uint32_t thread_id) const { return stopper_.RemainingMs(thread_id); }
 

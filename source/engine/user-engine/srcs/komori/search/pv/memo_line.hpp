@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <unordered_set>
 #include <vector>
@@ -19,6 +20,13 @@
 #include "komori/shogi/typedefs.hpp"
 
 namespace komori::search::memo_exact {
+
+/// `ExtractRetSqBoundLine` の読みの上限。
+struct BoundLineLimits {
+  std::uint64_t total{1'000'000};
+  std::uint64_t question{100'000};  ///< 問い 1 つ
+  std::uint64_t shorter{10'000};    ///< 手順の局面へ進むたびに、2 手以上短く詰むかを問う 1 つ
+};
 
 // 手順の取り出しは、返却則の問いに答える探索器(`ExactSolver` か `RetSqDfpn`)のどちらでも行える。
 namespace detail {
@@ -62,7 +70,7 @@ bool VisitRetSqLongestReplies(Solver& solver, Node& n, int v, Visit&& visit) {
     if (m == proven) {
       continue;
     }
-    if (is_drop(m) && IsInterposition(n, m)) {
+    if (search::detail::MayBeRedundantDrop(n, m)) {
       has_drop = true;
       continue;
     }
@@ -152,6 +160,85 @@ class ZeroUnusedLineSearch {
   MovesFromRoot line_;
   std::unordered_set<Key> dead_ends_;
 };
+
+/// 最短手数の決まらない局面から、詰むと示した手数にちょうど届く手順を探す。
+class BoundLineSearch {
+ public:
+  static constexpr int kNotShown = std::numeric_limits<int>::max();
+
+  BoundLineSearch(RetSqDfpn& solver, Node& n, RetSqDfpn::Clock::time_point deadline, const BoundLineLimits& limits)
+      : solver_{solver}, n_{n}, deadline_{deadline}, limits_{limits}, end_{solver.TotalReads() + limits.total} {}
+
+  /// 今の局面が詰むと示した手数。`len` 手なら、その手順を `Line()` へ足す。`len` 手以内に詰むと示せなければ kNotShown。
+  int Search(int len) {
+    auto r = Ask(len - 2, limits_.shorter);
+    const bool shortest = !r.ok && solver_.Settled();
+    if (!r.ok) {
+      r = Ask(len, limits_.question);
+    }
+    if (!r.ok || r.len < len || len == 0) {
+      return r.ok ? r.len : kNotShown;
+    }
+    if (n_.GetNodeType() == NodeType::kAndNode) {
+      return SearchReplies(len, shortest);
+    }
+    const int rest = SearchAfter(r.best, len - 1);
+    return rest == kNotShown ? kNotShown : rest + 1;
+  }
+
+  const MovesFromRoot& Line() const { return line_; }
+
+ private:
+  RetSqDfpn::WithinResult Ask(int cap, std::uint64_t reads) {
+    const auto limit = std::min(solver_.TotalReads() + reads, end_);
+    solver_.ResetBudget(limit - std::min(limit, solver_.TotalReads()), deadline_);
+    const auto r = solver_.Within(n_, cap);
+    if (solver_.Exhausted() && solver_.TotalReads() <= limit) {
+      // 上限の前に打ち切られたのは、期限か停止のためである。探索器はどちらも間引いて確かめるので、次の問いは読めてしまう。
+      end_ = 0;
+    }
+    return r;
+  }
+
+  int SearchReplies(int len, bool shortest) {
+    const auto lasts = [&](Move m) { return SearchAfter(m, len - 1) == len - 1; };
+    // 最短が決まらなければ、合が無駄合かどうかも決まらない。無駄合にならない、合以外の応手を先に選ぶ。
+    for (const bool drops : {false, true}) {
+      if (shortest) {
+        break;
+      }
+      for (const Move m : LegalMovesOrdered(n_)) {
+        if (search::detail::MayBeRedundantDrop(n_, m) == drops && lasts(m)) {
+          return len;
+        }
+      }
+      // どの応手も `len` 手に届かないと分かった後は、短く詰むことを示しやすい。
+      if (const auto r = Ask(len - 2, limits_.question); r.ok) {
+        return r.len;
+      }
+      shortest = solver_.Settled();
+    }
+    return shortest && VisitRetSqLongestReplies(solver_, n_, len, lasts) ? len : kNotShown;
+  }
+
+  int SearchAfter(Move m, int len) {
+    const auto size = line_.size();
+    line_.Push(m);
+    const auto scope = n_.DoMoveScoped(m);
+    const int shown = Search(len);
+    if (shown != len) {
+      line_.clear_after(size);
+    }
+    return shown;
+  }
+
+  RetSqDfpn& solver_;
+  Node& n_;
+  const RetSqDfpn::Clock::time_point deadline_;
+  const BoundLineLimits limits_;
+  std::uint64_t end_;  ///< 読みの合計の上限。0 なら打ち切った
+  MovesFromRoot line_;
+};
 }  // namespace detail
 
 /**
@@ -195,6 +282,27 @@ std::optional<MovesFromRoot> ExtractRetSqShortestLine(Solver& solver,
     line.Push(move);
   }
   return line;
+}
+
+/**
+ * `solver` が `len` 手以内に詰むと答えた `n` から、最短手数が決まっていなくても手順を取り出す。玉方がどう応じても手順の
+ * 手数以内に詰むと示してあり、手順は `len` 手より長くならない。たどる間に短く詰むと分かれば、その手数の手順にする。
+ * 読みが尽きれば nullopt。手順の検査は呼び出し側が行う。
+ */
+inline std::optional<MovesFromRoot> ExtractRetSqBoundLine(RetSqDfpn& solver,
+                                                          Node& n,
+                                                          int len,
+                                                          RetSqDfpn::Clock::time_point deadline,
+                                                          const BoundLineLimits& limits = {}) {
+  detail::BoundLineSearch search{solver, n, deadline, limits};
+  while (len != detail::BoundLineSearch::kNotShown) {
+    const int shown = search.Search(len);
+    if (shown == len) {
+      return search.Line();
+    }
+    len = shown;
+  }
+  return std::nullopt;
 }
 
 /**

@@ -48,6 +48,8 @@ class NodeCounter {
     hist_idx_ = 0;
   }
 
+  Clock::time_point CurrentTime() const { return now_(); }
+
   /// ミリ秒単位の経過時間。
   TimePoint ElapsedMs() const {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now_() - start_time_).count();

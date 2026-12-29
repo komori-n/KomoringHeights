@@ -3,6 +3,27 @@ pv_single_thread_heavy_regressions:
   time_limit: 120000
   # 並列に流したときに全体が短くなるよう、時間の長い順に並べる。
   tests:
+    # 図巧31番(最短31手)。根の返却則の読みの2回目は、31手以内に詰むことを約65万読みで示し、29手の問いで500万読みを
+    # 使い切る。示した31手を捨てると、33手の証明からの構築は33手を返す。
+    - name: zukou31-second-root-read-shows-shorter-mate
+      sfen: n1gg5/1pPS5/3r5/kLRp5/2+B1Nb3/9/9/9/9 b N2g3sn3l15p 1
+      result: proven
+      mate_len: 31
+    # やねうら王 mate9-07#93262(9手詰)。読みを切った構築は 8b7b+ の17手で総枠を使い切る。その後の探索は 8b7b+ から15手
+    # 以内に詰むと示すが、8b7b+ 後の証明駒は完成鎖と同じである。短い証明を完成鎖の entry へ書いて失うと、根の手を選べず
+    # 17手を返す。残すと、続く探索が見つける 3c3b+ の9手の証明から構築し直す。
+    - name: yane-mate9-07-93262-proof-beside-complete-chain
+      sfen: l7l/1Rr2kgP1/p1gp1pP2/3s2Spp/2p3p2/4P4/PS1G4P/4K4/LN6L b 2BGS3N4P2p 115
+      engine_opts:
+        SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+      result: proven
+      mate_len: 9
+    # 無双8番。根の返却則の読みの2回目は、25手の問いで500万読みを使い切り、短い詰みを示さない。続けて長い手数から問うと、
+    # 31手以内に詰むことを約5万読みで示す。示さなければ、35手の証明からの構築は33手を返す。
+    - name: musou8-long-side-question-shows-shorter-mate
+      sfen: 1p2l1knn/R2+B2g1p/9/5bl1L/6p1R/6g2/4+p2N1/9/5L3 b Gg4sn14p 1
+      result: proven
+      mate_len: 31
     # v6 unsound rank 11(返却則の最短21手)。7b7f+ 後の AND で、有効応手の上界を縮めると(#1501)6f の空中の合は
     # TightenKeptDropsByRetSq で上界を縮めないと除けない。その前に session の返却則の読み数を尽くすと、6f の合を
     # 残して25手を返していた。読み切れなかった局面を上限ごとに読み直さなければ、読み数は 7b7f+ 後まで残る。

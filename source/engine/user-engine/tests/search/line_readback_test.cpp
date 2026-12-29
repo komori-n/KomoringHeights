@@ -136,9 +136,14 @@ TEST_F(LineReadbackTest, AsksWholePositionWhenInterpositionLastsLonger) {
   LineReadbackLimits limits;
   limits.whole = limits.detour = 1;  // 終わりの 3 手より手前は、応手ごとに分けないと決まらない。
   limits.near_len = 3;
-  const auto shorter = Shorten(n, {"1b2b", "G*1c", "S*2c", "1d2e", "5c2f", "2e2d", "1a1c", "2d1c", "G*1d"}, limits);
+  const auto line = {"1b2b", "G*1c", "S*2c", "1d2e", "5c2f", "2e2d", "1a1c", "2d1c", "G*1d"};
+  const auto shorter = Shorten(n, line, limits);
   ASSERT_TRUE(shorter.has_value());
   EXPECT_EQ(shorter->size(), 7U);
+
+  // 打合を全て数えれば、この 9 手が最短である。
+  const detail::CountDropsScope count_drops_scope{true};
+  EXPECT_FALSE(Shorten(n, line, limits).has_value());
 }
 
 // 読みが尽きて上界が緩いと、初めに替えた手順は真の最短より短いことがある(この例では 7 手)。

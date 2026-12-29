@@ -98,6 +98,8 @@ class RetSqDfpn {
   bool Settled() const { return !exhausted_; }
   std::uint64_t TotalReads() const { return reads_; }
   std::uint64_t TableBytes() const { return table_.Bytes(); }
+  /// 期限を確かめる時計を替える。
+  void SetClock(std::function<Clock::time_point()> now) { now_ = std::move(now); }
   /// 1024 読みごとに呼ぶ停止判定。true を返したら読みの上限と同じく `Exhausted()` で打ち切る。
   void SetStopCheck(std::function<bool(std::uint64_t)> stop_check) { stop_check_ = std::move(stop_check); }
   void ResetBudget(std::uint64_t reads, Clock::time_point deadline) {
@@ -123,18 +125,28 @@ class RetSqDfpn {
     int Floor(NodeType type) const { return no + 1 + ((no + (type == NodeType::kOrNode ? 0 : 1)) & 1); }
   };
   enum class Order { kShortestFirst, kLongestFirst };
+  /// 答えの出た問いの読み。`last` は最後の問い、`earlier` はそれより前の問いの合計。
+  struct AnsweredReads {
+    std::uint64_t last{0};
+    std::uint64_t earlier{0};
+  };
 
   /// `range` が 1 つに決まるまで、端の手数から順に問う。読みが尽きたら、そこまで狭めて false を返す。
   bool Settle(Node& n, LengthRange& range, Order order) {
+    answered_ = {};
     for (int floor = range.Floor(n.GetNodeType()); floor < range.yes; floor = range.Floor(n.GetNodeType())) {
+      const auto before = reads_;
       const auto r = Within(n, order == Order::kShortestFirst ? floor : range.yes - 2);
       if (exhausted_) {
         return false;
       }
+      answered_ = {reads_ - before, answered_.last + answered_.earlier};
       (r.ok ? range.yes : range.no) = r.len;
     }
     return true;
   }
+  /// 最後の `Settle` のもの。
+  const AnsweredReads& Answered() const { return answered_; }
 
  private:
   static constexpr int kMaxLen = 20000;
@@ -452,7 +464,7 @@ class RetSqDfpn {
   bool CountRead() {
     ++reads_;
     if (reads_ > read_limit_ ||
-        ((reads_ & 1023) == 0 && (Clock::now() >= deadline_ || (stop_check_ && stop_check_(reads_))))) {
+        ((reads_ & 1023) == 0 && (now_() >= deadline_ || (stop_check_ && stop_check_(reads_))))) {
       exhausted_ = true;
     }
     return !exhausted_;
@@ -517,7 +529,6 @@ class RetSqDfpn {
         m != MOVE_NONE && n.Pos().template pseudo_legal_s<true>(m) && n.Pos().legal(m) && n.Pos().gives_check(m);
     return valid ? std::optional{m} : std::nullopt;
   }
-  static bool IsDropReply(const Node& n, Move m) { return is_drop(m) && IsInterposition(n, m); }
 
   /// 王手 `m` に対する応手の数。同じ升の合は 1 つと数える。
   static int CountReplies(Node& n, Move m) {
@@ -589,8 +600,9 @@ class RetSqDfpn {
     for (const Move m : moves) {
       const auto scope = n.DoMoveScoped<kSkipRepetitionJudge>(m);
       const MoveList<EVASIONS> evasions{n.Pos()};
-      if (std::any_of(evasions.begin(), evasions.end(),
-                      [&](const ExtMove& e) { return n.Pos().legal(e.move) && !IsDropReply(n, e.move); })) {
+      if (std::any_of(evasions.begin(), evasions.end(), [&](const ExtMove& e) {
+            return n.Pos().legal(e.move) && !detail::MayBeRedundantDrop(n, e.move);
+          })) {
         refuted.len = std::min(refuted.len, 2);
         continue;
       }
@@ -739,7 +751,7 @@ class RetSqDfpn {
     AndFrame f{cap, leaves_.size(), 0, {}, 0};
     LoadChildren(n, moves);
     for (std::size_t i = 0; i < moves.size(); ++i) {
-      if (IsDropReply(n, moves[i])) {
+      if (detail::MayBeRedundantDrop(n, moves[i])) {
         continue;
       }
       if (cap == 0) {
@@ -793,7 +805,7 @@ class RetSqDfpn {
   void AddGroups(const Node& n, const std::vector<Move>& moves, AndFrame& f) {
     std::array<bool, SQ_NB> seen{};
     for (const Move first : moves) {
-      if (!IsDropReply(n, first) || seen[to_sq(first)]) {
+      if (!detail::MayBeRedundantDrop(n, first) || seen[to_sq(first)]) {
         continue;
       }
       seen[to_sq(first)] = true;
@@ -1100,7 +1112,7 @@ class RetSqDfpn {
     returned.fill(-1);
     rs.reserve(moves.size());
     for (const Move m : moves) {
-      RetResp x{m, IsDropReply(n, m), false, false, 0, cap + 2};
+      RetResp x{m, detail::MayBeRedundantDrop(n, m), false, false, 0, cap + 2};
       const auto l = shortest(Kind::kReply, m, 2, 1);
       if (!l) {
         return false;
@@ -1167,7 +1179,7 @@ class RetSqDfpn {
     if (!is(false, Kind::kReply, m, v - 3)) {
       return MOVE_NONE;
     }
-    if (!IsDropReply(n, m)) {
+    if (!detail::MayBeRedundantDrop(n, m)) {
       return m;
     }
     // 同じ升の合がどれも v 手以内で、返却局面が v 手以上なら、無効合でない。空中の合は、取って駒を持ったままでも
@@ -1177,7 +1189,7 @@ class RetSqDfpn {
     const bool holds =
         is(false, Kind::kReturned, m, v - 2) && (!air || is(false, Kind::kRecapture, m, v - 2)) &&
         std::all_of(moves.begin(), moves.end(), [&](Move x) {
-          const bool drop = IsDropReply(n, x);
+          const bool drop = detail::MayBeRedundantDrop(n, x);
           if (drop && to_sq(x) == to_sq(m)) {
             return is(true, Kind::kReply, x, v - 1);
           }
@@ -1220,8 +1232,10 @@ class RetSqDfpn {
   std::uint64_t reads_{0};
   std::uint64_t read_limit_{0};
   Clock::time_point deadline_{Clock::time_point::max()};
+  std::function<Clock::time_point()> now_{Clock::now};
   std::function<bool(std::uint64_t)> stop_check_;
   bool exhausted_{false};
+  AnsweredReads answered_{};
 };
 
 }  // namespace komori::search::memo_exact

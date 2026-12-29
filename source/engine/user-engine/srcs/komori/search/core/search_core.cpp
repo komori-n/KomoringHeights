@@ -566,6 +566,7 @@ void SearchCore::TickBlockingProgress() {
 memo_exact::ExactSolver SearchCore::MakeMemoExactSolver(std::uint64_t read_limit) {
   memo_exact::ExactSolver solver{read_limit / construction_read_divisor_,
                                  memo_exact::ExactSolver::Clock::time_point::max()};
+  solver.SetClock([this] { return monitor_.Now(); });
   solver.SetProgress([this] { monitor_.TickPvProgress(thread_id_); });
   solver.SetStopCheck([this](std::uint64_t reads) {
     return ShouldStopShared() || PvWorkBudget::TotalExhausted(PvWorkBudget::End(TotalPvNodes(), reads));

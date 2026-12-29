@@ -106,6 +106,7 @@ struct LengthCase {
   const char* sfen;
   NodeType type;
   int len;
+  bool count_drops{false};
 };
 std::ostream& operator<<(std::ostream& os, const LengthCase& c) {
   return os << c.sfen;
@@ -115,6 +116,7 @@ class RetSqDfpnLengthTest : public testing::TestWithParam<LengthCase> {};
 
 TEST_P(RetSqDfpnLengthTest, SettlesFromEitherEnd) {
   const auto& c = GetParam();
+  const detail::CountDropsScope count_drops_scope{c.count_drops};
   for (const Order order : {Order::kShortestFirst, Order::kLongestFirst}) {
     ::TestNode n{c.sfen, c.type};
     const auto depth = n->GetDepth();
@@ -141,7 +143,10 @@ INSTANTIATE_TEST_SUITE_P(
         LengthCase{"CaptureQuestion", "9/9/4B2+N1/6ng1/7k1/9/8g/5+R3/8L b rb2g4s2n3l18p 1", NodeType::kOrNode, 13},
         // v6 unsound rank 3236。深さ優先では、返却局面の入れ子が深くなる。
         LengthCase{"DeepReturns", "9/9/9/3R5/6+N2/5B3/3B1k3/4+s1N2/3R5 b 4g3s2n4l18p 1", NodeType::kOrNode, 13},
-        LengthCase{"Quiet", "9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1", NodeType::kOrNode, 15}),
+        LengthCase{"Quiet", "9/9/9/9/9/+R8/2B+SgG3/4k4/9 b rb2g3s4n4l18p 1", NodeType::kOrNode, 15},
+        // 打合を全て数える区間。返却則では 1 手と 6 手になる。
+        LengthCase{"PlainDropOnly", "9/9/9/9/4BB3/5+R3/8k/9/6S2 b r4g3s4n4l18p 5", NodeType::kOrNode, 5, true},
+        LengthCase{"PlainKeptDrop", "8+R/7G1/4+B4/8k/9/6R2/9/9/9 w Sb3g3s4n4l18p 2", NodeType::kAndNode, 8, true}),
     [](const auto& info) { return info.param.name; });
 
 TEST(RetSqDfpnTest, ContinuesFromTableAfterBudgetRunsOut) {

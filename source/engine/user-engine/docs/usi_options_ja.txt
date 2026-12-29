@@ -9,7 +9,7 @@ NodesLimit              探索局面数制限(0で無制限)
 PvInterval              探索情報の表示間隔(ミリ秒)
 PvMode                  最終手順構築のモード
 PvConstructionIteration 手順構築の追加反復回数
-PvRedundantInterposition 無駄合候補の除外
+PvRedundantInterposition 無駄合の除外
 SearchParameterFile     探索パラメータファイル
 ScoreCalculation        評価値の計算方法
 RootIsAndNodeIfChecked  王手中は手番側を玉方にする

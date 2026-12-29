@@ -97,12 +97,13 @@ class KomoringHeights {
   void Clear();
 
   /// 全探索スレッド停止後、探索開始直前にメインスレッドから呼ぶ。
-  /// node_limit 未指定時は初期化時の設定を使う。
+  /// node_limit 未指定時は初期化時の設定を使う。`now` は期限と経過時間を測る時計(ms)で、空なら実時計を使う。
   void NewSearch(Position& pos,
                  EngineOutputInterface& output,
                  const NodeCounters& nodes,
                  std::atomic_bool& stop,
-                 std::optional<std::uint64_t> node_limit = std::nullopt);
+                 std::optional<std::uint64_t> node_limit = std::nullopt,
+                 PeriodicAlarm::Now now = {});
 
   void SetFixtureHistory(const std::string& sfen, const std::vector<Move>& moves);
 
@@ -265,18 +266,33 @@ class KomoringHeights {
                                                          std::uint32_t thread_id,
                                                          MateLen proven_len,
                                                          bool* no_shorter);
+  /// 手順構築の期限を、`go mate` の時間までに残る時間の 1/`reserve_divisor` を残して延ばし、延ばした期限を返す。
+  std::chrono::steady_clock::time_point ExtendPvDeadline(int reserve_divisor);
+  /// 玉方の根で、最善の手順が最長の応手だと確かめる。構築が期限で切れていたら、残りの時間で根を読み、もっと長く受ける
+  /// 応手が見つかる間は、それを構築して最善の手順を選び直す。確かめられなければ false。
+  bool ConfirmLongestReply(Node& n, std::uint32_t thread_id);
   /// 検査済みの `line` を根の手の手順として確定し、`exit` を構築の出口として報告する。
   void FreezeRootLine(Node& n, const MovesFromRoot& line, const char* exit);
   /// 検査済みの `line` を最善の根の手の手順にする。
   void ShowRootLine(Node& n, const MovesFromRoot& line);
   /// 構築を終えた長い手順を返却則で読み戻し、短くできれば替える。
   void ShortenByReadback(Node& n, std::uint32_t thread_id);
+  /// 構築した手順が、返却則の読みで取り置いた手順(`root_bound_line_`)より長いか、構築に失敗していれば替える。
+  void AdoptRootBoundLine(Node& n);
 
+  /// 玉方の根で、最善の手順より証明の手数が長い未構築の応手のうち、`preferred` か、無ければ最初のもの。
+  std::optional<std::pair<ExtMove, tt::SearchResult>> FindLongerUnsearchedReply(Node& n,
+                                                                                std::uint32_t thread_id,
+                                                                                Move preferred);
+
+  /// 玉方の根の応手 `ext_move` に、構築した応手の最長より短い詰みが無いと分かっていれば、`reply_has_no_shorter_mate` に
+  /// true を渡す。
   void HandleFinalizedChild(Node& n,
                             ExtMove ext_move,
                             tt::SearchResult child_result,
                             LocalExpansion& local_expansion,
-                            std::uint32_t thread_id);
+                            std::uint32_t thread_id,
+                            bool reply_has_no_shorter_mate = false);
 
   bool ShouldContinueMateSearch(std::uint32_t thread_id);
 
@@ -289,7 +305,7 @@ class KomoringHeights {
     bool from_certificate{};
   };
   /// 根の PV が最終検証に落ちたら、TT から読み直した証明の手順に替える。
-  FinalMatePv ResolveFinalMatePv(Node& n, MovesFromRoot best_pv, bool mate_search);
+  FinalMatePv ResolveFinalMatePv(Node& n, MovesFromRoot best_pv);
   bool ExcludeUnverifiableBestMove(Node& n, std::uint32_t thread_id);
   /// 最終結果を決定して出力する。停止は呼び出し側が行う。最終応答後にPost fixtureを取得する場合だけPVの手数を返す。
   std::optional<std::size_t> OutputFinalResult(Node& n);
@@ -353,10 +369,11 @@ class KomoringHeights {
   std::optional<std::uint64_t> deferred_pre_pv_proof_nodes_;  ///< 構築の前の探索を省いた最初の証明の node 数
   bool yield_proof_searched_{false};                          ///< 構築が譲った後に、根の PV の改善の前の探索を済ませた
   bool root_retsq_line_attempted_{false};
-  int root_proof_plies_{0};                   ///< 根の最初の証明の手数
-  std::optional<int> root_retsq_floor_;       ///< 返却則の読みが尽きたときの最短手数の下界
-  Move root_retsq_line_move_{MOVE_NONE};      ///< 返却則の読みで手順を確定した根の手
-  Move proof_searched_root_move_{MOVE_NONE};  ///< 短い証明を探し終えて選んだ根の手
+  int root_proof_plies_{0};                       ///< 根の最初の証明の手数
+  std::optional<int> root_retsq_floor_;           ///< 返却則の読みが尽きたときの最短手数の下界
+  Move root_retsq_line_move_{MOVE_NONE};          ///< 返却則の読みで手順を確定した根の手
+  std::optional<MovesFromRoot> root_bound_line_;  ///< 返却則の読みが尽きる前に、証明より短く詰むと示した手順
+  Move proof_searched_root_move_{MOVE_NONE};      ///< 短い証明を探し終えて選んだ根の手
 };
 }  // namespace komori::search
 

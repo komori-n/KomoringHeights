@@ -244,6 +244,8 @@ class ExactSolver {
   }
   /// 1読みごとに呼ぶ。時計の確認の間引きは呼び出し側が行う。読みの途中でも進捗表示を止めないために使う。
   void SetProgress(std::function<void()> progress) { progress_ = std::move(progress); }
+  /// 期限を確かめる時計を替える。
+  void SetClock(std::function<Clock::time_point()> now) { now_ = std::move(now); }
   /// 4096読みごとに呼ぶ停止判定。true を返したら読みの上限と同じく `Exhausted()` で打ち切る。
   void SetStopCheck(std::function<bool(std::uint64_t)> stop_check) { stop_check_ = std::move(stop_check); }
   const std::function<bool(std::uint64_t)>& StopCheck() const { return stop_check_; }
@@ -279,7 +281,7 @@ class ExactSolver {
     ++reads_;
     // 表の領域は 256 読みごとに見る。その間に足す局面は読み 1 回につき数件で、上限を超える量は数十 KiB にとどまる。
     if (reads_ > budget_ ||
-        ((reads_ & 4095) == 0 && (Clock::now() > deadline_ || (stop_check_ && stop_check_(total_reads_)))) ||
+        ((reads_ & 4095) == 0 && (now_() > deadline_ || (stop_check_ && stop_check_(total_reads_)))) ||
         ((reads_ & 255) == 1 && TableBytes() >= table_byte_limit_)) {
       exhausted_ = true;
       return kExhausted;
@@ -416,7 +418,7 @@ class ExactSolver {
       return true;
     }
     for (const auto& e : MoveList<LEGAL_ALL>(n.Pos())) {
-      if (is_drop(e.move) && IsInterposition(n, e.move)) {
+      if (detail::MayBeRedundantDrop(n, e.move)) {
         continue;
       }
       const auto scope = n.DoMoveScoped(e.move);
@@ -527,7 +529,7 @@ class ExactSolver {
 
   static bool HasNonDropReply(const Node& n) {
     for (const auto& ext : MoveList<EVASIONS>(n.Pos())) {
-      if (n.Pos().legal(ext.move) && !(is_drop(ext.move) && IsInterposition(n, ext.move))) {
+      if (n.Pos().legal(ext.move) && !detail::MayBeRedundantDrop(n, ext.move)) {
         return true;
       }
     }
@@ -670,7 +672,7 @@ class ExactSolver {
     std::vector<bool> captured_first;
     captured_first.reserve(moves.size());
     for (const Move e : moves) {
-      RetResp x{e, is_drop(e) && IsInterposition(n, e), false, false, 0, cap + 2};
+      RetResp x{e, detail::MayBeRedundantDrop(n, e), false, false, 0, cap + 2};
       if (x.drop) {
         int delta = 1;
         x.air = IsAirDrop(n, e, delta);
@@ -854,7 +856,7 @@ class ExactSolver {
     std::vector<Move> non_drops;
     std::vector<Move> drops;
     for (const Move e : moves) {
-      (is_drop(e) && IsInterposition(n, e) ? drops : non_drops).push_back(e);
+      (detail::MayBeRedundantDrop(n, e) ? drops : non_drops).push_back(e);
     }
     // 合以外の応手がある cap 0 の局面は、子を読まずに詰まないと決める。根の返却則の読みの約 4 割がこの子の読みだった
     // (v6 unsound rank 2201)。表に残しても引くのに 1 読みかかるので残さない。残すと表の容量で読みが尽きやすくなる。
@@ -1030,6 +1032,7 @@ class ExactSolver {
   int retsq_depth_limit_{kRetSqDepthLimit};
   std::uint64_t budget_{0};
   Clock::time_point deadline_;
+  std::function<Clock::time_point()> now_{Clock::now};
   std::uint64_t reads_{0};
   std::uint64_t total_reads_{0};
   std::uint64_t table_byte_limit_{std::numeric_limits<std::uint64_t>::max()};

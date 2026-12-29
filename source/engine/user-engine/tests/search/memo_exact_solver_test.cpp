@@ -87,6 +87,20 @@ TEST(MemoExactSolverTest, RetSqKeepsDropWhoseReturnedPositionIsLonger) {
   EXPECT_EQ(solver.Cutoffs(), 0U);
 }
 
+// 初手の後に無駄合だけが残る 1 手詰は、打合を全て数える区間では 5 手になる。
+TEST(MemoExactSolverTest, CountsDropsAsRepliesInScope) {
+  ::TestNode n{"9/9/9/9/4BB3/5+R3/8k/9/6S2 b r4g3s4n4l18p 5", NodeType::kOrNode};
+  const auto shortest = [&] {
+    return memo_exact::ExactSolver{1000000, memo_exact::ExactSolver::Clock::time_point::max()}.Shortest(*n, 9);
+  };
+  EXPECT_EQ(shortest(), 1);
+  {
+    const detail::CountDropsScope count_drops_scope{true};
+    EXPECT_EQ(shortest(), 5);
+  }
+  EXPECT_EQ(shortest(), 1);
+}
+
 // short1000 rank 284。返却局面の評価中に同じ返却局面と cap へ戻る循環が起きる。循環を「その道では詰まない」と
 // して読み切り、5 手を返す。
 TEST(MemoExactSolverTest, RetSqTreatsReturnedPositionCycleAsNoMate) {

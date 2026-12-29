@@ -18,8 +18,7 @@ from typing import Any, Iterable
 
 import search_settings
 from usi_process import (
-    READYOK_MIN_TIMEOUT_SEC,
-    USIOK_TIMEOUT_SEC,
+    HANDSHAKE_TIMEOUT_SEC,
     HelpFormatter,
     enqueue_output,
     last_info_value,
@@ -983,7 +982,7 @@ def initialize_usi(
     lines: list[str],
 ) -> str | None:
     send(proc, "usi", lines)
-    return read_until(out, lambda line: line == "usiok", USIOK_TIMEOUT_SEC, lines)
+    return read_until(out, lambda line: line == "usiok", HANDSHAKE_TIMEOUT_SEC, lines)
 
 
 def engine_errors(lines: list[str]) -> list[str]:
@@ -1079,17 +1078,9 @@ def configure_engine(
         send(proc, command, lines)
         report["applied"][name] = value
     send(proc, "isready", lines)
-    report["ready"] = read_until(out, lambda line: line == "readyok", ready_timeout_sec(options), lines) is not None
+    report["ready"] = read_until(out, lambda line: line == "readyok", HANDSHAKE_TIMEOUT_SEC, lines) is not None
     report["errors"].extend(error for error in engine_errors(lines) if error not in report["errors"])
     return report
-
-
-def ready_timeout_sec(options: dict[str, str]) -> float:
-    try:
-        hash_mb = int(options.get("USI_Hash", "0"))
-    except (TypeError, ValueError):
-        hash_mb = 0
-    return min(300.0, max(READYOK_MIN_TIMEOUT_SEC, READYOK_MIN_TIMEOUT_SEC + hash_mb / 1024.0))
 
 
 def run_case_in_process(

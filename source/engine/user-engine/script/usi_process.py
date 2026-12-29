@@ -55,10 +55,9 @@ def enqueue_output(proc: subprocess.Popen[str], out: queue.Queue[str | None]) ->
     out.put(None)
 
 
-# 並列に動く検査の負荷で起動や Hash 確保が遅れても handshake を誤って落とさないための下限。
-# engine が終了すれば read_until は待たずに None を返す。
-USIOK_TIMEOUT_SEC = 30.0
-READYOK_MIN_TIMEOUT_SEC = 60.0
+# usiok と readyok を待つ上限。engine が終了すれば read_until は待たずに None を返すので、止まった engine を見限るためだけに使う。
+# 置換表の確保と消去は機械が混むと10倍以上に延びるため、所要時間の見積もりから短く決めない。
+HANDSHAKE_TIMEOUT_SEC = 600.0
 
 
 def read_until(

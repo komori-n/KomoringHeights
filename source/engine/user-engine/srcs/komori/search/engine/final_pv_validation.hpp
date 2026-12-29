@@ -12,10 +12,13 @@ enum class FinalPvTerminal { kInvalid, kStrict, kImmediate, kDescendingLongEffec
 
 /// 形の判定に当たらない終端を返却則の solver で読む上限(読みの回数)。
 inline constexpr std::uint64_t kFinalPvReturnRuleReads = 200'000;
+/// 形の判定の歩数の上限。尽きても不合格にせず、返却則の問いに進む。
+inline constexpr std::uint64_t kFinalPvShapeSteps = 50'000;
 
 struct FinalPvOptions {
   int max_capture_pairs{search::kMaxCaptureTreePairs};
   std::uint64_t return_rule_reads{kFinalPvReturnRuleReads};
+  std::uint64_t shape_steps{kFinalPvShapeSteps};
 };
 
 /// 手順を作った solver とは別の instance の返却則の solver で、終端の玉方の局面の値が 0 と読み切れるか。
@@ -51,12 +54,12 @@ inline FinalPvTerminal VerifyFinalPv(Node& node,
                                      std::string* error,
                                      const FinalPvOptions& options = {}) {
   bool stopped = false;
-  std::uint64_t calls = 0;
-  constexpr std::uint64_t kMaxCalls = 50001;  // 初回の検証確認1回を含む。
   const auto step = [&] {
-    stopped = stopped || calls++ >= kMaxCalls || !consume || !consume();
+    stopped = stopped || !consume || !consume();
     return !stopped;
   };
+  std::uint64_t shape_calls = 0;
+  const auto shape_step = [&] { return shape_calls++ < options.shape_steps && step(); };
   if (!step() || !search::ValidatePvSuffix(node, line, error)) {
     return FinalPvTerminal::kInvalid;
   }
@@ -67,8 +70,8 @@ inline FinalPvTerminal VerifyFinalPv(Node& node,
   if (!allow_certified) {
     return FinalPvTerminal::kInvalid;
   }
-  if (!search::HasCertifiedCaptureMateTerminal(node, line, step, &status) &&
-      !search::HasActualCaptureTreeTerminal(node, line, step, &status, options.max_capture_pairs)) {
+  if (!search::HasCertifiedCaptureMateTerminal(node, line, shape_step, &status) &&
+      !search::HasActualCaptureTreeTerminal(node, line, shape_step, &status, options.max_capture_pairs)) {
     if (stopped || !IsReturnRuleTerminal(node, line, consume, options.return_rule_reads)) {
       return FinalPvTerminal::kInvalid;
     }

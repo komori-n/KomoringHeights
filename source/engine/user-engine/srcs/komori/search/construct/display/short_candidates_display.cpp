@@ -179,12 +179,10 @@ bool DisplayStage::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
   auto& last_successful_pv = f.last_successful_pv;
   auto& selected_root_update = f.selected_root_update;
   auto& selected_line_validated = f.selected_line_validated;
-  // 強制表示は無駄合を除いた手順を作るので、無駄合を残す設定の短い手順は置き換えない。
-  const bool replaces_short_line = forced_root != MOVE_NONE && core_.RedundantInterpositionEnabled();
   if (last_successful_pv && selected_root_update && selected_line_validated && validator &&
       n.GetNodeType() == NodeType::kOrNode &&
       (n.GetDepth() == 0 || (forced_root != MOVE_NONE && IsMemoConstructionRoot(f))) &&
-      (replaces_short_line || last_successful_pv->size() >= 7) && n.HasReceiptSupportedHistory() &&
+      (forced_root != MOVE_NONE || last_successful_pv->size() >= 7) && n.HasReceiptSupportedHistory() &&
       !n.RepetitionStartOrInferior() && !core_.ShouldStop() && !PvMemoryBudget::LimitHit() &&
       core_.RemainingPvWork() > 0) {
     const bool display_trace = trace_enabled;
@@ -259,7 +257,7 @@ bool DisplayStage::SearchDisplayOnlyShortCandidates(ConstructPvFrame& f,
       // 升の打合は、1 つが無駄合と分かればすべて無駄合である(L(d) > r(s) の打合が 1 つあれば升ごと無効合になる)。
       std::array<bool, SQ_NB> futile_sq{};
       for (const auto& response : responses) {
-        const bool drop_block = is_drop(response.move) && IsInterposition(n, response.move);
+        const bool drop_block = detail::MayBeRedundantDrop(n, response.move);
         if (drop_block && futile_sq[to_sq(response.move)]) {
           continue;
         }

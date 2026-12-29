@@ -135,8 +135,8 @@ bool DisplayStage::FinalizeRestoringDisplay(bool final_restoring_loop_display,
   if (restoring_attempted) {
     return false;
   }
-  if (!final_restoring_loop_display || ordinary_result || !last_successful_pv || !selected_root_update || !validator ||
-      core_.ShouldStop() || session.ResolveLimitHit()) {
+  if (!final_restoring_loop_display || detail::tl_count_drops || ordinary_result || !last_successful_pv ||
+      !selected_root_update || !validator || core_.ShouldStop() || session.ResolveLimitHit()) {
     return false;
   }
   const auto started_nodes = core_.Monitor().NodeCount();

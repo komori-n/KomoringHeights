@@ -433,6 +433,9 @@ inline bool HasCertifiedCaptureMateTerminal(Node& n,
   if (output) {
     *output = {};
   }
+  if (detail::tl_count_drops) {
+    return false;
+  }
   bool stopped = false;
   std::uint64_t calls = 0;
   const auto step = [&] {
@@ -512,7 +515,7 @@ inline bool HasActualCaptureTreeTerminal(Node& n,
     }
     ++result.states;
     for (const auto evasion : evasions) {
-      if (!step() || !is_drop(evasion) || !IsInterposition(n, evasion) || n.RepetitionStartOrInferiorAfter(evasion)) {
+      if (!step() || !detail::MayBeRedundantDrop(n, evasion) || n.RepetitionStartOrInferiorAfter(evasion)) {
         return false;
       }
       ++result.evasions;

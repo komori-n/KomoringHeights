@@ -37,6 +37,7 @@ inline constexpr std::array<std::uint32_t, detail::kEntryKinds> kEvictionKindWei
 /// 置換に使う表の状態。
 struct ReplacementState {
   std::atomic<bool> keep_proven{false};
+  std::atomic<bool> keep_proof_shorter_than_chain{false};
 
   /// 追加のとき 1 つ目のバケットが満杯だった割合の目安（`kMaxCrowding` に近いほど多い）。
   /// 混んでいない間は 1 つ目のバケットだけを先読みし、追い出さずに次のレベルへ続ける。
@@ -112,6 +113,10 @@ class CandidateRange {
   CandidateRange() = default;
   CandidateRange(Entry* entries, std::size_t num_buckets, ReplacementState* state) noexcept
       : entries_{entries}, num_buckets_{num_buckets}, state_{state} {}
+
+  bool KeepsProofShorterThanChain() const noexcept {
+    return state_->keep_proof_shorter_than_chain.load(std::memory_order_relaxed);
+  }
 
   /// 最初に読む entry。
   Entry* First(Key key) const noexcept { return entries_ + BucketOf(key) * kBucketWays; }

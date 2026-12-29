@@ -75,6 +75,7 @@
 | 実長 | actual length | `actual_len` | 全合法 AND 応手を含む完成木における実際の手数上界 | `実手数` |
 | 手数の下界 | length bound | `length_bound` | 実長で「この手数以内には詰まない」と分かった手数。手数の上限つきの探索が作り、`LengthBoundTable` に残す | `返却則の下界` との混同、識別子の `floor` |
 | 返却則の下界 | return-rule floor | `floor`、`retsq_floor` | 返却則の読みが、これより短い詰みは無いと示した手数。返却則の最短は実長以下なので、実長の下界としても正しい | `手数の下界` との混同（逆向きには使えない） |
+| 上界の手順 | root bound line | `RootBoundLine`、`root_bound_line_`、`root_retsq_bound` | 根の返却則の読みが最短を決める前に尽きたとき、証明より短く詰むと示した手数で詰む手順。構築した手順より短いときに替える | `root_retsq_line`（最短と決まった手順）との混同 |
 | 規則上界 | rule upper bound | `rule_upper` | 無駄合除外後の子証拠を合成して得る手数上界 | `規則手数`、`規則長` |
 | 完成実長木 | proof certificate | `proof_certificate` | 記号 `H`。全合法 AND 応手と実履歴を検証した完成証明木（`PvProofCertificate`） | 一般の `証明木` や `規則証拠` との混同 |
 | 完成木 / 実長木 | actual proof tree | `actual_tree` | `完成実長木`（記号 `H`、`PvProofCertificate`）を指す略称。TT 上の証明だけを指す一般の `証明木`（`search_core.hpp` の迂回探索）や、`H` に無駄合除外を合成した `規則証拠`（コードコメントの `規則証明`、`PvRuleProofNode`）とは区別する | `証明木`、`規則証明` との混同 |

@@ -534,6 +534,45 @@ TEST_F(AccessStrategyTest, StoreProvenDoesNotPreservePreviousGeneration) {
   EXPECT_TRUE(entries_[1].IsNull());
 }
 
+// 完成鎖は保護が切れても詰み探索の証明では変わらないので、書く先に選ぶと短い証明が失われる。
+TEST_F(AccessStrategyTest, StoreProvenPutsShorterProofBesideExpiredCompleteChain) {
+  const auto repetition_store = [](Key, Depth) { FAIL() << "repetition table should not be updated"; };
+  const auto repetition_judge = [](Key) { return std::optional<Depth>{}; };
+  const auto eval_func = [] { return std::pair<PnDn, PnDn>{1, 1}; };
+  const auto store = [&](MateLen len) {
+    AccessStrategy::Store(context_, SearchResult::MakeProven(context_.hand, len, 0), repetition_store);
+  };
+  AccessStrategy::StoreProtected(context_, SearchResult::MakeProven(context_.hand, MateLen{7}, 0),
+                                 /*pv_chain_complete=*/true);
+  context_.protection_generation = 2;
+
+  // 設定が無ければ残さない。
+  store(MateLen{5});
+  EXPECT_TRUE(entries_[1].IsNull());
+
+  state_.keep_proof_shorter_than_chain = true;
+  // 完成鎖で足りる証明には entry を作らない。
+  store(MateLen{7});
+  EXPECT_TRUE(entries_[1].IsNull());
+
+  // 2 回目は、1 回目に作った entry を更新する。
+  for (const MateLen len : {MateLen{5}, MateLen{3}}) {
+    store(len);
+    const auto retrieved =
+        AccessStrategy::Retrieve<LookupMode::kExactLen>(context_, len, repetition_judge, eval_func).result;
+    ASSERT_EQ(retrieved.Pn(), 0);
+    EXPECT_EQ(retrieved.GetProvenData().len, len);
+  }
+
+  // 残した証明は、それより長い証明では消えない。
+  store(MateLen{5});
+  EXPECT_TRUE(entries_[0].IsPvChainComplete());
+  EXPECT_EQ(entries_[0].ProvenLen(), MateLen{7});
+  EXPECT_FALSE(entries_[1].IsPvChainComplete());
+  EXPECT_EQ(entries_[1].ProvenLen(), MateLen{3});
+  EXPECT_TRUE(entries_[2].IsNull());
+}
+
 TEST_F(AccessStrategyTest, StoreProvenPreservesProtectedSpecificHandAndStoresGeneralProofSeparately) {
   context_.hand = MakeHand<PAWN, LANCE, GOLD>();
   const Hand specific_hand = MakeHand<PAWN, LANCE>();

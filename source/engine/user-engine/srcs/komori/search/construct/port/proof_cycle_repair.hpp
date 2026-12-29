@@ -41,6 +41,9 @@ struct ProofRepairLimits {
   std::uint64_t non_root_nodes{2097152};
   /// 根を証明し直す有限探索のnode上限。
   std::uint64_t root_nodes{4000000};
+  /// 証明の手の後のANDから証明し直す有限探索（`ReproveAfterPvMove`）のnodeの合計上限。dificulu 13
+  /// では、消えた深い証明を1つ直すのに約570万 node を使った。
+  std::uint64_t pv_move_nodes{16000000};
   /// 有限探索のnodeの合計上限。根が健全にならない問題では、修復はこの上限まで探索してから書込みを取り消す。
   std::uint64_t total_nodes{160000000};
   /// 有限探索のnodeの合計がこれ以上になってから、`give_up_failed_percent` による打切りを判定する。
@@ -90,8 +93,10 @@ struct ProofRepairStats {
   std::uint64_t states_visited{0};  ///< 子を集めた回数
   std::uint32_t reproved{0};        ///< 不健全なOR局面を、自局面の手数以内の詰み探索で証明し直せた回数
   std::uint32_t reprove_failed{0};
-  std::uint32_t relaxed{0};      ///< 自局面の手数では詰まず、親から渡された上限まで緩めて証明し直せた回数
-  std::uint32_t invalidated{0};  ///< 取り除いたTTのentry数
+  std::uint32_t relaxed{0};           ///< 自局面の手数では詰まず、親から渡された上限まで緩めて証明し直せた回数
+  std::uint32_t pv_move_reproved{0};  ///< `reproved` のうち、証明の手の後のANDから証明し直せた回数
+  std::uint64_t pv_move_nodes{0};     ///< `search_nodes` のうち、証明の手の後のANDからの探索で使ったnode数
+  std::uint32_t invalidated{0};       ///< 取り除いたTTのentry数
   std::uint64_t search_nodes{0};
   std::uint64_t failed_nodes{0};           ///< 有限探索のうち、証明できなかった探索で使ったnode数
   std::uint32_t walk_len{0};               ///< 証明をたどって作った手順の手数。作れなければ0
@@ -125,6 +130,7 @@ inline std::string FormatProofRepairStats(const char* name, const ProofRepairSta
      << " collects=" << stats.states_visited << " unwalkable_or=" << stats.unwalkable_or
      << " unwalkable_and=" << stats.unwalkable_and << " reproved=" << stats.reproved
      << " reprove_failed=" << stats.reprove_failed << " relaxed=" << stats.relaxed
+     << " pv_move_reproved=" << stats.pv_move_reproved << " pv_move_nodes=" << stats.pv_move_nodes
      << " invalidated=" << stats.invalidated << " search_nodes=" << stats.search_nodes
      << " failed_nodes=" << stats.failed_nodes << " gave_up=" << stats.gave_up << " truncated=" << stats.truncated
      << " walk_lookahead_states=" << stats.walk_lookahead_states << " memo_states=" << stats.memo_states
@@ -285,8 +291,9 @@ inline ProofChildren CollectProofChildren(PvCorePort& core, Node& n) {
  * 終局までたどれる（`LookaheadLen`）最初の子を選ぶ。ANDは、受けを全て比べ、先読みでたどった手数の最も長い受けを
  * 選ぶ（`LookaheadReply`）。たどれない受けを1つでも持つANDはたどれないとする。受けを飛ばすと玉方の最長の受けを
  * 落とし、短い手順を返す。
- * どの子もたどれないORは、たどれない子の証明を取り除き、自局面の上限以内で証明し直して集め直す。詰まなければ
- * 親から渡された上限まで緩める。直せなかったORの証明は取り除く。残すと、親を証明し直す探索がまた使う。
+ * どの子もたどれないORは、たどれない子の証明を取り除き、自局面の上限以内で証明し直して集め直す。node 上限で
+ * 決まらなければ、証明の手の後のANDから証明し直す。それでも詰まなければ親から渡された上限まで緩める。直せなかった
+ * ORの証明は取り除く。残すと、親を証明し直す探索がまた使う。
  *
  * 子の上限は親の上限より1手以上短いので、たどる手順も先読みも同じ局面を2度通らない。手順は `ValidatePvSuffix`
  * で検証する。TTへの書込みは取消しの区間で行い、手順が作れたときだけ残す。
@@ -380,6 +387,9 @@ class LazyProofWalker {
       return walk_len.PeakBytesAfterPut() + greedy_len.PeakBytesAfterPut() + unwalkable.PeakBytesAfterPut();
     }
   };
+
+  /// 証明し直す有限探索の結果。`kUndecided` は、上限で止まって詰むか決まらなかったこと。
+  enum class Reproof : std::uint8_t { kProven, kFailed, kUndecided };
 
   /// 手順の1手。
   struct Step {
@@ -661,13 +671,19 @@ class LazyProofWalker {
       if (stopped_ || !CanReprove()) {
         break;
       }
+      Move untried_pv_move = core_.LookupOwnPvMove(n_);
+      if (std::any_of(candidates.begin(), candidates.end(),
+                      [&](const Candidate& candidate) { return candidate.move == untried_pv_move; })) {
+        // 先読みが先の局面を証明し直せなかった手なので、同じ局面をまた調べない。
+        untried_pv_move = MOVE_NONE;
+      }
       // 不健全なANDの子の証明を残すと、証明し直す探索がそれをまた使う。
       for (const Move move : unwalkable) {
         n_.DoMove(move);
         stats_.invalidated += core_.InvalidateTtProven(n_);
         n_.UndoMove();
       }
-      if (Reprove(bound) || (bound < limit && Relax(limit))) {
+      if (Reprove(bound, untried_pv_move) || (bound < limit && Relax(limit))) {
         continue;
       }
       if (CanReprove()) {
@@ -905,14 +921,33 @@ class LazyProofWalker {
     return true;
   }
 
-  /// 現局面（OR）を自局面の上限 `bound` 以内で証明し直す。
-  bool Reprove(MateLen bound) {
+  /// 現局面（OR）を自局面の上限 `bound` 以内で証明し直す。`untried_pv_move` は、候補に入らなかった証明の手（無ければ
+  /// `MOVE_NONE`）。
+  bool Reprove(MateLen bound, Move untried_pv_move) {
     auto& attempts = attempts_[PvValidationState{n_.BoardKey(), n_.OrHand()}];
     if (attempts >= limits_.max_attempts) {
       return false;
     }
     ++attempts;
-    return ProveWithin(bound);
+    const Reproof result = ProveWithin(bound, OrNodeLimit());
+    return result == Reproof::kProven ||
+           (result == Reproof::kUndecided && ReproveAfterPvMove(untried_pv_move, bound - 1));
+  }
+
+  /// 現局面（OR）の証明の手 `pv_move` の後のANDを `bound` 手以内で証明し直す。ORからの探索はほかの王手も読むので、
+  /// `pv_move` の後の深い証明が1つ消えただけでも node 上限に達する。不成の `pv_move` は、成が決まるまで読みもしない。
+  bool ReproveAfterPvMove(Move pv_move, MateLen bound) {
+    // `Rewalk` には返せる手順がもうある。深い証明を直すより、短い詰みの読みに node を残す。
+    if (pv_move == MOVE_NONE || rewalking_ || !CanReprove() || stats_.pv_move_nodes >= limits_.pv_move_nodes) {
+      return false;
+    }
+    const std::uint64_t nodes_before = stats_.search_nodes;
+    n_.DoMove(pv_move);
+    const bool proven = ProveWithin(bound, limits_.pv_move_nodes - stats_.pv_move_nodes) == Reproof::kProven;
+    n_.UndoMove();
+    stats_.pv_move_nodes += stats_.search_nodes - nodes_before;
+    stats_.pv_move_reproved += proven ? 1 : 0;
+    return proven;
   }
 
   /// 現局面（OR）を、親から渡された上限 `limit` まで緩めて証明し直す。自局面の証明が残っていると、探索がそれを
@@ -925,7 +960,7 @@ class LazyProofWalker {
     ++attempts;
     const auto mark = core_.MarkTtWriteUndo();
     const std::uint32_t removed = core_.InvalidateTtProven(n_);
-    if (!ProveWithin(limit)) {
+    if (ProveWithin(limit, OrNodeLimit()) != Reproof::kProven) {
       core_.RollbackTtWriteUndoTo(mark);
       return false;
     }
@@ -953,8 +988,8 @@ class LazyProofWalker {
     while (bound >= MateLen{3} && !shorten_closed_ && !stopped_ && CanReprove() &&
            stats_.shorten_nodes < limits_.shorten_total_nodes) {
       const MateLen target = bound - 2;
-      const std::uint64_t node_limit =
-          std::min({limits_.shorten_nodes, limits_.shorten_total_nodes - stats_.shorten_nodes, SearchBudget(false)});
+      const std::uint64_t node_limit = SearchBudget(std::min(
+          {limits_.shorten_nodes, limits_.shorten_total_nodes - stats_.shorten_nodes, limits_.non_root_nodes}));
       const auto mark = core_.MarkTtWriteUndo();
       std::uint64_t spent = 0;
       const auto proof =
@@ -991,19 +1026,18 @@ class LazyProofWalker {
     return shortened;
   }
 
-  /// 現局面（OR）を `bound` 手以内の詰み探索で証明する。成功すれば結果をTTへ書き、失敗すればTTを呼出しの前へ戻す。
-  bool ProveWithin(MateLen bound) {
-    const bool is_root = path_.empty() && lookahead_depth_ == 0;
+  /// 現局面を `bound` 手以内の詰み探索で証明する。成功すれば結果をTTへ書き、失敗すればTTを呼出しの前へ戻す。
+  Reproof ProveWithin(MateLen bound, std::uint64_t node_limit) {
     const auto mark = core_.MarkTtWriteUndo();
     std::uint64_t spent = 0;
     // explore_to_len が false だと、手数の上限つきの探索は最初の反復で止まる。
     const auto proof =
-        core_.SearchWithinNodes(n_, SearchBudget(is_root), &spent, bound, /*explore_to_len=*/true, UndoByteEnd());
+        core_.SearchWithinNodes(n_, SearchBudget(node_limit), &spent, bound, /*explore_to_len=*/true, UndoByteEnd());
     stats_.search_nodes += spent;
     if (!proof) {
       stopped_ = true;
       core_.RollbackTtWriteUndoTo(mark);
-      return false;
+      return Reproof::kFailed;
     }
     if (proof->Pn() == 0 && proof->GetProvenData().len <= bound) {
       // SearchWithinNodes は探索起点の結果を TT へ書かないため、証明した局面自身の結果をここで書く。
@@ -1012,7 +1046,7 @@ class LazyProofWalker {
       ++stats_.reproved;
       // 証明し直しで、たどれなかった局面がたどれるようになりうる。
       memos_.unwalkable.Clear();
-      return true;
+      return Reproof::kProven;
     }
     core_.RollbackTtWriteUndoTo(mark);
     ++stats_.reprove_failed;
@@ -1023,16 +1057,22 @@ class LazyProofWalker {
       closed_ = true;
       stats_.truncated = true;
     }
-    return false;
+    return proof->IsFinal() ? Reproof::kFailed : Reproof::kUndecided;
   }
 
-  std::uint64_t SearchBudget(bool is_root) const {
+  /// 現局面（OR）を証明し直す有限探索の node 上限。
+  std::uint64_t OrNodeLimit() const {
+    return path_.empty() && lookahead_depth_ == 0 ? limits_.root_nodes : limits_.non_root_nodes;
+  }
+
+  /// `node_limit` を、残っている枠に収めた node 上限。
+  std::uint64_t SearchBudget(std::uint64_t node_limit) const {
     const std::uint64_t total_remaining = PvWorkBudget::TotalRemaining(core_.TotalPvNodes());
     const std::uint64_t remaining = limits_.total_nodes - std::min(stats_.search_nodes, limits_.total_nodes);
     // 探索は1 nodeあたり1件ほど書込みを記録する。記録の残りをnode上限にして、上限を大きく超えないようにする。
     const std::uint64_t undo_room =
         limits_.max_undo_records - std::min<std::uint64_t>(core_.TtWriteUndoRecords(), limits_.max_undo_records);
-    return std::min({is_root ? limits_.root_nodes : limits_.non_root_nodes, remaining, undo_room, total_remaining});
+    return std::min({node_limit, remaining, undo_room, total_remaining});
   }
 
   /// 通常TTの外で使うメモリの概算（byte）。先読みの再帰が持つ子の配列は、深さの上限まで最大の指し手数で埋まると

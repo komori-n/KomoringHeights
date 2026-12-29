@@ -34,6 +34,8 @@ constexpr const char* kNotMateNoHand = "7k1/9/9/9/9/9/9/9/8R b - 1";
 constexpr const char* kHiddenInterposition = "8k/6S2/7G1/7N1/8L/9/9/9/K8 w gp 1";
 /// 最短7手詰め。`3g2g` の後の `2h1h` は、`G*2h` から3手で詰む（short1000 #129）
 constexpr const char* kMateInSeven = "+B8/9/9/9/9/5+R3/6+Sg1/7k1/9 b rb3g3s4n4l18p 1";
+/// `4b5b` からの最短7手詰め。ほかの王手が多く、根からの探索は `4b5b` の後からの探索の約20倍の node を使う
+constexpr const char* kMateInSevenWithManyChecks = "9/5+B3/1S7/p8/1k7/9/2G6/9/9 b Rrb3g3s4n4l17p 1";
 
 /// 根局面 `n` の証明を直し、作れた手順を `pv` へ書く。
 ProofRepairStats RepairUnsoundProofs(PvCorePort& core,
@@ -543,6 +545,37 @@ TEST_F(ProofRepairTest, LazyWalkReprovesHoleOnTheWay) {
   EXPECT_FALSE(stats.rolled_back);
   EXPECT_FALSE(core_.TtWriteUndoActive());
   EXPECT_TRUE(VisitsEachStateOnce(*n, *pv));
+  EXPECT_TRUE(IsStrictPvTerminal(*n, *pv));
+}
+
+// 根と、証明の手の後のANDの証明だけが残り、その先の証明が消えた状態。根からの探索はほかの王手も読んで node 上限に
+// 達するが、証明の手の後からなら同じ上限で証明し直せる。`Rewalk` ではこの探索をしない。
+TEST_F(ProofRepairTest, LazyWalkReprovesAfterPvMove) {
+  ::TestNode n{kMateInSevenWithManyChecks, NodeType::kOrNode};
+  n.Pos().set_nodes(&nodes_);
+  const Move pv_move = USI::to_move(n.Pos(), "4b5b");
+  tt_.Store(*n, tt::SearchResult::MakeProven(n->OrHand(), MateLen{7}, 0, pv_move));
+  n->DoMove(pv_move);
+  StoreProven(n, 6);
+  n->UndoMove();
+
+  ProofRepairLimits limits;
+  limits.root_nodes = 1500;
+  limits.non_root_nodes = 1500;
+  limits.pv_move_nodes = 0;
+  std::optional<MovesFromRoot> pv;
+  EXPECT_EQ(RepairUnsoundProofs(core_, *n, MateLen{7}, limits, &pv).walk_stop, "or_unwalkable,ply=0");
+  EXPECT_FALSE(pv.has_value());
+
+  limits.pv_move_nodes = 1500;
+  LazyProofWalker rewalker{core_, *n, MateLen{7}, limits};
+  EXPECT_TRUE(rewalker.Rewalk({}).empty());
+  EXPECT_EQ(rewalker.Stats().pv_move_nodes, 0U);
+
+  const auto stats = RepairUnsoundProofs(core_, *n, MateLen{7}, limits, &pv);
+  ASSERT_TRUE(pv.has_value()) << stats.walk_stop;
+  EXPECT_EQ(stats.pv_move_reproved, 1U);
+  EXPECT_EQ(pv->size(), 7U);
   EXPECT_TRUE(IsStrictPvTerminal(*n, *pv));
 }
 

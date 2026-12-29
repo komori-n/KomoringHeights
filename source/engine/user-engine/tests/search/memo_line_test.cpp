@@ -199,5 +199,65 @@ TEST(MemoLineDfsTest, ExtractionLeavesNoPathInSolver) {
   EXPECT_EQ(solver.TotalReads(), reads + 1);
 }
 
+/// 最短手数を決めずに、ある手数以内に詰むとだけ示した根から手順を取り出す。
+class BoundLineTest : public testing::Test {
+ protected:
+  // 最短 13 手。19 手に届く手順のうち見つかるのは、玉方が合を打つものだけである。
+  static constexpr const char* kMateIn13 = "3+R5/5kgp1/5psP+B/7R1/3N5/9/9/9/9 b b3g3s3n4l15p 1";
+  /// 短く詰むことをほとんど問わない上限。示した手数の手順になる。
+  static constexpr memo_exact::BoundLineLimits kKeepsLength{20'000, 200, 1};
+
+  /// `cap` 手以内の詰みを示し、その手数を返す。詰まなければ -1。
+  int Show(Node& n, int cap) {
+    solver_.ResetBudget(kBudget, kNoDeadline);
+    const auto r = solver_.Within(n, cap);
+    return r.ok ? r.len : -1;
+  }
+
+  RetSqDfpn solver_;
+};
+
+TEST_F(BoundLineTest, ExtractsLineOfShownLength) {
+  ::TestNode n{kMateIn13, NodeType::kOrNode};
+  ASSERT_EQ(Show(*n, 19), 19);
+  const auto line = memo_exact::ExtractRetSqBoundLine(solver_, *n, 19, kNoDeadline, kKeepsLength);
+  ASSERT_TRUE(line.has_value());
+  EXPECT_EQ(line->size(), 19U);
+  EXPECT_TRUE(IsMateLine(*n, *line));
+}
+
+TEST_F(BoundLineTest, ReachesShortestLineIfReadsSuffice) {
+  ::TestNode n{kMateIn13, NodeType::kOrNode};
+  ASSERT_EQ(Show(*n, 19), 19);
+  const auto line = memo_exact::ExtractRetSqBoundLine(solver_, *n, 19, kNoDeadline);
+  ASSERT_TRUE(line.has_value());
+  EXPECT_EQ(line->size(), 13U);
+  EXPECT_TRUE(IsMateLine(*n, *line));
+}
+
+// 7 手詰。どの応手も 13 手に届かない局面で短く詰むかを問い直さなければ、手順は見つからない。
+TEST_F(BoundLineTest, FollowsShorterLengthShownWhileExtracting) {
+  ::TestNode n{"3R5/5gk2/5p1P1/9/1R4N2/9/9/9/9 b BGb2g4s3n4l16p 1", NodeType::kOrNode};
+  ASSERT_EQ(Show(*n, 13), 13);
+  const auto line = memo_exact::ExtractRetSqBoundLine(solver_, *n, 13, kNoDeadline, kKeepsLength);
+  ASSERT_TRUE(line.has_value());
+  EXPECT_EQ(line->size(), 7U);
+  EXPECT_TRUE(IsMateLine(*n, *line));
+}
+
+// 読みの合計の上限と期限のどちらで止まっても、局面を戻して終わる。期限で止まった後に、残りの応手を読み続けない。
+TEST_F(BoundLineTest, GivesUpAtReadLimitAndDeadline) {
+  ::TestNode n{kMateIn13, NodeType::kOrNode};
+  ASSERT_EQ(Show(*n, 19), 19);
+  const auto depth = n->GetDepth();
+  EXPECT_FALSE(memo_exact::ExtractRetSqBoundLine(solver_, *n, 19, kNoDeadline, {50, 200, 1}).has_value());
+  EXPECT_EQ(n->GetDepth(), depth);
+
+  const auto reads = solver_.TotalReads();
+  EXPECT_FALSE(memo_exact::ExtractRetSqBoundLine(solver_, *n, 19, RetSqDfpn::Clock::time_point{}).has_value());
+  EXPECT_EQ(n->GetDepth(), depth);
+  EXPECT_LE(solver_.TotalReads() - reads, 1'024U);
+}
+
 }  // namespace
 }  // namespace komori::search

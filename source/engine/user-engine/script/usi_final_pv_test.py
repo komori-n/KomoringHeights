@@ -38,7 +38,7 @@ FAILED_PV_SETTINGS = {
 }
 
 PV_QUALITY = re.compile(
-    r"kh_pv_quality exit=(?P<exit>[a-z_]+) origin=(?P<origin>resolve_mate|repair_walk|fallback|line_readback|root_retsq_line|none) repair_budget_hit=(?P<budget>nodes|calls|none) "
+    r"kh_pv_quality exit=(?P<exit>[a-z_]+) origin=(?P<origin>resolve_mate|repair_walk|fallback|line_readback|root_retsq_line|root_retsq_bound|none) repair_budget_hit=(?P<budget>nodes|calls|none) "
     r"unused=(?P<unused>\d+|unknown) terminal=(?P<terminal>[a-z_]+) "
     r"rolled_back=(?P<rolled_back>\d+) session_exits=(?P<session_exits>[a-z_]+(?:,[a-z_]+)*) "
     r"stopped=(?P<stopped>none|search|pv_budget)"
@@ -142,7 +142,7 @@ class FinalPvUsiTest(unittest.TestCase):
             try:
                 runner.send(proc, "usi", lines)
                 self.assertEqual(
-                    runner.read_until(out, lambda x: x == "usiok", runner.USIOK_TIMEOUT_SEC, lines), "usiok"
+                    runner.read_until(out, lambda x: x == "usiok", runner.HANDSHAKE_TIMEOUT_SEC, lines), "usiok"
                 )
                 setoptions = [
                     "Threads value 1",
@@ -153,7 +153,7 @@ class FinalPvUsiTest(unittest.TestCase):
                     runner.send(proc, "setoption name " + option, lines)
                 runner.send(proc, "isready", lines)
                 self.assertEqual(
-                    runner.read_until(out, lambda x: x == "readyok", runner.READYOK_MIN_TIMEOUT_SEC, lines), "readyok"
+                    runner.read_until(out, lambda x: x == "readyok", runner.HANDSHAKE_TIMEOUT_SEC, lines), "readyok"
                 )
                 runner.send(proc, "position sfen " + sfen, lines)
                 runner.send(proc, f"go mate {GO_MATE_TIME_MS}", lines)
@@ -185,15 +185,23 @@ class FinalPvUsiTest(unittest.TestCase):
 
     def test_rank604_interposition_option_remains_effective(self):
         sfen = "9/9/9/9/4B4/5+R3/7+b1/7Sk/6S2 b r4g2s4n4l18p 1 moves 2h2g 1h2g B*4e 2g1g"
-        # 縮約の有無を構築で比べるので、構築を省く根の読みを止める。
-        options = {"SearchParameterFile": str(search_settings.write_settings_file({"root_retsq_line": False}))}
-        disabled = self.run_case(sfen, {**options, "PvRedundantInterposition": "false"})
-        enabled = self.run_case(sfen, {**options, "PvRedundantInterposition": "true"})
+        enabled = self.run_case(sfen, {"PvRedundantInterposition": "true"})
         self.assertEqual(enabled["result"], "checkmate 5e4d")
-        # 無効時は縮約を行わないため、有効時と異なる（より長い）詰み手順が返る。
-        # 同率候補の探索順（SearchAmountの廃止後は指し手評価値のみ）により、返る手順自体は固定しない。
-        self.assertTrue(disabled["result"].startswith("checkmate "), disabled["result"])
-        self.assertNotEqual(disabled["result"], enabled["result"])
+        # 無効時は 5e4d の後の合駒も数えるので、5手になる。同じ手数の候補の順で変わるので、手順は固定しない。
+        disabled = self.run_case(sfen, {"PvRedundantInterposition": "false"})
+        self.assertEqual(disabled["mate_len"], 5, disabled["result"])
+
+    def test_interposition_option_keeps_length_one_move_ahead(self):
+        # issue #10。攻方の根と、その初手を指した玉方の根で、手数がちょうど1手減る。
+        root = "8l/1+P3kg2/4psnp1/r4Pp1P/lNp4P1/3p2P2/1K2P4/3G2+b1L/L2R5 w BG3SN6Pgnp 1"
+        for enabled, length in (("true", 13), ("false", 15)):
+            with self.subTest(enabled=enabled):
+                options = {"PvRedundantInterposition": enabled}
+                before = self.run_case(root, options)
+                self.assertEqual(before["mate_len"], length, before["result"])
+                self.assertEqual(before["result"].split()[1], "3h6e")
+                after = self.run_case(root + " moves 3h6e", options)
+                self.assertEqual(after["mate_len"], length - 1, after["result"])
 
     def test_unused_piece_constraints_do_not_block_shorter_pv_rank982_length_first(self):
         # 余りの制約を外した案Lの効果。手数と余りは、1000問走査（dataset_version_id=2）の観測値である。
@@ -219,8 +227,9 @@ class FinalPvUsiTest(unittest.TestCase):
     def test_provisional_score_bounds_survive_disabled_or_failed_pv(self):
         base = "9/9/9/9/4B4/5+R3/7+b1/7Sk/6S2 b r4g2s4n4l18p 1 moves 2h2g 1h2g B*4e 2g1g"
         # verified: PvMode=Off の初手だけの手順が最終検証を通るか。玉方の根では初手の後に攻方の手番が残るため通らない。
+        # base も、無駄合を除かない設定では、初手の後の合駒が応手に残るため通らない。
         for sfen, score, verified in (
-            (base, "mate 5 lowerbound", True),
+            (base, "mate 5 lowerbound", False),
             (base + " 5e4d", "mate -4 upperbound", False),
             (ONE_MOVE, "mate 1 lowerbound", True),
         ):
@@ -608,6 +617,32 @@ class FinalPvUsiTest(unittest.TestCase):
         self.assertEqual(capture_tree["result"], "checkmate 4f3g 1g1f 3g2g 1f1e 5e3c+ 1e1d 4e2c+")
         self.assert_pv_quality(capture_tree, terminal="strict")
 
+    def test_normal_go_resigns_instead_of_unverified_move(self):
+        repeated = CAPTURE_HISTORY + CAPTURE_CYCLE * 2 + CAPTURE_TAIL
+        cases = (
+            # 最終検証に落ちた 5e4d を除いて探し直す。
+            (CAPTURE_TREE_HISTORY, {}, "bestmove 4f3g"),
+            # 確かめられる手が無ければ投了する。MultiPV が2以上では探し直さないが、落ちた手は返さない。
+            (repeated, {}, "bestmove resign"),
+            (repeated, {"MultiPV": "2"}, "bestmove resign"),
+            (repeated, {"PvMode": "Off"}, "bestmove 4c4a"),
+        )
+        for sfen, options, expected in cases:
+            with self.subTest(options=options, expected=expected):
+                options = {"Threads": "1", "USI_Hash": "16", **options}
+                commands = ["usi"] + [f"setoption name {key} value {value}" for key, value in options.items()]
+                commands += ["isready", "position sfen " + sfen, "go", "wait", "quit"]
+                result = subprocess.run(
+                    [str(ENGINE.resolve())],
+                    input="\n".join(commands) + "\n",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=WAIT_TIMEOUT_SEC,
+                    check=True,
+                )
+                self.assertIn(expected, result.stdout.splitlines(), result.stdout)
+
     def run_go_mate_with_stop(self, pv_mode, stop_after, attempts=20):
         """go mate を送り、stop_after を含む出力行を見てから stop を送る。None なら go の直後に送る。
 
@@ -636,13 +671,15 @@ class FinalPvUsiTest(unittest.TestCase):
         thread.start()
         try:
             runner.send(proc, "usi", lines)
-            self.assertEqual(runner.read_until(out, lambda x: x == "usiok", runner.USIOK_TIMEOUT_SEC, lines), "usiok")
+            self.assertEqual(
+                runner.read_until(out, lambda x: x == "usiok", runner.HANDSHAKE_TIMEOUT_SEC, lines), "usiok"
+            )
             runner.send(proc, "setoption name Threads value 1", lines)
             runner.send(proc, "setoption name USI_Hash value 16", lines)
             runner.send(proc, f"setoption name PvMode value {pv_mode}", lines)
             runner.send(proc, "isready", lines)
             self.assertEqual(
-                runner.read_until(out, lambda x: x == "readyok", runner.READYOK_MIN_TIMEOUT_SEC, lines), "readyok"
+                runner.read_until(out, lambda x: x == "readyok", runner.HANDSHAKE_TIMEOUT_SEC, lines), "readyok"
             )
             runner.send(
                 proc,
@@ -743,14 +780,14 @@ class FinalPvUsiTest(unittest.TestCase):
                     try:
                         runner.send(proc, "usi", lines)
                         self.assertEqual(
-                            runner.read_until(out, lambda x: x == "usiok", runner.USIOK_TIMEOUT_SEC, lines), "usiok"
+                            runner.read_until(out, lambda x: x == "usiok", runner.HANDSHAKE_TIMEOUT_SEC, lines), "usiok"
                         )
                         runner.send(proc, f"setoption name Threads value {threads}", lines)
                         runner.send(proc, "setoption name USI_Hash value 16", lines)
                         runner.send(proc, "setoption name NodesLimit value " + option, lines)
                         runner.send(proc, "isready", lines)
                         self.assertEqual(
-                            runner.read_until(out, lambda x: x == "readyok", runner.READYOK_MIN_TIMEOUT_SEC, lines),
+                            runner.read_until(out, lambda x: x == "readyok", runner.HANDSHAKE_TIMEOUT_SEC, lines),
                             "readyok",
                         )
                         for sfen, command, expected in commands:
@@ -790,14 +827,14 @@ class FinalPvUsiTest(unittest.TestCase):
                 try:
                     runner.send(proc, "usi", lines)
                     self.assertEqual(
-                        runner.read_until(out, lambda x: x == "usiok", runner.USIOK_TIMEOUT_SEC, lines), "usiok"
+                        runner.read_until(out, lambda x: x == "usiok", runner.HANDSHAKE_TIMEOUT_SEC, lines), "usiok"
                     )
                     runner.send(proc, f"setoption name Threads value {threads}", lines)
                     runner.send(proc, "setoption name USI_Hash value 16", lines)
                     runner.send(proc, "setoption name PvInterval value 10", lines)
                     runner.send(proc, "isready", lines)
                     self.assertEqual(
-                        runner.read_until(out, lambda x: x == "readyok", runner.READYOK_MIN_TIMEOUT_SEC, lines),
+                        runner.read_until(out, lambda x: x == "readyok", runner.HANDSHAKE_TIMEOUT_SEC, lines),
                         "readyok",
                     )
                     runner.send(

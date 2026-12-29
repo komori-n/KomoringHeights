@@ -42,8 +42,8 @@ struct DiagnosticSettings {
   /// 試す。
   std::optional<std::uint64_t> root_retsq_reads;
 
-  /// fixture の捕捉・再生を妨げる診断設定が無いなら true。capture の出力先などの保存・再生そのものの指定と、保存の前に
-  /// 役目を終える `root_retsq_reads` は問わない。
+  /// fixture の捕捉・再生を妨げる診断設定が無いなら true。capture の出力先などの保存・再生そのものの指定と、保存する
+  /// 構築では使わない `root_retsq_reads` は問わない。
   [[nodiscard]] bool IsCaptureCompatible() const { return !pv_trace && !pv_work_limits; }
 };
 

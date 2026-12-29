@@ -195,7 +195,7 @@ class LineReadback {
     std::vector<Reply> open;
     for (const Move m : LegalMovesOrdered(n_)) {
       if (const int len = ProvenLenAfter(m); len >= cap) {
-        open.push_back({m, is_drop(m) && IsInterposition(n_, m), len});
+        open.push_back({m, search::detail::MayBeRedundantDrop(n_, m), len});
       }
     }
     std::stable_sort(open.begin(), open.end(), [](const Reply& lhs, const Reply& rhs) {

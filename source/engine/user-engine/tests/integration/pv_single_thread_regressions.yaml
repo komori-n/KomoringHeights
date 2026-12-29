@@ -439,11 +439,13 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 11
     # やねうら王 mate9-02#13080(9手詰)。最初の証明(G*4g の23手)からの構築と根の PV の改善が総枠を使い切り、
-    # 15手を返していた。総枠で止まった後の構築し直しは根の手を選べないので、改善の前に短い証明を探す(#1598)。
+    # 15手を返していた。改善の前に短い証明を探すと(#1598)、約900万 node で9手を返す。総枠で止まった後の構築し直しでも
+    # 9手になるが、約3500万 node かかる。NodesLimit は、その間に置く。
     - name: yane-mate9-02-13080-solver-off-improvement-proof
       sfen: ln2k2n1/3g2s1+r/2ppppp2/pB7/4r4/PpS1Bl3/1+p2K2+p1/9/LN1sGG1N1 w gsl8p 110
       engine_opts:
         SearchParameterFile: tests/integration/settings/root_retsq_line_off.json
+        NodesLimit: 20000000
       result: proven
       mate_len: 9
     # 上の局面の 3c2d 後(メモ定義9手)。根で手を変える9手の候補は規則の証明に棄却され続け、メモ定義の反復が
@@ -477,6 +479,18 @@ pv_single_thread_regressions:
       result: proven
       mate_len: 11
       construction_max_mate_len: 15
+    # やねうら王 mate11-03#69816(11手詰、最初の証明は21手)。根の1回目の読みは11手の問いの途中で尽き、短い証明の探索は
+    # 15手で止まる。2回目の読みは、途中の問いから続ければ約63万読みで11手に決まり、13手の問いから始めると尽きる。
+    # NodesLimit は、1回目の読みが終わる約2200万 node と、2回目が尽きる約3600万 node の間に置く。
+    # 読みを切った構築は証明の手数までを許す。
+    - name: mate11-03-69816-second-root-read-continues-cut-question
+      sfen: 6l1l/4r4/+P5kP1/4p2pp/2S5P/1P1P2pL1/1KN6/S2+n5/7NL b R2B3G2SN9Pg 183
+      engine_opts:
+        NodesLimit: 28000000
+      result: proven
+      mate_len: 11
+      exit: root_retsq_line
+      construction_max_mate_len: 21
     # やねうら王 mate9-09#48341 を NodesLimit で止める。読みを切った構築は N*2c の11手を作って認証し、根の PV の改善が
     # N*4c の9手を検証して認証してから上限(約3秒)に達する。go mate の上限停止は認証済みの手順を返すが、改善で
     # 認証を取らず、最初の構築の11手を返していた。期限で止める同じ局面のケースは pv_single_thread_heavy.yaml にある。
